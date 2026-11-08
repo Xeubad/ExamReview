@@ -1,0 +1,40 @@
+<script setup>
+import { ref, watch } from 'vue'
+import QuestionText from './QuestionText.vue'
+
+const props = defineProps({
+  items: { type: Array, default: () => [] },
+  hideAnswers: Boolean,
+  query: { type: String, default: '' },
+  offset: { type: Number, default: 0 },
+})
+const open = ref(new Set())
+watch(() => [props.items, props.hideAnswers], () => { open.value = new Set() })
+
+function toggle(id) {
+  const next = new Set(open.value)
+  next.has(id) ? next.delete(id) : next.add(id)
+  open.value = next
+}
+</script>
+
+<template>
+  <div class="question-list">
+    <article v-for="(question, index) in items" :key="question.id" class="question-item" :aria-labelledby="`question-${question.id}`">
+      <div class="question-heading">
+        <h3 :id="`question-${question.id}`" class="question-number">题目 {{ offset + index + 1 }}</h3>
+        <button
+          v-if="hideAnswers" class="answer-toggle"
+          :aria-expanded="open.has(question.id)" :aria-controls="`answer-${question.id}`"
+          :aria-label="`${open.has(question.id) ? '收起' : '查看'}第 ${offset + index + 1} 题答案`"
+          @click="toggle(question.id)"
+        >{{ open.has(question.id) ? '收起答案' : '查看答案' }}</button>
+      </div>
+      <QuestionText class="question-text" :text="question.stem" :query="query" />
+      <div v-show="!hideAnswers || open.has(question.id)" :id="`answer-${question.id}`" class="answer">
+        <span class="answer-label">答案</span>
+        <QuestionText :text="question.answer" :query="query" />
+      </div>
+    </article>
+  </div>
+</template>

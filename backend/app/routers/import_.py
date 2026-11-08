@@ -1,0 +1,49 @@
+"""文件导入：上传 JSON / CSV。"""
+
+import io
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+
+from ..auth import require_token
+from ..config import UPLOAD_MAX_MB
+from ..db import get_db
+from ..services.importer import import_rows, parse_csv, parse_json, parse_xlsx
+
+router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_token)])
+
+
+@router.post("/import")
+async def import_file(
+    file: UploadFile = File(...),
+    subject_id: int = 0,
+    term_id: int = 0,
+    phase_id: int = 0,
+    conn=Depends(get_db),
+):
+    if not (subject_id and term_id and phase_id):
+        raise HTTPException(status_code=400, detail="必须指定 subject_id / term_id / phase_id")
+
+    raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
+    if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
+
+    name = (file.filename or "").lower()
+    try:
+        if name.endswith(".json"):
+            rows = parse_json(raw.decode("utf-8-sig"))
+        elif name.endswith(".csv"):
+            rows = parse_csv(raw.decode("utf-8-sig"))
+        elif name.endswith(".xlsx"):
+            rows = parse_xlsx(raw)
+        else:
+            raise HTTPException(status_code=415, detail="仅支持 .json / .csv / .xlsx")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"解析失败: {e}")
+
+    try:
+        imported, skipped = import_rows(conn, rows, subject_id, term_id, phase_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"imported": imported, "skipped": skipped, "total": len(rows)}

@@ -1,0 +1,11 @@
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/node_modules
+.git
+.pi
+data
+docker/data
+题库源
+.env
+**/.env

@@ -1,0 +1,20 @@
+services:
+  exam:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    container_name: exam-review
+    restart: unless-stopped
+    ports:
+      - "8080:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - APP_TOKEN=${APP_TOKEN:?请在 .env 里设置 APP_TOKEN（openssl rand -hex 32）}
+      - DATABASE_PATH=/app/data/exam.db
+      - UPLOAD_MAX_MB=${UPLOAD_MAX_MB:-10}
+      - SEARCH_LIMIT=${SEARCH_LIMIT:-50}
+
+  # HTTPS 交给外部反向代理（Nginx / 云 SLB），本 compose 不含 Caddy。
