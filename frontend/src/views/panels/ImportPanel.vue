@@ -1,0 +1,232 @@
+<script setup>
+import { computed, ref } from 'vue'
+
+import { api } from '../../api.js'
+import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
+import { currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, store } from '../../store'
+
+const fileInput = ref(null)
+const uploading = ref(false)
+const result = ref(null)
+const error = ref('')
+const pasted = ref('')
+const preview = ref(null)
+const restoreInput = ref(null)
+const restoring = ref(false)
+
+const scopeLabel = computed(() =>
+  scopeReady.value ? `${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}` : '未选择范围',
+)
+
+async function upload(file) {
+  if (!file) return
+  if (!scopeReady.value) {
+    error.value = '请先选择科目、学期和阶段'
+    return
+  }
+  uploading.value = true
+  error.value = ''
+  result.value = null
+  try {
+    result.value = await api.importFile(file, store.scope)
+    await loadTaxonomy()
+    notify(`已导入 ${result.value.imported} 题`)
+    return true
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    uploading.value = false
+    if (fileInput.value) fileInput.value.value = ''
+  }
+}
+
+async function onFile(event) {
+  const file = event.target.files?.[0]
+  if (file && /\.html?$/i.test(file.name)) {
+    pasted.value = await file.text()
+    parsePasted()
+  } else upload(file)
+}
+
+const STEM_KEYS = ['stem', 'content', '题目']
+
+function stemKey(row) {
+  const raw = STEM_KEYS.map((key) => row?.[key]).find((value) => typeof value === 'string' && value.trim())
+  return raw ? raw.trim().replace(/\s+/g, '') : ''
+}
+
+function countDuplicateStems(rows) {
+  const seen = new Set()
+  let duplicates = 0
+  for (const row of rows) {
+    const key = stemKey(row)
+    if (!key) continue
+    if (seen.has(key)) duplicates += 1
+    else seen.add(key)
+  }
+  return duplicates
+}
+
+function parsePasted() {
+  error.value = ''
+  let parsed
+  try {
+    const text = stripCodeFence(pasted.value)
+    if (text.startsWith('{') || text.startsWith('[')) {
+      const json = JSON.parse(text)
+      const rows = Array.isArray(json) ? json : json.questions
+      if (!Array.isArray(rows) || !rows.length) throw new Error('JSON 应为题目数组或包含 questions 数组的对象')
+      parsed = { rows, skipped: 0, duplicates: countDuplicateStems(rows) }
+    } else parsed = parseQuizText(text)
+  } catch (err) {
+    preview.value = null
+    error.value = `解析失败：${err.message}`
+    return
+  }
+  if (!parsed.rows.length) {
+    preview.value = null
+    error.value = '没有解析出有效题目，请检查格式（题号 + 题干 + 选项 + 答案）。'
+    return
+  }
+  preview.value = parsed
+}
+
+async function importPasted() {
+  if (!preview.value?.rows.length) return
+  const blob = new File(
+    [JSON.stringify({ questions: preview.value.rows }, null, 2)],
+    'pasted-questions.json',
+    { type: 'application/json' },
+  )
+  if (await upload(blob)) {
+    preview.value = null
+    pasted.value = ''
+  }
+}
+
+async function downloadExport() {
+  try {
+    await api.downloadExport(store.scope)
+  } catch (err) {
+    error.value = err.message
+  }
+}
+
+async function downloadBackup() {
+  try {
+    await api.downloadBackup()
+  } catch (err) {
+    error.value = err.message
+  }
+}
+
+async function restore(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  if (!window.confirm('恢复备份会覆盖当前全部题目、进度与模拟成绩，确定继续？')) {
+    if (restoreInput.value) restoreInput.value.value = ''
+    return
+  }
+  restoring.value = true
+  error.value = ''
+  try {
+    await api.restore(file)
+    await loadTaxonomy()
+    notify('备份已恢复，页面将重新加载')
+    setTimeout(() => window.location.reload(), 800)
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    restoring.value = false
+    if (restoreInput.value) restoreInput.value.value = ''
+  }
+}
+</script>
+
+<template>
+  <div class="import-panel">
+    <section class="panel">
+      <h2 class="panel-title">导入题目</h2>
+      <p class="search-help">
+        导入到：{{ scopeLabel }}。支持 JSON / CSV / XLSX；也支持 QuizMaster 的题目格式（content + options + answerText）。
+        同一范围内题干重复会自动跳过，不同范围可重复导入。
+      </p>
+      <div class="form-actions">
+        <input
+          ref="fileInput"
+          type="file"
+          accept=".json,.csv,.xlsx,.html,.htm"
+          :disabled="uploading"
+          @change="onFile"
+        />
+        <button class="secondary-button" :disabled="!scopeReady" @click="downloadExport">
+          导出当前范围
+        </button>
+      </div>
+      <p v-if="uploading" class="state-message">正在导入…</p>
+      <p v-if="error" class="message error" role="alert">{{ error }}</p>
+      <div v-if="result" class="message ok" role="status">
+        <p>共 {{ result.total }} 条：导入 {{ result.imported }}，跳过 {{ result.skipped }}（同一范围已存在相同题干）。</p>
+        <details v-if="result.skipped_items?.length">
+          <summary>查看跳过的题目（{{ result.skipped_items.length }}）</summary>
+          <ul class="preview-list">
+            <li v-for="item in result.skipped_items" :key="item.index">
+              第 {{ item.index }} 题：{{ item.stem }}
+            </li>
+          </ul>
+        </details>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">粘贴 JSON / HTML / 文本导入</h2>
+      <p class="search-help">
+        每道题以「1. 题干」开始，选项用「A. 文本」，答案写「答案：A；C」；从网页复制的内容可直接粘贴。
+      </p>
+      <textarea
+        v-model="pasted"
+        @input="preview = null"
+        class="paste-area"
+        rows="8"
+        placeholder="1. TCP 工作在 OSI 模型的哪一层？&#10;A. 传输层&#10;B. 网络层&#10;答案：A"
+      />
+      <div class="form-actions">
+        <button class="secondary-button" :disabled="!pasted.trim()" @click="parsePasted">解析预览</button>
+        <button class="search-button" :disabled="!preview || uploading" @click="importPasted">导入解析结果</button>
+      </div>
+      <div v-if="preview" class="preview">
+        <p class="search-help">
+          识别 {{ preview.rows.length }} 题，跳过 {{ preview.skipped }} 个无效段落。
+        </p>
+        <p v-if="preview.duplicates" class="search-help">
+          其中 {{ preview.duplicates }} 条题干在本段内容中重复，导入时同一范围会自动跳过。
+        </p>
+        <ul class="preview-list">
+          <li v-for="(row, i) in preview.rows.slice(0, 5)" :key="i">
+            <span class="type-chip">{{ row.type }}</span>
+            {{ row.stem || row.content || row.题目 }}
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">备份与恢复</h2>
+      <p class="search-help">备份下载完整 SQLite 快照（含题目、进度、模拟成绩）；恢复会覆盖当前数据。</p>
+      <div class="form-actions">
+        <button class="secondary-button" :disabled="restoring" @click="downloadBackup">下载备份</button>
+        <label class="secondary-button">
+          {{ restoring ? '恢复中…' : '选择备份文件' }}
+          <input
+            ref="restoreInput"
+            type="file"
+            accept=".db,application/octet-stream"
+            class="sr-only"
+            :disabled="restoring"
+            @change="restore"
+          />
+        </label>
+      </div>
+    </section>
+  </div>
+</template>

@@ -1,0 +1,193 @@
+"""题目规范化、校验、序列化与入库。
+
+所有写入路径（手工新增、编辑、导入）都经过 normalize_question，
+保证 type / options / answer_ids / answer 四者一致。
+"""
+
+import json
+import sqlite3
+
+QUESTION_TYPES = ("qa", "single", "multiple", "judgment")
+CHOICE_TYPES = ("single", "multiple", "judgment")
+MAX_OPTIONS = 8
+MAX_OPTION_TEXT = 500
+MAX_STEM = 5000
+
+
+class QuestionError(ValueError):
+    """题目数据不合法，路由层转为 400。"""
+
+
+def _clean_option(raw, index: int) -> tuple[str, str]:
+    if not isinstance(raw, dict):
+        raise QuestionError("每个选项必须是 {id, text} 对象")
+    oid = raw.get("id")
+    text = raw.get("text")
+    if not isinstance(oid, str) or not oid.strip():
+        raise QuestionError(f"第 {index + 1} 个选项缺少 id")
+    oid = oid.strip().upper()
+    if len(oid) > 4:
+        raise QuestionError("选项 id 最多 4 个字符")
+    if not isinstance(text, str) or not text.strip():
+        raise QuestionError(f"第 {index + 1} 个选项缺少文本")
+    text = text.strip()
+    if len(text) > MAX_OPTION_TEXT:
+        raise QuestionError(f"选项文本不能超过 {MAX_OPTION_TEXT} 字符")
+    return oid, text
+
+
+def _clean_options(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        raise QuestionError("选项必须是数组")
+    if not 2 <= len(raw) <= MAX_OPTIONS:
+        raise QuestionError(f"选项数量必须为 2–{MAX_OPTIONS} 个")
+    options: list[dict] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        oid, text = _clean_option(item, index)
+        if oid in seen:
+            raise QuestionError(f"选项 id 重复：{oid}")
+        seen.add(oid)
+        options.append({"id": oid, "text": text})
+    return options
+
+
+def _clean_answer_ids(raw, option_ids: list[str], qtype: str) -> list[str]:
+    if raw is None:
+        raise QuestionError("选择题必须提供正确答案 answer_ids")
+    if not isinstance(raw, (list, tuple)):
+        raise QuestionError("answer_ids 必须是数组")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise QuestionError("answer_ids 必须是非空字符串数组")
+        oid = item.strip().upper()
+        if oid not in option_ids:
+            raise QuestionError(f"正确答案 {oid} 不在选项中")
+        if oid in cleaned:
+            raise QuestionError(f"正确答案重复：{oid}")
+        cleaned.append(oid)
+    if not cleaned:
+        raise QuestionError("选择题必须至少有一个正确答案")
+    if qtype in ("single", "judgment") and len(cleaned) != 1:
+        raise QuestionError("单选题和判断题只能有一个正确答案")
+    return cleaned
+
+
+def normalize_question(
+    stem: str,
+    answer: str = "",
+    type: str = "qa",
+    options: list[dict] | None = None,
+    answer_ids: list[str] | None = None,
+) -> dict:
+    """校验并返回可直接写库的字段，answer 由服务端派生。"""
+    if not isinstance(stem, str) or not stem.strip():
+        raise QuestionError("题目不能为空")
+    stem = stem.strip()
+    if len(stem) > MAX_STEM:
+        raise QuestionError(f"题目不能超过 {MAX_STEM} 字符")
+    qtype = (type or "qa").strip().lower()
+    if qtype not in QUESTION_TYPES:
+        raise QuestionError("未知题型")
+    if qtype == "qa":
+        if options or answer_ids:
+            raise QuestionError("问答题不能带选项")
+        if not isinstance(answer, str) or not answer.strip():
+            raise QuestionError("问答题必须提供答案")
+        return {
+            "stem": stem,
+            "answer": answer.strip(),
+            "type": "qa",
+            "options": None,
+            "answer_ids": None,
+            "stem_hash": None,  # 由调用方填
+        }
+
+    if qtype == "judgment" and not options:
+        options = [{"id": "A", "text": "对"}, {"id": "B", "text": "错"}]
+    elif not options:
+        raise QuestionError("选择题必须提供选项")
+    cleaned_options = _clean_options(options)
+    option_ids = [item["id"] for item in cleaned_options]
+    cleaned_answers = _clean_answer_ids(answer_ids, option_ids, qtype)
+    text_by_id = {item["id"]: item["text"] for item in cleaned_options}
+    derived = "；".join(f"{oid}. {text_by_id[oid]}" for oid in cleaned_answers)
+    return {
+        "stem": stem,
+        "answer": derived,
+        "type": qtype,
+        "options": json.dumps(cleaned_options, ensure_ascii=False),
+        "answer_ids": json.dumps(cleaned_answers, ensure_ascii=False),
+        "stem_hash": None,
+    }
+
+
+def serialize_question(row) -> dict:
+    data = dict(row)
+    raw_options = data.get("options")
+    raw_answers = data.get("answer_ids")
+    data["type"] = data.get("type") or "qa"
+    try:
+        data["options"] = json.loads(raw_options) if raw_options else []
+    except (TypeError, ValueError):
+        data["options"] = []
+    try:
+        data["answer_ids"] = json.loads(raw_answers) if raw_answers else []
+    except (TypeError, ValueError):
+        data["answer_ids"] = []
+    if not data["type"]:
+        data["type"] = "qa"
+    return data
+
+
+def answer_id_set(row) -> set[str]:
+    data = serialize_question(row)
+    return {str(i).upper() for i in data["answer_ids"]}
+
+
+def grade(row, given) -> bool | None:
+    """选择题按库内答案判分；问答题返回 None 表示需自评。"""
+    data = serialize_question(row)
+    if data["type"] == "qa":
+        return None
+    if isinstance(given, str):
+        given = [given]
+    submitted = {str(i).strip().upper() for i in (given or []) if str(i).strip()}
+    return submitted == set(data["answer_ids"])
+
+
+def check_scope(conn: sqlite3.Connection, subject_id: int, term_id: int, phase_id: int) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM phases p JOIN terms t ON p.term_id = t.id "
+        "WHERE p.id = ? AND t.id = ? AND t.subject_id = ?",
+        (phase_id, term_id, subject_id),
+    ).fetchone()
+    if not row:
+        raise ValueError("科目、学期和阶段不匹配")
+
+
+def insert_question(
+    conn: sqlite3.Connection, normalized: dict, subject_id: int, term_id: int, phase_id: int
+) -> int | None:
+    """写入一条已归一化的题目；同一范围内题干重复返回 None（不报错）。"""
+    from .importer import stem_hash
+
+    cur = conn.execute(
+        "INSERT INTO questions"
+        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, stem_hash, revision)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))"
+        " ON CONFLICT(stem_hash, subject_id, term_id, phase_id) DO NOTHING",
+        (
+            subject_id,
+            term_id,
+            phase_id,
+            normalized["stem"],
+            normalized["answer"],
+            normalized["type"],
+            normalized["options"],
+            normalized["answer_ids"],
+            stem_hash(normalized["stem"]),
+        ),
+    )
+    return cur.lastrowid if cur.rowcount else None

@@ -1,0 +1,186 @@
+"""模拟测试：抽题、判分、快照与历史。"""
+
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from ..auth import require_token
+from ..db import get_db
+from ..schemas import SimulationIn
+from ..services.questions import check_scope, grade, serialize_question
+
+router = APIRouter(prefix="/api", tags=["simulations"], dependencies=[Depends(require_token)])
+
+SIMULATION_TYPES = ("single", "multiple", "judgment")
+
+
+def _load_items(conn, simulation_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM simulation_items WHERE simulation_id = ? ORDER BY id ASC", (simulation_id,)
+    )
+    items = []
+    for row in rows:
+        item = {
+            "question_id": row["question_id"],
+            "stem": row["stem"],
+            "type": row["type"],
+            "options": json.loads(row["options"] or "[]"),
+            "answer_ids": json.loads(row["answer_ids"] or "[]"),
+            "answer_ids_given": json.loads(row["answer_ids_given"] or "[]"),
+            "is_correct": bool(row["is_correct"]),
+        }
+        items.append(item)
+    return items
+
+
+def _load(conn, simulation_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM simulations WHERE id = ?", (simulation_id,)).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "subject_id": row["subject_id"],
+        "term_id": row["term_id"],
+        "phase_id": row["phase_id"],
+        "total": row["total"],
+        "correct_count": row["correct_count"],
+        "incorrect_count": row["total"] - row["correct_count"],
+        "score": row["score"],
+        "duration_seconds": row["duration_seconds"],
+        "created_at": row["created_at"],
+        "items": _load_items(conn, simulation_id),
+    }
+
+
+@router.post("/simulations", status_code=201)
+def create_simulation(body: SimulationIn, conn=Depends(get_db)):
+    # 同一张试卷重试（包括网络断开后刷新）只落一次成绩与进度。
+    conn.execute("BEGIN IMMEDIATE")
+    if body.submission_id:
+        previous = conn.execute("SELECT id FROM simulations WHERE submission_id=?", (body.submission_id,)).fetchone()
+        if previous:
+            conn.rollback()
+            return _load(conn, previous[0])
+    ids = list(dict.fromkeys(body.question_ids))
+    placeholders = ",".join("?" for _ in ids)
+    rows = {
+        row["id"]: row
+        for row in conn.execute(
+            f"SELECT * FROM questions WHERE id IN ({placeholders})", ids
+        )
+    }
+    if len(rows) != len(ids):
+        raise HTTPException(status_code=404, detail="部分题目不存在")
+    try:
+        check_scope(conn, body.subject_id, body.term_id, body.phase_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if any((row["subject_id"], row["term_id"], row["phase_id"]) != (body.subject_id, body.term_id, body.phase_id) for row in rows.values()):
+        raise HTTPException(status_code=400, detail="试卷题目不属于所选范围")
+    # 只收单选/多选/判断；问答不计分，不参与模拟测试
+    selected = [rows[i] for i in ids if rows[i]["type"] in SIMULATION_TYPES]
+    if not selected:
+        raise HTTPException(status_code=400, detail="所选范围没有可用于模拟测试的客观题")
+    if any(body.question_versions.get(str(row["id"])) != row["revision"] for row in selected):
+        raise HTTPException(status_code=409, detail="题库已发生变化，请放弃本场并重新开始考试")
+    try:
+        cur = conn.execute(
+            "INSERT INTO simulations"
+            " (subject_id, term_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
+            " VALUES (?, ?, ?, ?, 0, 0, ?, ?)",
+            (body.subject_id, body.term_id, body.phase_id, len(selected), body.duration_seconds, body.submission_id),
+        )
+        simulation_id = cur.lastrowid
+        correct = 0
+        progress_hits: dict[int, tuple[int, int]] = {}
+        for row in selected:
+            data = serialize_question(row)
+            given = body.answers.get(str(row["id"]), [])
+            is_correct = bool(grade(row, given))
+            correct += int(is_correct)
+            conn.execute(
+                "INSERT INTO simulation_items"
+                " (simulation_id, question_id, stem, type, options, answer_ids,"
+                "  answer_ids_given, is_correct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    simulation_id,
+                    row["id"],
+                    data["stem"],
+                    data["type"],
+                    json.dumps(data["options"], ensure_ascii=False),
+                    json.dumps(data["answer_ids"], ensure_ascii=False),
+                    json.dumps(given, ensure_ascii=False),
+                    int(is_correct),
+                ),
+            )
+            progress_hits[row["id"]] = (int(is_correct), 0 if is_correct else 1)
+        score = round(correct * 100 / len(selected), 1)
+        conn.execute(
+            "UPDATE simulations SET correct_count = ?, score = ? WHERE id = ?",
+            (correct, score, simulation_id),
+        )
+        for question_id, (c, w) in progress_hits.items():
+            conn.execute(
+                "INSERT INTO question_progress"
+                " (question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
+                " VALUES (?, 1, ?, ?, ?, 0, datetime('now'))"
+                " ON CONFLICT(question_id) DO UPDATE SET"
+                " attempts = attempts + 1,"
+                " correct = correct + excluded.correct,"
+                " wrong = wrong + excluded.wrong,"
+                " last_correct = excluded.last_correct,"
+                " mastered = CASE WHEN excluded.last_correct = 0 THEN 0 ELSE mastered END,"
+                " last_answered_at = excluded.last_answered_at",
+                (question_id, c, w, c),
+            )
+        conn.execute("INSERT INTO practice_daily(day,attempts) VALUES (date('now'),?) ON CONFLICT(day) DO UPDATE SET attempts=attempts+excluded.attempts", (len(selected),))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return _load(conn, simulation_id)
+
+
+@router.get("/simulations")
+def list_simulations(
+    subject_id: int | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    conn=Depends(get_db),
+):
+    where, params = "", []
+    if subject_id is not None:
+        where = " WHERE subject_id = ?"
+        params = [subject_id]
+    total = conn.execute("SELECT COUNT(*) FROM simulations" + where, params).fetchone()[0]
+    rows = conn.execute(
+        "SELECT id, subject_id, term_id, phase_id, total, correct_count, score,"
+        " duration_seconds, created_at FROM simulations"
+        + where
+        + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        params + [limit, offset],
+    )
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["incorrect_count"] = row["total"] - row["correct_count"]
+        items.append(item)
+    return {"total": total, "items": items}
+
+
+@router.get("/simulations/{simulation_id}")
+def get_simulation(simulation_id: int, conn=Depends(get_db)):
+    data = _load(conn, simulation_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="成绩不存在")
+    return data
+
+
+@router.delete("/simulations/{simulation_id}", status_code=204)
+def delete_simulation(simulation_id: int, conn=Depends(get_db)):
+    cur = conn.execute("DELETE FROM simulations WHERE id = ?", (simulation_id,))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="成绩不存在")
+    return None

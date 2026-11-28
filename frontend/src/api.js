@@ -4,64 +4,110 @@ export const getToken = () => localStorage.getItem(TOKEN_KEY) || ''
 export const setToken = (t) => localStorage.setItem(TOKEN_KEY, t)
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY)
 
-async function req(path, opts = {}) {
-  const headers = { ...(opts.headers || {}), Authorization: `Bearer ${getToken()}` }
-  const res = await fetch(path, { ...opts, headers })
+function authHeaders(extra = {}) {
+  return { ...extra, Authorization: `Bearer ${getToken()}` }
+}
+
+async function parseError(res) {
   if (res.status === 401) {
     clearToken()
+    window.dispatchEvent(new Event('exam-unauthorized'))
     throw new Error('token 无效，请重新输入')
   }
-  if (!res.ok) {
-    let detail = res.statusText
-    try {
-      const d = await res.json()
-      detail = d.detail || detail
-    } catch {}
-    throw new Error(detail)
+  let detail = res.statusText
+  try {
+    const d = await res.json()
+    if (d.detail) detail = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)
+  } catch {}
+  throw new Error(detail)
+}
+
+async function timedFetch(path, opts = {}) {
+  try {
+    return await fetch(path, { ...opts, signal: AbortSignal.timeout(opts.body instanceof FormData ? 60000 : 15000) })
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') throw new Error('请求超时，请重试')
+    throw new Error('无法连接服务，请检查网络后重试')
   }
+}
+
+async function req(path, opts = {}) {
+  const res = await timedFetch(path, { ...opts, headers: authHeaders(opts.headers || {}) })
+  if (!res.ok) await parseError(res)
   return res.status === 204 ? null : res.json()
 }
+
+const json = (method, body) => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function fetchWithAuth(path) {
+  const res = await timedFetch(path, { headers: authHeaders() })
+  if (!res.ok) await parseError(res)
+  return res
+}
+
+async function upload(path, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await timedFetch(path, { method: 'POST', headers: authHeaders(), body: fd })
+  if (!res.ok) await parseError(res)
+  return res.json()
+}
+
+const scopeQuery = ({ subject_id, term_id, phase_id }) =>
+  new URLSearchParams({ subject_id, term_id, phase_id })
 
 export const api = {
   health: () => req('/api/health'),
   taxonomy: () => req('/api/taxonomy'),
-  createTaxonomy: (data) => req('/api/taxonomy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
-  search: (p) => req('/api/questions?' + new URLSearchParams(p)),
+  createTaxonomy: (data) => req('/api/taxonomy', json('POST', data)),
+  deleteTaxonomy: (kind, id, force = false) =>
+    req(`/api/taxonomy/${kind}/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 
-  async importFile(file, { subject_id, term_id, phase_id }) {
-    const fd = new FormData()
-    fd.append('file', file)
-    const qs = new URLSearchParams({ subject_id, term_id, phase_id })
-    const res = await fetch(`/api/import?${qs}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${getToken()}` },
-      body: fd,
-    })
-    if (res.status === 401) {
-      clearToken()
-      throw new Error('token 无效')
-    }
-    if (!res.ok) {
-      let detail = res.statusText
-      try {
-        const d = await res.json()
-        detail = d.detail || detail
-      } catch {}
-      throw new Error(detail)
-    }
-    return res.json()
-  },
+  search: (params) => req('/api/questions?' + new URLSearchParams(params)),
+  createQuestion: (scope, body) =>
+    req('/api/questions?' + scopeQuery(scope), json('POST', body)),
+  updateQuestion: (id, body) => req(`/api/questions/${id}`, json('PATCH', body)),
+  deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
+  copyQuestions: (body) => req('/api/questions/copy', json('POST', body)),
+  clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
+  exportUrl: (scope) => '/api/export?' + scopeQuery(scope),
 
-  async backup() {
-    const res = await fetch('/api/backup', { headers: { Authorization: `Bearer ${getToken()}` } })
-    if (res.status === 401) { clearToken(); throw new Error('token 无效，请重新输入') }
-    if (!res.ok) throw new Error('备份下载失败')
+  quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
+  recordProgress: (body) => req('/api/progress', json('POST', body)),
+  progressSummary: (params = {}) =>
+    req('/api/progress/summary' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
+  wrongQuestions: (params) => req('/api/wrong-questions?' + new URLSearchParams(params)),
+  setMastered: (id, mastered = true) =>
+    req(`/api/wrong-questions/${id}/mastered`, json('POST', { mastered })),
+
+  createSimulation: (body) => req('/api/simulations', json('POST', body)),
+  simulations: (params = {}) =>
+    req('/api/simulations' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
+  simulation: (id) => req(`/api/simulations/${id}`),
+  deleteSimulation: (id) => req(`/api/simulations/${id}`, { method: 'DELETE' }),
+
+  stats: () => req('/api/stats'),
+
+  importFile: (file, scope) => upload('/api/import?' + scopeQuery(scope), file),
+  backup: async () => {
+    const res = await timedFetch('/api/backup', { headers: authHeaders() })
+    if (!res.ok) await parseError(res)
     return res.blob()
   },
-  restore(file) {
-    const body = new FormData()
-    body.append('file', file)
-    return req('/api/restore', { method: 'POST', body })
-  },
-  deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
+  restore: (file) => upload('/api/restore', file),
+  downloadExport: async (scope) => saveBlob(await (await fetchWithAuth(api.exportUrl(scope))).blob(), 'exam-questions.json'),
+  downloadBackup: async () => saveBlob(await api.backup(), 'exam-backup.db'),
 }

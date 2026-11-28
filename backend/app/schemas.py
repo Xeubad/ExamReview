@@ -1,18 +1,36 @@
-"""请求/响应模型。题库极简：只有题目和答案。"""
+"""请求/响应模型。"""
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
+QuestionType = Literal["qa", "single", "multiple", "judgment"]
+
+
+class OptionIn(BaseModel):
+    id: str = Field(min_length=1, max_length=4, description="选项标识，如 A")
+    text: str = Field(min_length=1, max_length=500, description="选项文本")
+
 
 class QuestionIn(BaseModel):
-    stem: str = Field(min_length=1, description="题目原文")
-    answer: str = Field(min_length=1, description="答案原文")
+    stem: str = Field(min_length=1, max_length=5000, description="题目原文")
+    answer: str = Field(default="", max_length=5000, description="答案原文；选择题可留空由服务端派生")
+    type: QuestionType = Field(default="qa", description="qa / single / multiple / judgment")
+    options: list[OptionIn] | None = None
+    answer_ids: list[str] | None = None
 
 
-class QuestionOut(QuestionIn):
+class QuestionOut(BaseModel):
+    revision: str
     id: int
     subject_id: int
     term_id: int
     phase_id: int
+    stem: str
+    answer: str
+    type: str
+    options: list[OptionIn]
+    answer_ids: list[str]
     created_at: str
 
 
@@ -22,7 +40,41 @@ class ImportResult(BaseModel):
     total: int
 
 
+class CopyQuestionsIn(BaseModel):
+    question_ids: list[int] = Field(min_length=1, max_length=200)
+    subject_id: int
+    term_id: int
+    phase_id: int
+
+
 class TaxonomyIn(BaseModel):
     subject: str = Field(min_length=1, max_length=100)
     term: str = Field(min_length=1, max_length=100)
     phase: str = Field(min_length=1, max_length=100)
+
+
+class TaxonomyNodeIn(BaseModel):
+    kind: Literal["subject", "term", "phase"]
+    name: str = Field(min_length=1, max_length=100)
+    parent_id: int | None = None
+
+
+class AnswerIn(BaseModel):
+    question_id: int
+    answer_ids: list[str] = Field(default_factory=list)
+    is_correct: bool | None = Field(default=None, description="问答题自评；选择题忽略")
+
+
+class MasteredIn(BaseModel):
+    mastered: bool = True
+
+
+class SimulationIn(BaseModel):
+    submission_id: str | None = Field(default=None, min_length=1, max_length=100)
+    subject_id: int
+    term_id: int
+    phase_id: int
+    question_ids: list[int] = Field(min_length=1, max_length=200)
+    question_versions: dict[str, str] = Field(default_factory=dict)
+    answers: dict[str, list[str]] = Field(default_factory=dict)
+    duration_seconds: int = Field(default=0, ge=0, le=86400)

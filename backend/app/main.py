@@ -8,13 +8,14 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .config import APP_TOKEN, BASE_DIR
 from .db import init_db
-from .routers import backup, import_, questions
+from .routers import backup, import_, progress, questions, simulations
 
 
 @asynccontextmanager
@@ -25,7 +26,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="ExamReview", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ExamReview", version="0.6.0", lifespan=lifespan)
 
 
 # 开发期前端跨域（生产同源，不触发）
@@ -39,6 +40,8 @@ app.add_middleware(
 
 app.include_router(questions.router)
 app.include_router(import_.router)
+app.include_router(progress.router)
+app.include_router(simulations.router)
 app.include_router(backup.router)
 
 
@@ -48,7 +51,21 @@ def health():
     return {"ok": True}
 
 
-# 前端静态托管：frontend/dist 存在时挂到根路径
+# 前端静态托管：frontend/dist 存在时挂到根路径，并回退到 index.html 支持前端路由
 _frontend = BASE_DIR / "frontend" / "dist"
-if _frontend.exists():
-    app.mount("/", StaticFiles(directory=_frontend, html=True), name="frontend")
+if (_frontend / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=_frontend / "assets"), name="assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa(full_path: str):
+    if full_path == "api" or full_path.startswith(("api/", "health")):
+        raise HTTPException(status_code=404, detail="Not Found")
+    index = _frontend / "index.html"
+    if not index.exists():
+        raise HTTPException(status_code=404, detail="前端未构建")
+    if full_path:
+        candidate = (_frontend / full_path).resolve()
+        if candidate.is_file() and _frontend.resolve() in candidate.parents:
+            return FileResponse(candidate)
+    return FileResponse(index)

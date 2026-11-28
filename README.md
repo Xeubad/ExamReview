@@ -1,129 +1,135 @@
-# ExamReview · 背题与检索
+# ExamReview · 复习与刷题
 
-> 一个极简的考试复习题库平台：**只存题目和答案**，模糊检索 + 背题模式。
-> 单用户、token 登录、SQLite、FastAPI + Vue3、Docker 单容器。
+个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，单用户 token 登录，Docker 单容器部署。
 
-## 功能
+## 功能与页面
 
-- 科目 → 学期 → 阶段（期中/期末）四级分类
-- 模糊检索（题目 / 答案，中文友好，支持空格分隔多个关键词）
-- 题目与答案默认一起显示；开启「隐藏答案 · 背题」后，可逐题查看答案
-- 搜索框始终可见，题目与答案高亮命中词，支持代码块和行内代码
-- 导入 JSON / CSV / Excel（.xlsx），题干自动去重
-- 备份 API：下载一致性 SQLite 快照，支持恢复备份
-- 检索结果分页，每页 50 条
-- 自建科目、学期和阶段
-- 认证失败按连接地址限流
+| 页面 | 路径 | 功能 |
+|---|---|---|
+| 复习 | `/` | 科目 → 学期 → 阶段选择，多关键词检索题干、答案及选项，安全高亮、代码展示、隐藏答案背题、分页 |
+| 刷题 | `/quiz` | 问答、单选、多选、判断；随机、顺序、未做、错题四种抽题方式；答题卡、前后跳转、键盘操作、即时判分、问答自评、结果回顾 |
+| 模拟 | `/simulation` | 客观题抽题、限时作答、刷新续考、到期交卷、失败重试、成绩历史和逐题快照 |
+| 错题本 | `/wrong` | 自动收录错题、按题型筛选、标记或取消掌握、错题练习、范围内进度统计 |
+| 管理 | `/manage` | 题目增删改、勾选跨范围复制、按范围清空、JSON/CSV/XLSX 导入、JSON/HTML/文本粘贴预览、导出、分类管理、完整备份恢复、学习统计 |
+
+单选和判断题选择后立即判分；答对后可自动下一题。多选需提交。问答题先查看参考答案，再自行评价。刷题支持数字 1–8 / A–H 选项、左右键翻题、多选回车提交；输入控件获得焦点时不触发快捷键。
+
+题目、进度和成绩统一存服务器。模拟考试草稿保存在当前浏览器，刷新或离开页面后仍按原截止时间计时；超时交卷失败时保留答案，手动重试使用同一提交 ID 防止重复记分。模拟仅支持客观题，是个人练习工具，计时来自浏览器。每题带版本标识，开考后题目被编辑或删除重建时拒绝按新题判分，需放弃旧场次重新开考。
 
 ## 快速开始（本地）
-
-首次使用需准备 Python 虚拟环境及前端依赖：
 
 ```bash
 python3 -m venv backend/.venv
 backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
 cd frontend && npm ci && cd ..
-```
-
-在项目根目录启动前后端：
-
-```bash
 ./scripts/dev.sh
 ```
 
-首次启动时，如项目根目录不存在 `.env`，脚本会生成随机 token 并写入 `.env`。本机打开 `http://127.0.0.1:5173`；同一局域网内的其他设备打开启动日志中的 `Network` 地址，使用 `.env` 中的 `APP_TOKEN` 登录。前端监听局域网，后端由前端代理，仍只监听本机。局域网 HTTP 不加密，请仅在可信网络中使用。按 `Ctrl+C` 同时停止两个服务；启动前请确保 8000 和 5173 端口可用。脚本会优先使用当前环境中的 `APP_TOKEN` 等环境变量。
-
-## 复习与查找
-
-1. 选择科目、学期和期中/期末；只显示已有题目的范围。
-2. 平时直接阅读题目与答案。需要自测时，勾选「隐藏答案 · 背题」，再逐题点击「查看答案」。
-3. 查找时在顶部输入题目或答案片段，点击「搜索」或按回车；多个关键词用空格分开。提交搜索会直接显示答案，并高亮命中词。
-4. 点击「清空搜索」恢复当前范围的全部题目；没有关键词时，列表标为「全部题目」，不显示为检索结果。
-
-手机上搜索栏在滚动时保持可用，代码过长可在代码框内左右滑动。所有题库内容均作为文字安全显示，不执行 HTML。
+首次启动时，脚本会在不存在根目录 `.env` 时生成随机 `APP_TOKEN`。打开 `http://127.0.0.1:5173`，使用 `.env` 中的 token 登录；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 停止服务，启动前确保 8000 和 5173 端口可用。
 
 ## 题库格式
 
-**JSON（标准，智能体产出用这个）**
+旧的二列问答格式保持兼容：
+
+```json
+{"questions":[{"stem":"OSI 第二层是？","answer":"数据链路层"}]}
+```
+
+新增结构化题型：
 
 ```json
 {
   "questions": [
-    { "stem": "TCP 三次握手的第三次握手，客户端发送的是？", "answer": "ACK" },
-    { "stem": "OSI 七层模型从下往上第二层是？", "answer": "数据链路层" }
+    {
+      "type": "single",
+      "stem": "TCP 工作在哪一层？",
+      "options": [{"id":"A","text":"传输层"},{"id":"B","text":"网络层"}],
+      "answer_ids": ["A"]
+    },
+    {"type":"judgment","stem":"HTTP 是应用层协议。","answer_ids":["A"]}
   ]
 }
 ```
 
-**CSV / Excel（.xlsx）**：首行表头为 `stem,answer`（或中文 `题目,答案`）；Excel 读取第一个工作表。
+- `type`：`qa` / `single` / `multiple` / `judgment`；省略时按字段推断，没有选项时为问答。
+- 问答必须有非空 `answer`，不能带选项。客观题必须有 2–8 个选项和有效 `answer_ids`；单选和判断恰好一个正确答案。判断未给选项时自动补 A=对、B=错。
+- 客观题未显式提供 `answer_ids` 时，会从 `answerText` / `answer` / `答案` 自动映射：选项 id（`B`）、选项文本（`传输层`）、字母前缀（`A. 传输层`、`（A）传输层`、`选A`）、多选连写（`AC`、`A、C`、`A. 甲；C. 丙`）；判断题支持 正确/错误/√/×/对/错/T/F/是/否。文本必须唯一命中选项，歧义或无法映射时整批报错；显式 `answer_ids` 始终优先。
+- 兼容 QuizMaster 的 `content`、`options[{id,text}]`、`answerOptionIds`、`answerText`，也可从选项的 `is_correct` 推导答案。
+- CSV / XLSX 首行使用 `stem,answer` 或 `题目,答案`，客观题增加 `type,options,answer_ids`；数组单元格用 JSON。XLSX 读取第一个工作表。
+- 管理页支持粘贴 JSON，以及按「1. 题干 / A. 选项 / 答案：AC」排列的 HTML 或文本；预览后再导入。AI 输出常见的外层 Markdown 代码围栏（```json … ```）会自动剥离。文本解析用于提取题目和答案，不单独保存解析字段。
+- 单次最多 20000 条，文件默认最大 10 MB。除全空 CSV/XLSX 行外，非法题目使整批失败；标准导入不会静默漏行。题干规范化后在**同一科目、学期、阶段内**去重，重复计入跳过，同一题干可存在于不同范围。
+- 导入响应为 `{imported, skipped, total, skipped_items}`；`skipped_items` 提供跳过题目的序号、题干前 80 字符与原因（最多 50 条），界面与 `scripts/import_dir.py` 均会显示明细。
+- 分类由导入时选择，不写入文件。JSON 导出包含可再次导入的题型和答案。
 
-> 分类（科目/学期/阶段）由导入时选择或目录路径决定，不写进文件。
+## 现有数据升级
 
-## 题库源文件夹（智能体工作流）
+v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原题保留为 `qa`，不从原有问答猜测选项。v0.7 起题干唯一键改为（题干哈希, 科目, 学期, 阶段）复合索引，启动时在事务内重建 `questions` 表，保留题目 id、进度与模拟快照，并做外键完整性检查。迁移幂等；升级前请先备份 SQLite 文件或下载备份。
 
+完整备份包含题库、分类、答题进度、掌握状态、每日活动和模拟成绩快照。恢复前验证结构、题型和引用关系，再以事务替换全部数据。旧版仅含四张题库表的备份也可恢复，附属学习数据为空。**恢复会覆盖当前全部数据，请先下载当前备份。**
+
+删除题目或分类会删除对应学习进度，历史模拟快照仍保留原题文本；删除成绩不撤销已累计的练习进度。最近七天活动按 UTC 日期累计作答次数，包含模拟交卷。
+
+原 QuizMaster 的 5 道演示题仅作为 `backend/tests/fixtures/quizmaster.json` 导入兼容夹具，不导入正式题库。其未实现的知识库路由没有迁入。
+
+## 题库源文件夹
+
+```text
+题库源/2026-2027-1/计算机网络/期中/
+├── 原始/       # 老师给的材料
+└── 题库.json   # 人工复核后的题目
 ```
-题库源/
-└── 2026-2027-1/
-    └── 计算机网络/
-        ├── 期中/
-        │   ├── 原始/          # 老师给的 Word/PDF/TXT/图片
-        │   └── 题库.json      # 智能体分析后的产出
-        └── 期末/
-```
 
-1. 原始材料放进 `原始/`
-2. 用 `scripts/analyze_prompt.md` 提示智能体 → 生成 `题库.json`
-3. 人复核
-4. `python scripts/import_dir.py` 扫目录导入（路径自动映射为科目/学期/阶段）
+可用 `scripts/analyze_prompt.md` 辅助整理材料，复核后执行 `python scripts/import_dir.py`，按目录路径映射分类导入。
 
-恢复备份会替换当前全部数据，请先下载现有备份；恢复文件大小受 `UPLOAD_MAX_MB` 限制。
+## API
+
+除健康检查外均需 `Authorization: Bearer <APP_TOKEN>`；交互文档在 `/docs`。
+
+| 接口 | 用途 |
+|---|---|
+| `GET/POST /api/taxonomy`、`DELETE /api/taxonomy/{kind}/{id}` | 分类读取、逐级或整组创建、删除（有题需 `force=true`） |
+| `GET/POST/DELETE /api/questions`、`PATCH/DELETE /api/questions/{id}` | 检索、新增、按范围清空（需 `force=true`）、编辑、删除 |
+| `POST /api/questions/copy` | 跨范围复制题目；目标范围重复题干跳过，不复制进度、错题与模拟记录 |
+| `GET /api/quiz` | 范围、题型、数量、模式抽题 |
+| `POST /api/progress`、`GET /api/progress/summary` | 服务端判分 / 问答自评、进度 |
+| `GET /api/wrong-questions`、`POST /api/wrong-questions/{id}/mastered` | 错题、掌握状态切换 |
+| `GET/POST /api/simulations`、`GET/DELETE /api/simulations/{id}` | 交卷、历史、详情、删除 |
+| `POST /api/import`、`GET /api/export` | 导入、JSON 导出 |
+| `GET /api/backup`、`POST /api/restore` | SQLite 完整备份恢复 |
+| `GET /api/stats`、`GET /api/health` | 学习统计、健康检查 |
 
 ## Docker 部署
 
 ```bash
-# 构建前端
 cd frontend && npm ci && npm run build && cd ..
-
-# 启动
 cd docker
-cp .env.example .env          # 在 .env 中填写 openssl rand -hex 32 生成的 token
-docker compose up -d --build   # http://<host>:8080
+cp .env.example .env   # 填写 openssl rand -hex 32 生成的 APP_TOKEN
+# 已有 docker/.env 时直接编辑，勿覆盖现有配置
+docker compose up -d --build
 ```
 
-- `.env.example` 是模板；Compose 需要读取 `docker/.env`，必须填写真实的随机 token。登录时使用该文件中的 token。
-- 数据卷：`docker/data/`，可通过 `/api/backup` 下载备份（需 Bearer token）；Linux 上目录必须可由容器内 UID 1000 写入。
-- **HTTPS**：本镜像不含 TLS，由外部反代（Nginx / 云 SLB）处理。应用按直接连接地址限制认证失败；反代后的客户端可能共享同一限额，应同时在反代按真实客户端 IP 限流。
+访问 `http://<host>:8080`。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。
 
-### 依赖下载失败
+数据卷为 `docker/data/`，与本地开发的 `data/` 独立；Linux 宿主目录须可由容器 UID 1000 写入。迁移已有数据时应显式使用备份恢复。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
 
-构建时默认从 PyPI 下载依赖。如服务器访问 PyPI 较慢，可在 `docker/.env` 设置可信 HTTPS 镜像源，例如：
+依赖默认从 PyPI 下载；可在 `docker/.env` 设置可信 HTTPS `PIP_INDEX_URL`，再执行 `docker compose --progress=plain build`。
 
-```dotenv
-PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-```
+## 配置与测试
 
-然后重新执行 `docker compose --progress=plain build`。如仍失败，请查看 pip 输出中最早的 `ERROR` 或 `Traceback`，确认是网络、证书还是依赖问题。
-
-## 配置
-
-| 环境变量 | 说明 | 默认 |
-|---|---|---|
-| `APP_TOKEN` | 访问 token（必填） | — |
-| `DATABASE_PATH` | SQLite 路径 | `data/exam.db` |
-| `UPLOAD_MAX_MB` | 上传上限 | `10` |
-| `SEARCH_LIMIT` | 检索默认条数 | `50` |
-| `PIP_INDEX_URL` | Docker 构建依赖的 Python 包索引 | `https://pypi.org/simple` |
-
-## 测试
+| 环境变量 | 默认 / 说明 |
+|---|---|
+| `APP_TOKEN` | 必填 |
+| `DATABASE_PATH` | `data/exam.db` |
+| `UPLOAD_MAX_MB` | `10` |
+| `SEARCH_LIMIT` | API 默认 `50`，界面每页 `20` |
+| `PIP_INDEX_URL` | Docker 构建默认 `https://pypi.org/simple` |
 
 ```bash
 cd backend && .venv/bin/python -m pytest -q
 cd ../frontend && npm test && npm run build
 ```
 
-## 架构文档
-
-见 `docs/架构与开发文档.md`（v0.5 定稿）。
+设计与验证细节见 [架构文档](docs/架构与开发文档.md)、[融合设计](docs/superpowers/specs/2026-11-17-quizmaster-fusion-design.md)及[实施记录](docs/superpowers/plans/2026-11-17-quizmaster-fusion.md)。
 
 ## License
 

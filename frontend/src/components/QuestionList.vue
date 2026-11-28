@@ -1,6 +1,8 @@
 <script setup>
 import { ref, watch } from 'vue'
+import QuestionOptions from './QuestionOptions.vue'
 import QuestionText from './QuestionText.vue'
+import { TYPE_LABELS } from '../lib/quiz.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -32,8 +34,19 @@ function toggle(id) {
       </div>
       <QuestionText class="question-text" :text="question.stem" :query="query" />
       <div v-show="!hideAnswers || open.has(question.id)" :id="`answer-${question.id}`" class="answer">
-        <span class="answer-label">答案</span>
-        <QuestionText :text="question.answer" :query="query" />
+        <span class="answer-label">
+          <span v-if="question.type !== 'qa'" class="type-chip">{{ TYPE_LABELS[question.type] }}</span>
+          答案
+        </span>
+        <div>
+          <QuestionOptions
+            v-if="question.options.length"
+            mode="review"
+            :question="question"
+            :model-value="[]"
+          />
+          <QuestionText :text="question.answer" :query="query" />
+        </div>
       </div>
     </article>
   </div>

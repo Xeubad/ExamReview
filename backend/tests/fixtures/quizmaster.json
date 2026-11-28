@@ -1,0 +1,111 @@
+[
+  {
+    "number": 1,
+    "content": "计算机连网的主要目的是（）",
+    "type": "single",
+    "options": [
+      {
+        "id": "A",
+        "text": "资源共享"
+      },
+      {
+        "id": "B",
+        "text": "共用一个硬盘"
+      },
+      {
+        "id": "C",
+        "text": "节省经费"
+      },
+      {
+        "id": "D",
+        "text": "提高可靠性"
+      }
+    ],
+    "answerText": "A",
+    "answerOptionIds": ["A"]
+  },
+  {
+    "number": 2,
+    "content": "下面关于计算机软件的描述正确的是（）",
+    "type": "single",
+    "options": [
+      {
+        "id": "A",
+        "text": "它是系统赖以工作的实体"
+      },
+      {
+        "id": "B",
+        "text": "它是计算机的硬件"
+      },
+      {
+        "id": "C",
+        "text": "它是计算机的桌面"
+      },
+      {
+        "id": "D",
+        "text": "它是指计算机的程序及文档"
+      }
+    ],
+    "answerText": "D",
+    "answerOptionIds": ["D"]
+  },
+  {
+    "number": 3,
+    "content": "以下哪些是计算机病毒的特征？（多选）",
+    "type": "multiple",
+    "options": [
+      {
+        "id": "A",
+        "text": "传染性"
+      },
+      {
+        "id": "B",
+        "text": "潜伏性"
+      },
+      {
+        "id": "C",
+        "text": "破坏性"
+      },
+      {
+        "id": "D",
+        "text": "可预见性"
+      }
+    ],
+    "answerText": "ABC",
+    "answerOptionIds": ["A", "B", "C"]
+  },
+  {
+    "number": 4,
+    "content": "CPU是计算机的核心部件。",
+    "type": "judgment",
+    "options": [
+      {
+        "id": "A",
+        "text": "对"
+      },
+      {
+        "id": "B",
+        "text": "错"
+      }
+    ],
+    "answerText": "A",
+    "answerOptionIds": ["A"]
+  },
+  {
+    "number": 5,
+    "content": "RAM是只读存储器。",
+    "type": "judgment",
+    "options": [
+      {
+        "id": "A",
+        "text": "对"
+      },
+      {
+        "id": "B",
+        "text": "错"
+      }
+    ],
+    "answerText": "B",
+    "answerOptionIds": ["B"]
+  }
+]

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from ..auth import require_token
 from ..config import UPLOAD_MAX_MB
 from ..db import get_db
-from ..services.importer import import_rows, parse_csv, parse_json, parse_xlsx
+from ..services.importer import MAX_SKIPPED_ITEMS, import_rows, parse_csv, parse_json, parse_xlsx
 
 router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_token)])
 
@@ -43,7 +43,12 @@ async def import_file(
         raise HTTPException(status_code=400, detail=f"解析失败: {e}")
 
     try:
-        imported, skipped = import_rows(conn, rows, subject_id, term_id, phase_id)
+        imported, skipped, skipped_items = import_rows(conn, rows, subject_id, term_id, phase_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"imported": imported, "skipped": skipped, "total": len(rows)}
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "total": len(rows),
+        "skipped_items": skipped_items[:MAX_SKIPPED_ITEMS],
+    }

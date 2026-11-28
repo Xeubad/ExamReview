@@ -1,0 +1,163 @@
+/** 把纯文本或网页里复制的题目解析成导入行，纯函数，node --test 可直接测试。 */
+
+const ENTITIES = {
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+}
+
+export function htmlToText(html) {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;|&amp;|&lt;|&gt;|&quot;|&#39;|&apos;/g, (m) => ENTITIES[m] || m)
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/\r\n?/g, '\n')
+}
+
+const QUESTION_LINE = /^(\d+)\s*[.、．)）]\s*(.*)$/
+const OPTION_LINE = /^([A-Za-z])\s*[.、．)）]\s*(.+)$/
+const ANSWER_LINE = /^答案\s*[:：]?\s*(.+)$/
+const EXPLAIN_LINE = /^(解析|分析)\s*[:：]/
+const MULTIPLE_MARK = /[【\[(（]\s*(多选|多选题|多项选择)\s*[】\])）]/
+const JUDGMENT_MARK = /[【\[(（]\s*判断(题)?\s*[】\])）]/
+const TYPE_MARK = /[【\[(（]\s*(单选|单选题|多选|多选题|多项选择|判断|判断题|问答|简答)\s*[】\])）]/g
+const FENCE_LINE = /^```/
+
+/** 剥离整段包裹的 Markdown 代码围栏；AI 常把 JSON 放在 ```json 里。 */
+export function stripCodeFence(input) {
+  const text = String(input || '').trim()
+  const match = text.match(/^```[^\r\n`]*\r?\n([\s\S]*?)\r?\n?```$/)
+  return match ? match[1].trim() : text
+}
+
+/** 围栏外的 Markdown 行去掉引用、标题、列表和加粗标记。 */
+function cleanMarkdownLine(line) {
+  return line
+    .replace(/^>\s?/, '')
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .trim()
+}
+
+function detectType(stem, options, answerIds) {
+  const hasChoice = Boolean(options && options.length)
+  if (JUDGMENT_MARK.test(stem)) return 'judgment'
+  if (MULTIPLE_MARK.test(stem)) return 'multiple'
+  if (hasChoice && answerIds && answerIds.length > 1) return 'multiple'
+  if (hasChoice) return 'single'
+  return 'qa'
+}
+
+function parseAnswerIds(raw, options) {
+  const text = String(raw || '').trim()
+  if (!text) return []
+  if (options.length) {
+    const judgment = text.replace(/[。.]$/, '')
+    if (judgment === '对' || judgment === '正确' || judgment === '√') return ['A']
+    if (judgment === '错' || judgment === '错误' || judgment === '×') return ['B']
+    const byId = text.match(/[A-Za-z]/g)
+    if (byId) {
+      const ids = [...new Set(byId.map((c) => c.toUpperCase()))].filter((id) =>
+        options.some((option) => option.id === id),
+      )
+      if (ids.length) return ids
+    }
+    const byText = options.filter((option) => text.includes(option.text)).map((option) => option.id)
+    if (byText.length) return byText
+  }
+  return []
+}
+
+/**
+ * 解析「编号题目 + A/B/C 选项 + 答案」的文本，兼容从网页复制的 HTML。
+ * 解析不了的块会被跳过，并在 skipped 中计数。
+ */
+export function parseQuizText(input) {
+  const source = stripCodeFence(input)
+  const text = /<(?:p|div|br|li|ol|ul|table|section|html)\b/i.test(source) ? htmlToText(source) : source.replace(/\r\n?/g, '\n')
+  const rows = []
+  const skipped = []
+  let current = null
+  let inFence = false
+
+  const finish = () => {
+    if (!current) return
+    const stem = current.stem
+      .split('\n')
+      .map((line) => line.replace(/[ \t\u3000]+/g, ' ').trim())
+      .join('\n')
+      .trim()
+    if (!stem) {
+      skipped.push(current)
+      current = null
+      return
+    }
+    const type = detectType(
+      stem,
+      current.options,
+      parseAnswerIds(current.answerText, current.options),
+    )
+    const options = type === 'qa' ? [] : type === 'judgment' && !current.options.length ? [{ id: 'A', text: '对' }, { id: 'B', text: '错' }] : current.options
+    const answerIds = type === 'qa' ? [] : parseAnswerIds(current.answerText, options)
+    const row = { stem: stem.replace(TYPE_MARK, '').trim(), type }
+    if (options.length) {
+      row.options = options
+      row.answer_ids = answerIds
+    }
+    if (type === 'qa') row.answer = (current.answerText || '').trim()
+    rows.push(row)
+    current = null
+  }
+
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim()
+    const isFence = FENCE_LINE.test(trimmed)
+    if (isFence) inFence = !inFence
+    const line = isFence || inFence ? trimmed : cleanMarkdownLine(trimmed)
+    if (!line && !inFence) continue
+    if (EXPLAIN_LINE.test(line)) { if (current) current.explaining = true; continue }
+    const question = line.match(QUESTION_LINE)
+    if (question) {
+      finish()
+      current = { stem: question[2] || '', options: [], answerText: '' }
+      continue
+    }
+    if (!current || current.explaining) continue
+    const answer = line.match(ANSWER_LINE)
+    if (answer) {
+      current.answerText = answer[1]
+      continue
+    }
+    if (current.answerText) {
+      current.answerText += `\n${line}`
+      continue
+    }
+    const option = line.match(OPTION_LINE)
+    if (option && !current.answerText) {
+      current.options.push({ id: option[1].toUpperCase(), text: option[2].trim() })
+      continue
+    }
+    if (current.options.length) {
+      const last = current.options[current.options.length - 1]
+      last.text = `${last.text}${inFence || isFence ? '\n' : ' '}${line}`.trim()
+    } else {
+      current.stem = `${current.stem}${inFence || isFence ? '\n' : ' '}${line}`.trim()
+    }
+  }
+  finish()
+
+  const valid = rows.filter((row) => {
+    if (row.type === 'qa') return Boolean(row.answer)
+    return row.options.length >= 2 && row.answer_ids.length > 0
+  })
+  return { rows: valid, skipped: rows.length - valid.length + skipped.length }
+}

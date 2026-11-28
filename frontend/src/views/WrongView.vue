@@ -1,0 +1,145 @@
+<script setup>
+import { onMounted, ref, watch } from 'vue'
+
+import Pagination from '../components/Pagination.vue'
+import QuestionOptions from '../components/QuestionOptions.vue'
+import QuestionText from '../components/QuestionText.vue'
+import ScopePicker from '../components/ScopePicker.vue'
+import { api } from '../api.js'
+import { TYPE_LABELS, answerText } from '../lib/quiz.js'
+import { currentPhase, currentSubject, scopeReady, store } from '../store'
+
+const PAGE_SIZE = 20
+const items = ref([])
+const total = ref(0)
+const offset = ref(0)
+const type = ref('')
+const mastered = ref(false)
+const summary = ref(null)
+const error = ref('')
+const loading = ref(false)
+const busyId = ref(null)
+
+let requestVersion = 0
+
+async function load(reset = true) {
+  const version = ++requestVersion
+  if (reset) offset.value = 0
+  items.value = []
+  total.value = 0
+  error.value = ''
+  summary.value = null
+  loading.value = false
+  if (!scopeReady.value) return
+  loading.value = true
+  try {
+    const [data, progress] = await Promise.all([api.wrongQuestions({
+      ...store.scope,
+      type: type.value,
+      mastered: mastered.value,
+      limit: PAGE_SIZE,
+      offset: offset.value,
+    }), api.progressSummary(store.scope)])
+    if (version !== requestVersion) return
+    if (data.total > 0 && offset.value >= data.total) {
+      offset.value = Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE
+      return load(false)
+    }
+    summary.value = progress.overall
+    items.value = data.items
+    total.value = data.total
+  } catch (err) {
+    if (version === requestVersion) error.value = err.message
+  } finally {
+    if (version === requestVersion) loading.value = false
+  }
+}
+
+async function master(id) {
+  busyId.value = id
+  try {
+    await api.setMastered(id, !mastered.value)
+    await load(false)
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    busyId.value = null
+  }
+}
+
+watch([type, mastered], () => load())
+watch(
+  () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
+  () => load(),
+)
+onMounted(() => load())
+</script>
+
+<template>
+  <div class="view">
+    <ScopePicker />
+    <div v-if="summary" class="score-grid panel">
+      <div><strong>{{ summary.attempts }}</strong><span>作答次数</span></div>
+      <div><strong>{{ summary.accuracy }}%</strong><span>正确率</span></div>
+      <div><strong>{{ summary.answered }}</strong><span>已练题数</span></div>
+      <div><strong>{{ summary.mastered }}</strong><span>已掌握</span></div>
+    </div>
+
+    <section class="results" :aria-busy="loading">
+      <div class="results-heading">
+        <div>
+          <h2>错题本 <span class="result-count">{{ total }} 题</span></h2>
+          <p class="scope-caption">{{ currentSubject?.name }} · {{ currentPhase?.name }} · 答错后自动收录，标记「已掌握」后移出</p>
+        </div>
+        <div class="heading-actions">
+          <select v-model="mastered" aria-label="掌握状态">
+            <option :value="false">待复习</option><option :value="true">已掌握</option>
+          </select>
+          <select v-model="type" aria-label="题型过滤">
+            <option value="">全部题型</option>
+            <option v-for="(label, value) in TYPE_LABELS" :key="value" :value="value">{{ label }}</option>
+          </select>
+          <router-link class="secondary-button" to="/quiz?mode=wrong">开始错题练习</router-link>
+        </div>
+      </div>
+
+      <p v-if="error" class="message error" role="alert">{{ error }}</p>
+      <p v-else-if="loading" class="state-message">正在加载错题…</p>
+      <p v-else-if="!items.length" class="state-message">当前范围没有{{ mastered ? '已掌握的题目' : '待复习的错题' }}。可以前往刷题页开始练习。</p>
+
+      <div v-else class="question-list">
+        <article v-for="item in items" :key="item.id" class="question-item">
+          <div class="question-heading">
+            <h3 class="question-number">
+              <span class="type-chip">{{ TYPE_LABELS[item.type] }}</span>
+              错 {{ item.wrong_count }} 次
+            </h3>
+            <button class="answer-toggle" :disabled="busyId === item.id" @click="master(item.id)">
+              {{ busyId === item.id ? '处理中…' : mastered ? '取消掌握' : '标记已掌握' }}
+            </button>
+          </div>
+          <QuestionText class="question-text" :text="item.stem" />
+          <QuestionOptions
+            v-if="item.options.length"
+            mode="review"
+            :question="item"
+            :model-value="[]"
+          />
+          <div class="answer">
+            <span class="answer-label">答案</span>
+            <QuestionText :text="item.answer" />
+          </div>
+          <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}；正确答案：{{ answerText(item) }}</p>
+        </article>
+      </div>
+
+      <Pagination
+        :total="total"
+        :limit="PAGE_SIZE"
+        :offset="offset"
+        :busy="loading"
+        @change="(delta) => { offset = Math.max(0, offset + delta * PAGE_SIZE); load(false) }"
+      />
+    </section>
+  </div>
+</template>
