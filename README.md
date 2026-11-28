@@ -18,14 +18,46 @@
 
 ## 快速开始（本地）
 
+安装依赖（首次）：
+
 ```bash
 python3 -m venv backend/.venv
 backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
 cd frontend && npm ci && cd ..
+```
+
+### 一键启动
+
+```bash
 ./scripts/dev.sh
 ```
 
-首次启动时，脚本会在不存在根目录 `.env` 时生成随机 `APP_TOKEN`。打开 `http://127.0.0.1:5173`，使用 `.env` 中的 token 登录；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 停止服务，启动前确保 8000 和 5173 端口可用。
+首次启动时，脚本会在不存在根目录 `.env` 时生成随机 `APP_TOKEN`。打开 `http://127.0.0.1:5173`，使用 `.env` 中的 token 登录；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 同时停止两个服务，启动前确保 8000 和 5173 端口可用。
+
+### 手动分别启动（开发模式）
+
+```bash
+# 终端 1：后端 API，监听 127.0.0.1:8000
+# 首次执行；已有 .env 请直接编辑，勿覆盖
+cp .env.example .env   # 填写 APP_TOKEN（openssl rand -hex 32）
+backend/.venv/bin/python -m uvicorn backend.app.main:app \
+  --host 127.0.0.1 --port 8000 --env-file .env
+
+# 终端 2：前端 Vite 开发服务器，监听 5173
+cd frontend && npm run dev
+```
+
+访问 `http://127.0.0.1:5173`，`/api` 与 `/health` 由 Vite 代理到 8000。首次启动自动建库并执行幂等迁移，默认数据库为 `data/exam.db`，可用 `DATABASE_PATH` 覆盖。
+
+### 单端口运行构建版
+
+```bash
+cd frontend && npm run build && cd ..
+backend/.venv/bin/python -m uvicorn backend.app.main:app \
+  --host 127.0.0.1 --port 8000 --env-file .env
+```
+
+访问 `http://127.0.0.1:8000`，API 与前端页面同端口提供，`/quiz` 等前端路由可直达或刷新。
 
 ## 题库格式
 
