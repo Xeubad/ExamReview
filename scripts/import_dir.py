@@ -77,10 +77,12 @@ def main() -> None:
             print(f"[失败] {jf}: {e}")
             continue
 
-        imported, skipped = import_rows(conn, rows, sid, tid, pid)
+        imported, skipped, skipped_items = import_rows(conn, rows, sid, tid, pid)
         total_imported += imported
         total_skipped += skipped
         print(f"[OK] {jf.relative_to(source)} → 导入 {imported}，跳过 {skipped}")
+        for item in skipped_items[:5]:
+            print(f"    - 第 {item['index']} 题：{item['reason']}：{item['stem']}")
 
     conn.close()
     print(f"\n合计：导入 {total_imported} 条，跳过重复 {total_skipped} 条")
