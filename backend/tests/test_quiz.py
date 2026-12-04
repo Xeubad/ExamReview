@@ -50,6 +50,37 @@ def test_schema_migration_is_idempotent():
     assert unique == {("stem_hash", "subject_id", "term_id", "phase_id")}
 
 
+def test_default_school_scopes_subjects():
+    """v0.8：种子科目挂在默认学校；同校科目名唯一，跨校可同名。"""
+    init_db()
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM schools WHERE name = ?", ("默认学校",)).fetchone()
+        assert row
+        default_id = row[0]
+        names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM subjects WHERE school_id = ?", (default_id,)
+            )
+        }
+        assert {"计算机网络", "高等数学", "大学英语", "线性代数", "数据库原理"} <= names
+
+        other = conn.execute("INSERT INTO schools(name) VALUES ('学校B')").lastrowid
+        sample = next(iter(names))
+        conn.execute(
+            "INSERT INTO subjects(school_id, name) VALUES (?, ?)", (other, sample)
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO subjects(school_id, name) VALUES (?, ?)", (other, sample)
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO subjects(school_id, name) VALUES (?, ?)", (default_id, sample)
+            )
+        conn.rollback()
+
+
 def test_question_validation():
     with TestClient(app) as c:
         scope = _scope(c)
@@ -370,6 +401,91 @@ def test_restore_old_backup_without_new_columns():
         assert rows["items"][0]["type"] == "qa"
         assert rows["items"][0]["options"] == []
         assert rows["items"][0]["answer_ids"] == []
+        tax = c.get("/api/taxonomy", headers=HEADERS).json()
+        assert [school["name"] for school in tax["schools"]] == ["默认学校"]
+        old_subject = next(item for item in tax["subjects"] if item["id"] == 1)
+        assert old_subject["school_id"] == tax["schools"][0]["id"]
+
+
+def test_backup_roundtrip_preserves_multiple_schools():
+    """v0.8 新备份跨校往返：学校表与 subjects.school_id 映射、进度原样恢复。"""
+    with TestClient(app) as c:
+        school_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T3 备份学校A'}).json()
+        school_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T3 备份学校B'}).json()
+        subj_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T3 同名科目', 'parent_id': school_a['id']}).json()
+        subj_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T3 同名科目', 'parent_id': school_b['id']}).json()
+        term_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'term', 'name': 'T3 学期', 'parent_id': subj_a['id']}).json()
+        term_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'term', 'name': 'T3 学期', 'parent_id': subj_b['id']}).json()
+        phase_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T3 阶段', 'parent_id': term_a['id']}).json()
+        phase_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T3 阶段', 'parent_id': term_b['id']}).json()
+        q_a = _create(c, (subj_a['id'], term_a['id'], phase_a['id']), 'T3 学校A的题', _choice('', ['A'])).json()
+        _create(c, (subj_b['id'], term_b['id'], phase_b['id']), 'T3 学校B的题', {'answer': '答案'})
+        assert c.post('/api/progress', headers=HEADERS, json={'question_id': q_a['id'], 'answer_ids': ['A']}).status_code == 200
+        sim = c.post('/api/simulations', headers=HEADERS, json={
+            'subject_id': subj_a['id'], 'term_id': term_a['id'], 'phase_id': phase_a['id'],
+            'question_ids': [q_a['id']],
+            'question_versions': {str(q_a['id']): q_a['revision']},
+            'answers': {str(q_a['id']): ['A']}, 'duration_seconds': 60,
+        })
+        assert sim.status_code == 201, sim.text
+        sim_id = sim.json()['id']
+        with connect() as conn:
+            progress_before = tuple(conn.execute(
+                'SELECT attempts, correct FROM question_progress WHERE question_id=?', (q_a['id'],)
+            ).fetchone())
+        snapshot = c.get('/api/backup', headers=HEADERS).content
+
+        assert c.delete(f"/api/taxonomy/schools/{school_a['id']}", params={'force': True}, headers=HEADERS).status_code == 200
+        assert c.get('/api/questions', params={'subject_id': subj_a['id'], 'term_id': term_a['id'], 'phase_id': phase_a['id']}, headers=HEADERS).json()['total'] == 0
+        restored = c.post('/api/restore', headers=HEADERS, files={'file': ('schools.db', snapshot, 'application/octet-stream')})
+        assert restored.status_code == 200, restored.text
+
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        schools = {s['id']: s for s in tax['schools']}
+        assert schools[school_a['id']]['name'] == 'T3 备份学校A'
+        assert schools[school_b['id']]['name'] == 'T3 备份学校B'
+        subjects = {s['id']: s for s in tax['subjects']}
+        assert subjects[subj_a['id']]['school_id'] == school_a['id']
+        assert subjects[subj_b['id']]['school_id'] == school_b['id']
+        scope_a = {'subject_id': subj_a['id'], 'term_id': term_a['id'], 'phase_id': phase_a['id']}
+        scope_b = {'subject_id': subj_b['id'], 'term_id': term_b['id'], 'phase_id': phase_b['id']}
+        assert c.get('/api/questions', params=scope_a, headers=HEADERS).json()['total'] == 1
+        assert c.get('/api/questions', params=scope_b, headers=HEADERS).json()['total'] == 1
+        with connect() as conn:
+            progress_after = tuple(conn.execute(
+                'SELECT attempts, correct FROM question_progress WHERE question_id=?', (q_a['id'],)
+            ).fetchone())
+        assert progress_after == progress_before
+        assert progress_after[0] >= 1
+        detail = c.get(f'/api/simulations/{sim_id}', headers=HEADERS)
+        assert detail.status_code == 200
+        assert detail.json()['items'][0]['question_id'] == q_a['id']
+        assert detail.json()['score'] == 100.0
+
+
+def test_restore_rejects_unknown_school_reference():
+    """subjects.school_id 指向不存在的学校 → 400，且现库不被覆盖。"""
+    with TestClient(app) as c:
+        sid, tid, pid = _scope(c)
+        _create(c, (sid, tid, pid), 'T3 校验失败后保留的题目', {'answer': 'x'})
+        snapshot = c.get('/api/backup', headers=HEADERS).content
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'bad-school.db'
+            path.write_bytes(snapshot)
+            with sqlite3.connect(path) as conn:
+                conn.execute('PRAGMA journal_mode=DELETE')
+                conn.execute('UPDATE subjects SET school_id=999999 WHERE id=(SELECT MIN(id) FROM subjects)')
+            bad = c.post(
+                '/api/restore', headers=HEADERS,
+                files={'file': ('bad-school.db', path.read_bytes(), 'application/octet-stream')},
+            )
+            assert bad.status_code == 400
+        found = c.get(
+            '/api/questions',
+            params={'subject_id': sid, 'term_id': tid, 'phase_id': pid, 'q': 'T3 校验失败后保留的题目'},
+            headers=HEADERS,
+        ).json()
+        assert found['total'] == 1
 
 
 OLD_SCHEMA = """
@@ -477,6 +593,14 @@ def test_init_db_upgrades_old_schema(monkeypatch):
         conn = sqlite3.connect(path)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(questions)")}
         assert {"type", "options", "answer_ids", "revision"} <= columns
+        school = conn.execute("SELECT id, name FROM schools").fetchall()
+        assert len(school) == 1 and school[0][1] == "默认学校"
+        assert "school_id" in {row[1] for row in conn.execute("PRAGMA table_info(subjects)")}
+        assert conn.execute("SELECT id, name, school_id FROM subjects").fetchall() == [
+            (1, "旧科目", school[0][0])
+        ]
+        assert conn.execute("SELECT COUNT(*) FROM terms").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM phases").fetchone()[0] == 1
         unique = _unique_index_columns(conn)
         assert ("stem_hash",) not in unique
         assert ("stem_hash", "subject_id", "term_id", "phase_id") in unique
@@ -514,6 +638,94 @@ def test_taxonomy_individual_levels():
         assert p.status_code == 201
         assert c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': '无上级', 'parent_id': 999999}).status_code == 404
         assert _create(c, (sid, tid, p.json()['id']), '逐级范围题目', {'answer': '答案'}).status_code == 201
+
+
+def test_taxonomy_school_levels_and_counts():
+    """v0.8：学校顶层、同校科目名唯一、跨校同名分类与题干共存。"""
+    with TestClient(app) as c:
+        aid = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T2 学校A'}).json()['id']
+        bid = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T2 学校B'}).json()['id']
+        s1 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T2 计算机网络', 'parent_id': aid}).json()
+        s2 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T2 计算机网络', 'parent_id': bid}).json()
+        assert s1['id'] != s2['id']
+        again = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T2 计算机网络', 'parent_id': aid}).json()
+        assert again['id'] == s1['id']
+        t1 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'term', 'name': 'T2 学期', 'parent_id': s1['id']}).json()
+        t2 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'term', 'name': 'T2 学期', 'parent_id': s2['id']}).json()
+        p1 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T2 阶段', 'parent_id': t1['id']}).json()
+        p2 = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T2 阶段', 'parent_id': t2['id']}).json()
+
+        assert _create(c, (s1['id'], t1['id'], p1['id']), 'T2 跨校同题干', {'answer': '答案'}).status_code == 201
+        assert _create(c, (s2['id'], t2['id'], p2['id']), 'T2 跨校同题干', {'answer': '答案'}).status_code == 201
+
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        assert set(tax) == {'schools', 'subjects', 'terms', 'phases'}
+        schools = {s['name']: s for s in tax['schools']}
+        assert schools['T2 学校A']['question_count'] == 1
+        assert schools['T2 学校B']['question_count'] == 1
+        subjects = {s['id']: s for s in tax['subjects']}
+        assert subjects[s1['id']]['school_id'] == aid
+        assert subjects[s2['id']]['school_id'] == bid
+
+        made = c.post('/api/taxonomy', headers=HEADERS, json={
+            'school': 'T2 整组学校',
+            'subject': 'T2 整组科目',
+            'term': 'T2 整组学期',
+            'phase': 'T2 整组阶段',
+        }).json()
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        group_school = next(s for s in tax['schools'] if s['name'] == 'T2 整组学校')
+        group_subject = next(s for s in tax['subjects'] if s['id'] == made['subject_id'])
+        assert group_subject['school_id'] == group_school['id']
+
+        fallback = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T2 默认学校科目'}).json()
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        default_school = next(s for s in tax['schools'] if s['name'] == '默认学校')
+        fallback_subject = next(s for s in tax['subjects'] if s['id'] == fallback['id'])
+        assert fallback_subject['school_id'] == default_school['id']
+
+
+def test_delete_school_cascades():
+    """删除学校：题目/进度/分类级联删除，模拟快照保留原题文本。"""
+    with TestClient(app) as c:
+        school = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T2 删除学校'}).json()
+        subj = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'subject', 'name': 'T2 删除科目', 'parent_id': school['id']}).json()
+        term = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'term', 'name': 'T2 删除学期', 'parent_id': subj['id']}).json()
+        phase = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T2 删除阶段', 'parent_id': term['id']}).json()
+        scope = (subj['id'], term['id'], phase['id'])
+        q = _create(c, scope, 'T2 删除学校里的单选', _choice('T2 删除学校里的单选', ['A'])).json()
+        assert c.post('/api/progress', headers=HEADERS, json={'question_id': q['id'], 'answer_ids': ['A']}).status_code == 200
+        sim = c.post('/api/simulations', headers=HEADERS, json={
+            'subject_id': scope[0], 'term_id': scope[1], 'phase_id': scope[2],
+            'question_ids': [q['id']],
+            'answers': {str(q['id']): ['A']},
+            'question_versions': {str(q['id']): q['revision']},
+        }).json()
+
+        path = f"/api/taxonomy/schools/{school['id']}"
+        assert c.delete(path, headers=HEADERS).status_code == 409
+        result = c.delete(path, params={'force': True}, headers=HEADERS)
+        assert result.status_code == 200 and result.json()['deleted_questions'] == 1
+        assert c.delete(path, headers=HEADERS).status_code == 404
+
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        assert all(item['name'] != 'T2 删除学校' for item in tax['schools'])
+        assert all(item['id'] != subj['id'] for item in tax['subjects'])
+        assert all(item['id'] != term['id'] for item in tax['terms'])
+        assert all(item['id'] != phase['id'] for item in tax['phases'])
+
+        detail = c.get(f"/api/simulations/{sim['id']}", headers=HEADERS)
+        assert detail.status_code == 200
+        assert any(item['stem'].startswith('T2 删除学校里的单选') for item in detail.json()['items'])
+        assert all(item['question_id'] is None for item in detail.json()['items'])
+
+        with connect() as conn:
+            assert conn.execute(
+                'SELECT COUNT(*) FROM question_progress WHERE question_id=?', (q['id'],)
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                'SELECT COUNT(*) FROM questions WHERE subject_id=?', (subj['id'],)
+            ).fetchone()[0] == 0
 
 
 def test_simulation_scope_and_idempotent_submission():
@@ -1039,3 +1251,144 @@ def test_copy_questions_dedupes_ids_and_enforces_cap():
         assert c.get('/api/questions', params=target, headers=HEADERS).json()['total'] == 2
         too_many = _copy(c, target, list(range(1, 202)))
         assert too_many.status_code == 422
+
+
+def _study_scope(c: TestClient, subject: str) -> dict:
+    ids = c.post(
+        '/api/taxonomy', headers=HEADERS,
+        json={'subject': subject, 'term': '学期', 'phase': '阶段'},
+    ).json()
+    return {
+        'subject_id': ids['subject_id'],
+        'term_id': ids['term_id'],
+        'phase_id': ids['phase_id'],
+    }
+
+
+def test_review_flag_and_study_overview():
+    with TestClient(app) as c:
+        scope = _study_scope(c, '背题状态科目')
+        triple = tuple(scope.values())
+        known = _create(c, triple, '背题状态：会了', {'answer': '答案'}).json()
+        unknown = _create(c, triple, '背题状态：不会', {'answer': '答案'}).json()
+        fresh = _create(c, triple, '背题状态：没背过', {'answer': '答案'}).json()
+
+        overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
+        assert overview['total'] == 3
+        assert overview['unreviewed'] == 3 and overview['today'] == 3
+
+        marked = c.post('/api/review', headers=HEADERS, json={'question_id': known['id'], 'known': True})
+        assert marked.status_code == 200
+        assert marked.json()['progress']['known'] is True
+        assert marked.json()['progress']['attempts'] == 0
+        c.post('/api/review', headers=HEADERS, json={'question_id': unknown['id'], 'known': False})
+        flagged = c.post(f"/api/questions/{unknown['id']}/flag", headers=HEADERS, json={'flagged': True})
+        assert flagged.status_code == 200 and flagged.json()['progress']['flagged'] is True
+        assert c.post('/api/review', headers=HEADERS, json={'question_id': 999999, 'known': True}).status_code == 404
+        assert c.post('/api/questions/999999/flag', headers=HEADERS, json={'flagged': True}).status_code == 404
+        # 背题标记不动作答统计
+        summary = c.get('/api/progress/summary', params=scope, headers=HEADERS).json()
+        assert summary['overall']['attempts'] == 0
+
+        overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
+        assert overview['known'] == 1 and overview['unknown'] == 1 and overview['unreviewed'] == 1
+        assert overview['flagged'] == 1 and overview['today'] == 2
+
+        base = {**scope, 'count': 50}
+        quiz = lambda mode: c.get('/api/quiz', params={**base, 'mode': mode}, headers=HEADERS).json()
+        assert [q['id'] for q in quiz('unknown')['items']] == [unknown['id']]
+        assert [q['id'] for q in quiz('flagged')['items']] == [unknown['id']]
+        assert [q['id'] for q in quiz('unreviewed')['items']] == [fresh['id']]
+        today = quiz('today')
+        assert {q['id'] for q in today['items']} == {unknown['id'], fresh['id']}
+        assert today['items'][0]['id'] == unknown['id']
+        state = today['items'][0]['state']
+        assert state['known'] is False and state['flagged'] is True
+        assert c.get('/api/quiz', params={**base, 'mode': 'nonsense'}, headers=HEADERS).status_code == 400
+
+        found = c.get('/api/questions', params={**scope, 'q': '背题状态：不会'}, headers=HEADERS).json()
+        assert found['items'][0]['state']['known'] is False
+        assert found['items'][0]['state']['flagged'] is True
+
+
+def test_quiz_accepts_question_ids_for_redrill():
+    with TestClient(app) as c:
+        scope = _study_scope(c, '重刷指定题目')
+        triple = tuple(scope.values())
+        first = _create(c, triple, '重刷：第一题', {'answer': '答案'}).json()
+        second = _create(c, triple, '重刷：第二题', {'answer': '答案'}).json()
+        _create(c, triple, '重刷：第三题', {'answer': '答案'})
+        other_scope = _study_scope(c, '重刷范围外')
+        outsider = _create(c, tuple(other_scope.values()), '重刷：范围外题目', {'answer': '答案'}).json()
+
+        drill = c.get(
+            '/api/quiz',
+            params={**scope, 'question_ids': f"{second['id']},{first['id']}"},
+            headers=HEADERS,
+        ).json()
+        assert drill['mode'] == 'custom' and drill['available'] == 2
+        assert sorted(q['id'] for q in drill['items']) == sorted([first['id'], second['id']])
+        assert drill['types'] == ['qa']
+
+        leaked = c.get(
+            '/api/quiz', params={**scope, 'question_ids': str(outsider['id'])}, headers=HEADERS
+        ).json()
+        assert leaked['items'] == []
+        assert c.get('/api/quiz', params={**scope, 'question_ids': 'abc'}, headers=HEADERS).status_code == 400
+        assert c.get(
+            '/api/quiz', params={**scope, 'question_ids': ','.join(str(i) for i in range(1, 202))},
+            headers=HEADERS,
+        ).status_code == 400
+
+
+def test_backup_roundtrip_preserves_review_state():
+    with TestClient(app) as c:
+        scope = _study_scope(c, '备份背题状态')
+        question = _create(c, tuple(scope.values()), '备份背题：题目', {'answer': '答案'}).json()
+        c.post('/api/review', headers=HEADERS, json={'question_id': question['id'], 'known': False})
+        c.post(f"/api/questions/{question['id']}/flag", headers=HEADERS, json={'flagged': True})
+        snapshot = c.get('/api/backup', headers=HEADERS).content
+        assert c.delete(f"/api/questions/{question['id']}", headers=HEADERS).status_code == 204
+        restored = c.post(
+            '/api/restore', headers=HEADERS,
+            files={'file': ('state.db', snapshot, 'application/octet-stream')},
+        )
+        assert restored.status_code == 200, restored.text
+        overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
+        assert overview['unknown'] == 1 and overview['flagged'] == 1
+
+
+def test_restore_old_backup_defaults_review_state():
+    """旧备份的 question_progress 没有 known/flagged 列，恢复后补成「没背过、未标记」。"""
+    from app.services.importer import stem_hash
+
+    with TestClient(app) as c:
+        path = Path(tempfile.mkdtemp()) / 'old-progress.db'
+        conn = sqlite3.connect(path)
+        conn.executescript(OLD_SCHEMA)
+        stem = '旧进度备份题目'
+        conn.execute("INSERT INTO subjects (name) VALUES ('旧科目')")
+        conn.execute("INSERT INTO terms (subject_id, name) VALUES (1, '旧学期')")
+        conn.execute("INSERT INTO phases (term_id, name) VALUES (1, '旧阶段')")
+        conn.execute(
+            "INSERT INTO questions (subject_id, term_id, phase_id, stem, answer, stem_hash)"
+            " VALUES (1, 1, 1, ?, ?, ?)",
+            (stem, '答案', stem_hash(stem)),
+        )
+        conn.execute(
+            "INSERT INTO question_progress (question_id, attempts, correct, wrong, last_correct, mastered)"
+            " VALUES (1, 2, 1, 1, 0, 0)"
+        )
+        conn.commit()
+        conn.close()
+        with path.open('rb') as fh:
+            restored = c.post(
+                '/api/restore', headers=HEADERS,
+                files={'file': ('old-progress.db', fh.read(), 'application/octet-stream')},
+            )
+        assert restored.status_code == 200, restored.text
+        with connect() as conn:
+            row = conn.execute(
+                'SELECT known, flagged, last_reviewed_at, attempts FROM question_progress WHERE question_id=1'
+            ).fetchone()
+        assert tuple(row) == (None, 0, None, 2)

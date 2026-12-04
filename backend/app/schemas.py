@@ -48,13 +48,14 @@ class CopyQuestionsIn(BaseModel):
 
 
 class TaxonomyIn(BaseModel):
+    school: str | None = Field(default=None, max_length=100)
     subject: str = Field(min_length=1, max_length=100)
     term: str = Field(min_length=1, max_length=100)
     phase: str = Field(min_length=1, max_length=100)
 
 
 class TaxonomyNodeIn(BaseModel):
-    kind: Literal["subject", "term", "phase"]
+    kind: Literal["school", "subject", "term", "phase"]
     name: str = Field(min_length=1, max_length=100)
     parent_id: int | None = None
 
@@ -67,6 +68,15 @@ class AnswerIn(BaseModel):
 
 class MasteredIn(BaseModel):
     mastered: bool = True
+
+
+class ReviewIn(BaseModel):
+    question_id: int
+    known: bool = Field(description="背题自评：True=会了，False=不会")
+
+
+class FlagIn(BaseModel):
+    flagged: bool = True
 
 
 class SimulationIn(BaseModel):

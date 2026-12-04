@@ -13,14 +13,15 @@ from starlette.background import BackgroundTask
 
 from ..auth import require_token
 from ..config import UPLOAD_MAX_MB
-from ..db import connect, get_db
+from ..db import DEFAULT_SCHOOL_NAME, connect, get_db
 from ..services.importer import stem_hash
 from ..services.questions import normalize_question
 
 router = APIRouter(prefix="/api", tags=["backup"], dependencies=[Depends(require_token)])
 
-# 基础列在所有版本的备份里都存在；v0.6 新增列按默认值补齐，兼容旧备份。
+# 基础列在所有版本的备份里都存在；v0.6/v0.8/v0.9 新增列按默认值补齐，兼容旧备份。
 BASE_COLUMNS = {
+    "schools": ("id", "name"),
     "subjects": ("id", "name"),
     "terms": ("id", "subject_id", "name"),
     "phases": ("id", "term_id", "name"),
@@ -28,7 +29,12 @@ BASE_COLUMNS = {
         "id", "subject_id", "term_id", "phase_id", "stem", "answer", "stem_hash", "created_at",
     ),
 }
-OPTIONAL_COLUMNS = {"questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("revision", None))}
+# v0.8 之前的备份没有 schools 表，恢复时统一归入默认学校。
+OPTIONAL_TABLES = {"schools"}
+OPTIONAL_COLUMNS = {
+    "subjects": (("school_id", None),),
+    "questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("revision", None)),
+}
 # 恢复时先清掉依赖题目 id 的附属数据，避免错位
 EXTRA_COLUMNS = {
     "question_progress": ("question_id", "attempts", "correct", "wrong", "last_correct", "mastered", "last_answered_at"),
@@ -37,6 +43,11 @@ EXTRA_COLUMNS = {
     "practice_daily": ("day", "attempts"),
 }
 OPTIONAL_COLUMNS["simulations"] = (("submission_id", None),)
+OPTIONAL_COLUMNS["question_progress"] = (
+    ("known", None),
+    ("flagged", 0),
+    ("last_reviewed_at", None),
+)
 ALL_COLUMNS = {**BASE_COLUMNS, **EXTRA_COLUMNS}
 
 
@@ -84,7 +95,7 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
             data = {}
             for table, base in ALL_COLUMNS.items():
                 kind = source.execute("SELECT type FROM sqlite_master WHERE name = ?", (table,)).fetchone()
-                if not kind and table in EXTRA_COLUMNS:
+                if not kind and (table in EXTRA_COLUMNS or table in OPTIONAL_TABLES):
                     columns[table] = base + tuple(dict(OPTIONAL_COLUMNS.get(table, ())))
                     data[table] = []
                     continue
@@ -114,6 +125,21 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
                 data[table] = rows
         finally:
             source.close()
+        school_ids = {r[0] for r in data["schools"]}
+        if not school_ids:
+            data["schools"] = [(1, DEFAULT_SCHOOL_NAME)]
+            school_ids = {1}
+        school_index = columns["subjects"].index("school_id")
+        subjects = []
+        for row in data["subjects"]:
+            school_id = row[school_index]
+            if school_id not in school_ids:
+                if school_id is not None:
+                    raise ValueError("备份中的分类不完整")
+                school_id = sorted(school_ids)[0]
+                row = row[:school_index] + (school_id,) + row[school_index + 1:]
+            subjects.append(row)
+        data["subjects"] = subjects
         subject_ids = {r[0] for r in data["subjects"]}
         terms = {r[0]: r[1] for r in data["terms"]}
         phases = {r[0]: r[1] for r in data["phases"]}
@@ -135,10 +161,19 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
                                answer_ids=json.loads(question["answer_ids"]) if question["answer_ids"] is not None else None)
         question_ids = {r[0] for r in data["questions"]}
         sim_ids = {r[0] for r in data["simulations"]}
+        progress_index = {name: i for i, name in enumerate(columns["question_progress"])}
         for row in data["question_progress"]:
-            qid, attempts, correct, wrong, last, mastered, _ = row
+            qid = row[progress_index["question_id"]]
+            attempts = row[progress_index["attempts"]]
+            correct = row[progress_index["correct"]]
+            wrong = row[progress_index["wrong"]]
+            last = row[progress_index["last_correct"]]
+            mastered = row[progress_index["mastered"]]
+            known = row[progress_index["known"]]
+            flagged = row[progress_index["flagged"]]
             if (qid not in question_ids or min(attempts, correct, wrong) < 0
-                    or attempts != correct + wrong or last not in (None, 0, 1) or mastered not in (0, 1)):
+                    or attempts != correct + wrong or last not in (None, 0, 1)
+                    or mastered not in (0, 1) or known not in (None, 0, 1) or flagged not in (0, 1)):
                 raise ValueError("进度数据不合法")
         for row in data["simulations"]:
             if row[4] < 1 or not 0 <= row[5] <= row[4] or not 0 <= row[6] <= 100 or not 0 <= row[7] <= 86400:

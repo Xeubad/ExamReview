@@ -1,6 +1,7 @@
 import { computed, reactive } from 'vue'
 
 import { api, clearToken, getToken, setToken } from './api'
+import { defaultScope, normalizeScope, subjectsOfSchool } from './lib/scope'
 
 const SCOPE_KEY = 'exam-scope'
 
@@ -9,18 +10,22 @@ function readSavedScope() {
     const saved = JSON.parse(localStorage.getItem(SCOPE_KEY) || 'null')
     if (saved && saved.subject_id && saved.term_id && saved.phase_id) return saved
   } catch {}
-  return { subject_id: null, term_id: null, phase_id: null }
+  return { school_id: null, subject_id: null, term_id: null, phase_id: null }
 }
 
 export const store = reactive({
   token: getToken(),
-  taxonomy: { subjects: [], terms: [], phases: [] },
+  taxonomy: { schools: [], subjects: [], terms: [], phases: [] },
   scope: readSavedScope(),
   ready: false,
   loading: false,
   error: '',
   toast: '',
 })
+
+export const subjectsOfScope = computed(() =>
+  subjectsOfSchool(store.taxonomy, store.scope.school_id),
+)
 
 export const termsOfSubject = computed(() => {
   const { subject_id } = store.scope
@@ -32,6 +37,9 @@ export const phasesOfTerm = computed(() => {
   return store.taxonomy.phases.filter((p) => p.term_id === term_id)
 })
 
+export const currentSchool = computed(
+  () => store.taxonomy.schools.find((s) => s.id === store.scope.school_id) || null,
+)
 export const currentSubject = computed(
   () => store.taxonomy.subjects.find((s) => s.id === store.scope.subject_id) || null,
 )
@@ -61,36 +69,11 @@ export function logout() {
   clearToken()
   store.token = ''
   store.ready = false
-  store.taxonomy = { subjects: [], terms: [], phases: [] }
+  store.taxonomy = { schools: [], subjects: [], terms: [], phases: [] }
 }
 
 export function saveScope() {
   localStorage.setItem(SCOPE_KEY, JSON.stringify(store.scope))
-}
-
-function isValidScope() {
-  const { subject_id, term_id, phase_id } = store.scope
-  const term = store.taxonomy.terms.find((t) => t.id === term_id)
-  const phase = store.taxonomy.phases.find((p) => p.id === phase_id)
-  return Boolean(
-    subject_id &&
-      term &&
-      phase &&
-      term.subject_id === subject_id &&
-      phase.term_id === term_id,
-  )
-}
-
-function pickDefaultScope() {
-  const { subjects, terms, phases } = store.taxonomy
-  for (const subject of subjects) {
-    const term = terms.find((t) => t.subject_id === subject.id)
-    if (!term) continue
-    const phase = phases.find((p) => p.term_id === term.id)
-    if (!phase) continue
-    return { subject_id: subject.id, term_id: term.id, phase_id: phase.id }
-  }
-  return { subject_id: null, term_id: null, phase_id: null }
 }
 
 export async function loadTaxonomy() {
@@ -99,7 +82,7 @@ export async function loadTaxonomy() {
   try {
     store.taxonomy = await api.taxonomy()
     store.token = getToken()
-    if (!isValidScope()) store.scope = pickDefaultScope()
+    store.scope = normalizeScope(store.taxonomy, store.scope) || defaultScope(store.taxonomy)
     saveScope()
     store.ready = true
   } catch (err) {
@@ -116,12 +99,30 @@ export function applyToken(token) {
   store.token = token
 }
 
-export function setSubject(id) {
+function applySubject(id) {
+  const subject = store.taxonomy.subjects.find((s) => s.id === id)
   store.scope.subject_id = id
+  store.scope.school_id = subject?.school_id ?? null
   const term = store.taxonomy.terms.find((t) => t.subject_id === id)
   store.scope.term_id = term ? term.id : null
   const phase = term ? store.taxonomy.phases.find((p) => p.term_id === term.id) : null
   store.scope.phase_id = phase ? phase.id : null
+}
+
+export function setSchool(id) {
+  store.scope.school_id = id
+  const first = subjectsOfSchool(store.taxonomy, id)[0]
+  if (first) applySubject(first.id)
+  else {
+    store.scope.subject_id = null
+    store.scope.term_id = null
+    store.scope.phase_id = null
+  }
+  saveScope()
+}
+
+export function setSubject(id) {
+  applySubject(id)
   saveScope()
 }
 

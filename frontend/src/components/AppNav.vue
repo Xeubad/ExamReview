@@ -2,7 +2,7 @@
 defineEmits(['logout'])
 
 const links = [
-  { to: '/', label: '复习' },
+  { to: '/', label: '背题' },
   { to: '/quiz', label: '刷题' },
   { to: '/simulation', label: '模拟' },
   { to: '/wrong', label: '错题本' },
@@ -22,7 +22,7 @@ const links = [
       </router-link>
     </nav>
     <div class="nav-side">
-      <span class="version-tag">v0.6</span>
+      <span class="version-tag">v0.9</span>
       <button class="quiet-button" @click="$emit('logout')">退出</button>
     </div>
   </header>

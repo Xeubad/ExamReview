@@ -6,21 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import require_token
 from ..db import get_db
-from ..schemas import AnswerIn, MasteredIn
-from ..services.questions import grade, serialize_question
+from ..schemas import AnswerIn, FlagIn, MasteredIn, ReviewIn
+from ..services.questions import COND_TODAY, check_scope, grade, progress_dict, serialize_question
 
 router = APIRouter(prefix="/api", tags=["progress"], dependencies=[Depends(require_token)])
-
-
-def _progress_dict(row) -> dict:
-    return {
-        "attempts": row["attempts"],
-        "correct": row["correct"],
-        "wrong": row["wrong"],
-        "last_correct": None if row["last_correct"] is None else bool(row["last_correct"]),
-        "mastered": bool(row["mastered"]),
-        "last_answered_at": row["last_answered_at"],
-    }
 
 
 @router.post("/progress")
@@ -60,7 +49,94 @@ def record_answer(body: AnswerIn, conn=Depends(get_db)):
     return {
         "is_correct": bool(result),
         "answer_ids": data["answer_ids"],
-        "progress": _progress_dict(row),
+        "progress": progress_dict(row),
+    }
+
+
+@router.post("/review")
+def record_review(body: ReviewIn, conn=Depends(get_db)):
+    """背题自评：只写 known，不动作答统计。"""
+    if not conn.execute("SELECT 1 FROM questions WHERE id = ?", (body.question_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="题目不存在")
+    try:
+        conn.execute(
+            "INSERT INTO question_progress (question_id, known, last_reviewed_at)"
+            " VALUES (?, ?, datetime('now'))"
+            " ON CONFLICT(question_id) DO UPDATE SET"
+            " known = excluded.known, last_reviewed_at = excluded.last_reviewed_at",
+            (body.question_id, int(body.known)),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    row = conn.execute(
+        "SELECT * FROM question_progress WHERE question_id = ?", (body.question_id,)
+    ).fetchone()
+    return {"question_id": body.question_id, "progress": progress_dict(row)}
+
+
+@router.post("/questions/{question_id}/flag")
+def set_flag(question_id: int, body: FlagIn, conn=Depends(get_db)):
+    if not conn.execute("SELECT 1 FROM questions WHERE id = ?", (question_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="题目不存在")
+    try:
+        conn.execute(
+            "INSERT INTO question_progress (question_id, flagged) VALUES (?, ?)"
+            " ON CONFLICT(question_id) DO UPDATE SET flagged = excluded.flagged",
+            (question_id, 1 if body.flagged else 0),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    row = conn.execute(
+        "SELECT * FROM question_progress WHERE question_id = ?", (question_id,)
+    ).fetchone()
+    return {"question_id": question_id, "progress": progress_dict(row)}
+
+
+@router.get("/study/overview")
+def study_overview(
+    subject_id: int = Query(...),
+    term_id: int = Query(...),
+    phase_id: int = Query(...),
+    conn=Depends(get_db),
+):
+    """当前范围的学习状态盘点，今日任务 = 错题未掌握 + 背过不会 + 没背过。"""
+    try:
+        check_scope(conn, subject_id, term_id, phase_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    scope = " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
+    params = [subject_id, term_id, phase_id]
+    row = conn.execute(
+        "SELECT COUNT(*) AS total,"
+        " COALESCE(SUM(p.known IS NULL), 0) AS unreviewed,"
+        " COALESCE(SUM(p.known = 1), 0) AS known,"
+        " COALESCE(SUM(p.known = 0), 0) AS unknown,"
+        " COALESCE(SUM(p.flagged = 1), 0) AS flagged,"
+        " COALESCE(SUM(p.wrong > 0 AND p.mastered = 0), 0) AS wrong_open,"
+        " COALESCE(SUM(p.correct), 0) AS correct,"
+        " COALESCE(SUM(p.wrong), 0) AS wrong"
+        " FROM questions q LEFT JOIN question_progress p ON p.question_id = q.id" + scope,
+        params,
+    ).fetchone()
+    today = conn.execute(
+        "SELECT COUNT(*) FROM questions q" + scope + " AND " + COND_TODAY,
+        params,
+    ).fetchone()[0]
+    attempts = row["correct"] + row["wrong"]
+    return {
+        "total": row["total"],
+        "unreviewed": row["unreviewed"],
+        "known": row["known"],
+        "unknown": row["unknown"],
+        "flagged": row["flagged"],
+        "wrong_open": row["wrong_open"],
+        "today": today,
+        "attempts": attempts,
+        "accuracy": round(row["correct"] * 100 / attempts, 1) if attempts else 0.0,
     }
 
 
@@ -173,6 +249,10 @@ def stats(conn=Depends(get_db)):
     wrong_open = conn.execute(
         "SELECT COUNT(*) FROM question_progress WHERE wrong > 0 AND mastered = 0"
     ).fetchone()[0]
+    review = conn.execute(
+        "SELECT COALESCE(SUM(known = 1), 0) AS known, COALESCE(SUM(known = 0), 0) AS unknown,"
+        " COALESCE(SUM(flagged = 1), 0) AS flagged FROM question_progress"
+    ).fetchone()
     sim_by_day = {
         row["d"]: row["count"]
         for row in conn.execute(
@@ -202,5 +282,11 @@ def stats(conn=Depends(get_db)):
             "best_score": simulations["best_score"],
         },
         "wrong_open": wrong_open,
+        "review": {
+            "reviewed": review["known"] + review["unknown"],
+            "known": review["known"],
+            "unknown": review["unknown"],
+            "flagged": review["flagged"],
+        },
         "activity": activity,
     }

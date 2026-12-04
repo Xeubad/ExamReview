@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
-import { currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, store } from '../../store'
+import { currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, store } from '../../store'
 
 const fileInput = ref(null)
 const uploading = ref(false)
@@ -15,13 +15,15 @@ const restoreInput = ref(null)
 const restoring = ref(false)
 
 const scopeLabel = computed(() =>
-  scopeReady.value ? `${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}` : '未选择范围',
+  scopeReady.value
+    ? `${currentSchool.value?.name} / ${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}`
+    : '未选择范围',
 )
 
 async function upload(file) {
   if (!file) return
   if (!scopeReady.value) {
-    error.value = '请先选择科目、学期和阶段'
+    error.value = '请先选择学校、科目、学期和阶段'
     return
   }
   uploading.value = true

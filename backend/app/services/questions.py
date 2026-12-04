@@ -167,6 +167,68 @@ def check_scope(conn: sqlite3.Connection, subject_id: int, term_id: int, phase_i
         raise ValueError("科目、学期和阶段不匹配")
 
 
+def progress_dict(row=None) -> dict:
+    """学习状态统一口径；无进度行时给出「没背过、没答过」的默认值。"""
+    data = {
+        "attempts": 0,
+        "correct": 0,
+        "wrong": 0,
+        "last_correct": None,
+        "mastered": False,
+        "known": None,
+        "flagged": False,
+        "last_answered_at": None,
+        "last_reviewed_at": None,
+    }
+    if row is None:
+        return data
+    data["attempts"] = row["attempts"] or 0
+    data["correct"] = row["correct"] or 0
+    data["wrong"] = row["wrong"] or 0
+    data["last_correct"] = None if row["last_correct"] is None else bool(row["last_correct"])
+    data["mastered"] = bool(row["mastered"])
+    data["known"] = None if row["known"] is None else bool(row["known"])
+    data["flagged"] = bool(row["flagged"])
+    data["last_answered_at"] = row["last_answered_at"]
+    data["last_reviewed_at"] = row["last_reviewed_at"]
+    return data
+
+
+COND_WRONG_OPEN = (
+    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+    " AND p.wrong > 0 AND p.mastered = 0)"
+)
+COND_UNKNOWN = (
+    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id AND p.known = 0)"
+)
+COND_UNREVIEWED = (
+    "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+    " AND p.known IS NOT NULL)"
+)
+COND_FLAGGED = (
+    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id AND p.flagged = 1)"
+)
+COND_TODAY = f"({COND_WRONG_OPEN} OR {COND_UNKNOWN} OR {COND_UNREVIEWED})"
+
+
+def attach_progress(conn: sqlite3.Connection, rows) -> list[dict]:
+    """序列化题目并挂上 state，供刷题/背题/查找共用。"""
+    items = [serialize_question(row) for row in rows]
+    if not items:
+        return items
+    placeholders = ",".join("?" for _ in items)
+    states = {
+        row["question_id"]: progress_dict(row)
+        for row in conn.execute(
+            f"SELECT * FROM question_progress WHERE question_id IN ({placeholders})",
+            [item["id"] for item in items],
+        )
+    }
+    for item in items:
+        item["state"] = states.get(item["id"], progress_dict())
+    return items
+
+
 def insert_question(
     conn: sqlite3.Connection, normalized: dict, subject_id: int, term_id: int, phase_id: int
 ) -> int | None:

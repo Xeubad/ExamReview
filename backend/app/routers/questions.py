@@ -7,12 +7,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ..auth import require_token
 from ..config import SEARCH_LIMIT
-from ..db import get_db
+from ..db import ensure_default_school, get_db
 from ..schemas import CopyQuestionsIn, QuestionIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
+    COND_FLAGGED,
+    COND_TODAY,
+    COND_UNKNOWN,
+    COND_UNREVIEWED,
+    COND_WRONG_OPEN,
     QUESTION_TYPES,
     QuestionError,
+    attach_progress,
     check_scope,
     insert_question,
     normalize_question,
@@ -22,6 +28,7 @@ from ..services.questions import (
 router = APIRouter(prefix="/api", tags=["questions"], dependencies=[Depends(require_token)])
 
 _TAXONOMY = {
+    "schools": ("schools", None),
     "subjects": ("subjects", "subject_id"),
     "terms": ("terms", "term_id"),
     "phases": ("phases", "phase_id"),
@@ -35,11 +42,15 @@ def _like_escape(s: str) -> str:
 
 @router.get("/taxonomy")
 def taxonomy(conn=Depends(get_db)):
-    """返回 科目 → 学期 → 阶段 树，前端级联下拉用。"""
+    """返回 学校 → 科目 → 学期 → 阶段 树，前端级联下拉用。"""
+    schools = [dict(r) for r in conn.execute(
+        "SELECT sc.*, (SELECT COUNT(*) FROM questions q JOIN subjects s ON q.subject_id = s.id"
+        " WHERE s.school_id = sc.id) AS question_count FROM schools sc ORDER BY sc.name"
+    )]
     subjects = [dict(r) for r in conn.execute("SELECT s.*, (SELECT COUNT(*) FROM questions q WHERE q.subject_id = s.id) AS question_count FROM subjects s ORDER BY s.name")]
     terms = [dict(r) for r in conn.execute("SELECT t.*, (SELECT COUNT(*) FROM questions q WHERE q.term_id = t.id) AS question_count FROM terms t ORDER BY t.name")]
     phases = [dict(r) for r in conn.execute("SELECT p.*, (SELECT COUNT(*) FROM questions q WHERE q.phase_id = p.id) AS question_count FROM phases p ORDER BY p.name")]
-    return {"subjects": subjects, "terms": terms, "phases": phases}
+    return {"schools": schools, "subjects": subjects, "terms": terms, "phases": phases}
 
 
 @router.post("/taxonomy", status_code=201)
@@ -48,10 +59,26 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
         name = body.name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="名称不能为空")
-        table = {"subject": "subjects", "term": "terms", "phase": "phases"}[body.kind]
-        if body.kind == "subject":
-            conn.execute("INSERT INTO subjects(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,))
-            row = conn.execute("SELECT id FROM subjects WHERE name=?", (name,)).fetchone()
+        table = {"school": "schools", "subject": "subjects", "term": "terms", "phase": "phases"}[body.kind]
+        if body.kind == "school":
+            conn.execute(
+                "INSERT INTO schools(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,)
+            )
+            row = conn.execute("SELECT id FROM schools WHERE name=?", (name,)).fetchone()
+        elif body.kind == "subject":
+            school_id = body.parent_id or ensure_default_school(conn)
+            if body.parent_id and not conn.execute(
+                "SELECT 1 FROM schools WHERE id=?", (body.parent_id,)
+            ).fetchone():
+                raise HTTPException(status_code=404, detail="上级分类不存在")
+            conn.execute(
+                "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
+                " ON CONFLICT(school_id, name) DO NOTHING",
+                (school_id, name),
+            )
+            row = conn.execute(
+                "SELECT id FROM subjects WHERE school_id=? AND name=?", (school_id, name)
+            ).fetchone()
         else:
             parent_table, parent_column = {"term": ("subjects", "subject_id"), "phase": ("terms", "term_id")}[body.kind]
             if not conn.execute(f"SELECT 1 FROM {parent_table} WHERE id=?", (body.parent_id,)).fetchone():
@@ -60,12 +87,26 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
             row = conn.execute(f"SELECT id FROM {table} WHERE {parent_column}=? AND name=?", (body.parent_id, name)).fetchone()
         conn.commit()
         return {"id": row[0], "kind": body.kind, "name": name}
+    school = (body.school or "").strip()
     subject, term, phase = (body.subject.strip(), body.term.strip(), body.phase.strip())
     if not all((subject, term, phase)):
         raise HTTPException(status_code=400, detail="科目、学期和阶段不能为空")
     try:
-        conn.execute("INSERT INTO subjects(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (subject,))
-        sid = conn.execute("SELECT id FROM subjects WHERE name = ?", (subject,)).fetchone()[0]
+        if school:
+            conn.execute(
+                "INSERT INTO schools(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (school,)
+            )
+            school_id = conn.execute("SELECT id FROM schools WHERE name = ?", (school,)).fetchone()[0]
+        else:
+            school_id = ensure_default_school(conn)
+        conn.execute(
+            "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
+            " ON CONFLICT(school_id, name) DO NOTHING",
+            (school_id, subject),
+        )
+        sid = conn.execute(
+            "SELECT id FROM subjects WHERE school_id = ? AND name = ?", (school_id, subject)
+        ).fetchone()[0]
         conn.execute("INSERT INTO terms(subject_id, name) VALUES (?, ?) ON CONFLICT(subject_id, name) DO NOTHING", (sid, term))
         tid = conn.execute("SELECT id FROM terms WHERE subject_id = ? AND name = ?", (sid, term)).fetchone()[0]
         conn.execute("INSERT INTO phases(term_id, name) VALUES (?, ?) ON CONFLICT(term_id, name) DO NOTHING", (tid, phase))
@@ -85,16 +126,30 @@ def delete_taxonomy(kind: str, item_id: int, force: bool = False, conn=Depends(g
     row = conn.execute(f"SELECT name FROM {table} WHERE id = ?", (item_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="分类不存在")
-    count = conn.execute(
-        f"SELECT COUNT(*) FROM questions WHERE {column} = ?", (item_id,)
-    ).fetchone()[0]
+    if kind == "schools":
+        count = conn.execute(
+            "SELECT COUNT(*) FROM questions WHERE subject_id IN"
+            " (SELECT id FROM subjects WHERE school_id = ?)",
+            (item_id,),
+        ).fetchone()[0]
+    else:
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM questions WHERE {column} = ?", (item_id,)
+        ).fetchone()[0]
     if count and not force:
         raise HTTPException(
             status_code=409,
             detail=f"该分类下还有 {count} 道题目，确认删除请传入 force=true",
         )
     try:
-        conn.execute(f"DELETE FROM questions WHERE {column} = ?", (item_id,))
+        if kind == "schools":
+            conn.execute(
+                "DELETE FROM questions WHERE subject_id IN"
+                " (SELECT id FROM subjects WHERE school_id = ?)",
+                (item_id,),
+            )
+        else:
+            conn.execute(f"DELETE FROM questions WHERE {column} = ?", (item_id,))
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
         conn.commit()
     except Exception:
@@ -139,7 +194,7 @@ def search(
     ).fetchone()[0]
     sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
     params += [limit, offset]
-    rows = [serialize_question(r) for r in conn.execute(sql, params)]
+    rows = attach_progress(conn, conn.execute(sql, params))
     return {"total": total, "items": rows}
 
 
@@ -295,6 +350,21 @@ def delete_question(question_id: int, conn=Depends(get_db)):
     return None
 
 
+QUIZ_MODES = ("random", "sequential", "wrong", "unseen", "today", "unreviewed", "unknown", "flagged")
+
+_MODE_CONDITIONS = {
+    "wrong": COND_WRONG_OPEN,
+    "unseen": (
+        "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        " AND p.attempts > 0)"
+    ),
+    "today": COND_TODAY,
+    "unreviewed": COND_UNREVIEWED,
+    "unknown": COND_UNKNOWN,
+    "flagged": COND_FLAGGED,
+}
+
+
 @router.get("/quiz")
 def quiz(
     subject_id: int = Query(...),
@@ -302,34 +372,52 @@ def quiz(
     phase_id: int = Query(...),
     types: str = Query(",".join(QUESTION_TYPES), description="逗号分隔的题型"),
     count: int = Query(20, ge=1, le=200),
-    mode: str = Query("random", description="random / sequential / wrong / unseen"),
+    mode: str = Query("random", description=" / ".join(QUIZ_MODES)),
+    question_ids: str = Query("", max_length=4000, description="指定题目 id，逗号分隔；用于重刷本轮错题"),
     conn=Depends(get_db),
 ):
-    selected = [t.strip() for t in types.split(",") if t.strip()]
-    if not selected or any(t not in QUESTION_TYPES for t in selected):
-        raise HTTPException(status_code=400, detail="题型不合法")
-    if mode not in ("random", "sequential", "wrong", "unseen"):
-        raise HTTPException(status_code=400, detail="抽题模式不合法")
-    placeholders = ",".join("?" for _ in selected)
-    sql = (
+    base = (
         "SELECT q.* FROM questions q"
-        f" WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ? AND q.type IN ({placeholders})"
+        " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
     )
-    params: list = [subject_id, term_id, phase_id, *selected]
-    if mode == "wrong":
-        sql += (
-            " AND EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
-            " AND p.wrong > 0 AND p.mastered = 0)"
-        )
-    elif mode == "unseen":
-        sql += (
-            " AND NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
-            " AND p.attempts > 0)"
-        )
+    params: list = [subject_id, term_id, phase_id]
+    ids: list[int] = []
+    if question_ids.strip():
+        try:
+            ids = [int(part) for part in question_ids.split(",") if part.strip()]
+        except ValueError:
+            raise HTTPException(status_code=400, detail="题目 id 不合法")
+        if not ids or len(ids) > 200:
+            raise HTTPException(status_code=400, detail="指定题目数量需为 1–200")
+        sql = base + f" AND q.id IN ({','.join('?' for _ in ids)})"
+        params += ids
+        order, limit, limit_params = " ORDER BY q.id ASC", "", []
+    else:
+        selected = [t.strip() for t in types.split(",") if t.strip()]
+        if not selected or any(t not in QUESTION_TYPES for t in selected):
+            raise HTTPException(status_code=400, detail="题型不合法")
+        if mode not in QUIZ_MODES:
+            raise HTTPException(status_code=400, detail="抽题模式不合法")
+        sql = base + f" AND q.type IN ({','.join('?' for _ in selected)})"
+        params += selected
+        if mode in _MODE_CONDITIONS:
+            sql += " AND " + _MODE_CONDITIONS[mode]
+        if mode == "today":
+            order = (
+                " ORDER BY (CASE WHEN " + COND_WRONG_OPEN + " THEN 0 WHEN " + COND_UNKNOWN
+                + " THEN 1 ELSE 2 END), RANDOM()"
+            )
+        else:
+            order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
+        limit, limit_params = " LIMIT ?", [count]
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
-    order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
-    rows = [serialize_question(r) for r in conn.execute(sql + order + " LIMIT ?", params + [count])]
-    return {"items": rows, "available": available, "mode": mode, "types": selected}
+    rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params))
+    return {
+        "items": rows,
+        "available": available,
+        "mode": "custom" if ids else mode,
+        "types": sorted({row["type"] for row in rows}) if ids else selected,
+    }
 
 
 def _export_row(row) -> dict:

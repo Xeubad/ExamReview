@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue'
 import QuestionOptions from './QuestionOptions.vue'
 import QuestionText from './QuestionText.vue'
-import { TYPE_LABELS } from '../lib/quiz.js'
+import { TYPE_LABELS, stateBadges } from '../lib/quiz.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -25,6 +25,9 @@ function toggle(id) {
     <article v-for="(question, index) in items" :key="question.id" class="question-item" :aria-labelledby="`question-${question.id}`">
       <div class="question-heading">
         <h3 :id="`question-${question.id}`" class="question-number">题目 {{ offset + index + 1 }}</h3>
+        <span class="state-badges">
+          <span v-for="badge in stateBadges(question.state)" :key="badge.key" class="state-badge" :class="badge.key">{{ badge.label }}</span>
+        </span>
         <button
           v-if="hideAnswers" class="answer-toggle"
           :aria-expanded="open.has(question.id)" :aria-controls="`answer-${question.id}`"

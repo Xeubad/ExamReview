@@ -23,10 +23,13 @@ const saving = ref(false)
 const selected = reactive(new Set())
 const copyOpen = ref(false)
 const copying = ref(false)
-const copyTarget = reactive({ subject_id: null, term_id: null, phase_id: null })
+const copyTarget = reactive({ school_id: null, subject_id: null, term_id: null, phase_id: null })
 
 const allSelected = computed(
   () => items.value.length > 0 && items.value.every((q) => selected.has(q.id)),
+)
+const copySubjects = computed(() =>
+  store.taxonomy.subjects.filter((s) => s.school_id === copyTarget.school_id),
 )
 const copyTerms = computed(() =>
   store.taxonomy.terms.filter((t) => t.subject_id === copyTarget.subject_id),
@@ -35,7 +38,12 @@ const copyPhases = computed(() =>
   store.taxonomy.phases.filter((p) => p.term_id === copyTarget.term_id),
 )
 const copyReady = computed(() =>
-  Boolean(copyTarget.subject_id && copyTarget.term_id && copyTarget.phase_id),
+  Boolean(
+    copyTarget.school_id &&
+      copyTarget.subject_id &&
+      copyTarget.term_id &&
+      copyTarget.phase_id,
+  ),
 )
 
 const types = [
@@ -51,6 +59,7 @@ let requestVersion = 0
 function clearSelection() {
   selected.clear()
   copyOpen.value = false
+  copyTarget.school_id = null
   copyTarget.subject_id = null
   copyTarget.term_id = null
   copyTarget.phase_id = null
@@ -65,6 +74,12 @@ function toggle(id) {
 function toggleAll() {
   if (allSelected.value) items.value.forEach((q) => selected.delete(q.id))
   else items.value.forEach((q) => selected.add(q.id))
+}
+
+function onTargetSchool() {
+  copyTarget.subject_id = null
+  copyTarget.term_id = null
+  copyTarget.phase_id = null
 }
 
 function onTargetSubject() {
@@ -225,9 +240,20 @@ defineExpose({ reload: load })
     </div>
 
     <div v-if="selected.size && copyOpen" class="copy-bar">
-      <select v-model.number="copyTarget.subject_id" aria-label="目标科目" @change="onTargetSubject">
+      <select v-model.number="copyTarget.school_id" aria-label="目标学校" @change="onTargetSchool">
+        <option :value="null" disabled>目标学校</option>
+        <option v-for="school in store.taxonomy.schools" :key="school.id" :value="school.id">
+          {{ school.name }}
+        </option>
+      </select>
+      <select
+        v-model.number="copyTarget.subject_id"
+        aria-label="目标科目"
+        :disabled="!copySubjects.length"
+        @change="onTargetSubject"
+      >
         <option :value="null" disabled>目标科目</option>
-        <option v-for="subject in store.taxonomy.subjects" :key="subject.id" :value="subject.id">
+        <option v-for="subject in copySubjects" :key="subject.id" :value="subject.id">
           {{ subject.name }}
         </option>
       </select>

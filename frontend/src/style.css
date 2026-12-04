@@ -412,3 +412,69 @@ input[type='file'] { max-width: 100%; }
   .tree ul { padding-left: 10px; }
   .tree-row { gap: 5px; }
 }
+
+/* ---- v0.9：学习状态、今日任务、背题卡片 ---- */
+.app-shell { max-width: 1120px; }
+.quick-links { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.overview-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; }
+.overview-foot { font-size: 13px; color: var(--muted); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 14px; border-radius: 999px; font-size: 14px; font-weight: 600; color: var(--muted); }
+.chip.active { background: var(--accent-soft); border-color: #9bbba7; color: var(--accent); }
+.chip-count { font: 12px var(--mono); color: var(--muted); }
+.chip.active .chip-count { color: var(--accent); }
+.state-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.state-badge { padding: 1px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 12px; white-space: nowrap; }
+.state-badge.known, .state-badge.mastered { color: var(--accent); background: var(--accent-soft); border-color: #9bbba7; }
+.state-badge.unknown, .state-badge.wrong { color: #9c2d24; background: #fdeceb; border-color: #dfa89e; }
+.state-badge.flagged { color: #8a5a00; background: #fff6dc; border-color: #e2c98a; }
+.flag-button { margin-left: auto; font-size: 14px; }
+.study-deck { display: flex; flex-direction: column; gap: 12px; }
+.study-card { display: flex; flex-direction: column; gap: 14px; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.study-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.study-position { font: 600 13px var(--mono); color: var(--muted); }
+.study-stem { font-size: 19px; }
+.study-answer { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--paper); border-radius: 8px; }
+.study-answer > strong { font-size: 14px; color: var(--muted); }
+.study-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.study-actions button { min-height: 50px; font-size: 16px; font-weight: 600; }
+.study-actions .mark-known { background: var(--accent); border-color: var(--accent); color: #fff; }
+.study-actions .mark-unknown { color: #9c2d24; border-color: #dfa89e; background: #fff4f1; }
+.study-nav { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.study-hint { font-size: 13px; color: var(--muted); text-align: center; }
+.deck-done { display: flex; flex-direction: column; gap: 14px; }
+.today-panel { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.today-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.today-main h1 { font-size: 24px; line-height: 1.4; }
+.question-heading { flex-wrap: wrap; }
+@media (max-width: 700px) {
+  .overview-panel { padding: 12px; }
+  .study-card { padding: 14px; gap: 12px; }
+  .study-stem { font-size: 17px; }
+  .study-actions { position: sticky; bottom: 0; padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); background: var(--surface); }
+  .study-hint { display: none; }
+  .chip { min-height: 38px; padding: 6px 10px; }
+  .today-main h1 { font-size: 21px; }
+  .flag-button { margin-left: 0; }
+}
+
+/* 手机单屏：范围折叠成一行，盘点压成小格，把首屏留给题卡 */
+.scope-summary { display: none; }
+@media (max-width: 700px) {
+  .scope-summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .scope-current { min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  .scope-toggle { flex-shrink: 0; min-height: 38px; }
+  .scope-panel.collapsed .scope-rows { display: none; }
+  .overview-panel { gap: 8px; padding: 10px 12px; }
+  .overview-panel .score-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .overview-panel .score-grid > div { padding: 8px 10px; gap: 2px; }
+  .overview-panel .score-grid > div > strong { font-size: 18px; }
+  .overview-panel .score-grid > div > span { font-size: 12px; }
+  .overview-foot { font-size: 12px; }
+  .chip-row { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .chip { flex-shrink: 0; }
+  .today-panel { gap: 10px; padding: 12px; }
+  .today-panel .score-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .today-panel .score-grid > div { padding: 8px 10px; gap: 2px; }
+  .today-panel .score-grid > div > strong { font-size: 18px; }
+}

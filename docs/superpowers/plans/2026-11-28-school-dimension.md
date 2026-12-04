@@ -1,6 +1,6 @@
 # 学校维度实施计划（2026-11-28）
 
-状态：待执行
+状态：已完成（2026-11-28）
 范围：分类树新增「学校」顶层，贯穿数据模型、迁移、分类 API、前端级联、导入脚本、备份恢复与文档
 依据：用户指出题目管理端未区分学校；原始目标为「不同学校不同学期不同科目的背题刷题」
 
@@ -17,7 +17,7 @@
 | 备份恢复只认 `subjects(id,name)`，无 schools 概念 | `backend/app/routers/backup.py:23-30`、`66-172` |
 | 旧库迁移测试（v0.5 结构）不含学校 | `backend/tests/test_quiz.py:333-354`、`376-448`、`449-503` |
 
-基线：后端 80 项、前端 31 项测试通过；正式库 250 题、7 科目 / 13 学期 / 24 阶段；进度与模拟非空。当前未提交的改动只有 README 启动命令（与本计划无关，执行前先提交或确认其归属）。
+基线：后端 80 项、前端 31 项测试通过；正式库 250 题、7 科目 / 13 学期 / 24 阶段；进度、模拟与每日统计当前为空（迁移测试用夹具覆盖非空场景）。当前未提交的改动只有 README 启动命令（与本计划无关，执行前先提交或确认其归属）。
 
 ## 2. 目标与非目标
 
@@ -65,11 +65,13 @@
 
 ### T0 基线与备份（S）
 
-- [ ] 记录基线：`cd backend && .venv/bin/python -m pytest -q`（80 项）、`cd frontend && npm test`（31 项）、`npm run build`、`git diff --check`。
-- [ ] 若 README 启动命令改动仍未提交，先提交，保证本计划独立成 diff。
-- [ ] 备份正式库：`cp data/exam.db data/exam.db.bak-2026-11-28-school`，用只读连接核对 250 题、7/13/24 分类计数、`PRAGMA integrity_check` 与进度/模拟非空。
+- [x] 记录基线：`cd backend && .venv/bin/python -m pytest -q`（80 项）、`cd frontend && npm test`（31 项）、`npm run build`、`git diff --check`。
+- [x] 若 README 启动命令改动仍未提交，先提交，保证本计划独立成 diff。
+- [x] 备份正式库：`cp data/exam.db data/exam.db.bak-2026-11-28-school`，用只读连接核对 250 题、7/13/24 分类计数、`PRAGMA integrity_check` 与进度/模拟非空。
 
 验收：三项基线全部通过；备份文件存在且计数一致。
+
+结果（2026-11-28）：基线后端 80/80、前端 31/31、Vite 6.4.5 构建 466ms、`git diff --check` 通过；README 启动命令与计划文档提交为 29e0d69。正式库经 SQLite backup API 生成 `data/exam.db.bak-2026-11-28-school`，integrity ok，250 题、7 科目 / 13 学期 / 24 阶段；进度、模拟、每日统计为 0（与现状一致）。
 
 ### T1 数据模型与迁移（L，高风险）
 
@@ -91,14 +93,16 @@
 
 测试（扩展 `test_quiz.py`）：
 
-- [ ] 旧结构（`OLD_SCHEMA`）含科目/学期/阶段/题目/进度/模拟快照 → `init_db()` 两次：断言 schools 恰 1 条「默认学校」，subjects 全部带上其 id，terms/phases/questions/进度/模拟逐行不变，`foreign_key_check` 为空，第二次不重建。
-- [ ] 新建空库：默认学校存在，5 个种子科目挂其下。
-- [ ] 同一学校内重名科目插入被唯一约束拒绝；不同学校同名科目可插入。
-- [ ] `test_restore_old_backup_without_new_columns` 所用的 v0.5 结构库在 T3 更新后仍能恢复（此处先锁定迁移行为）。
+- [x] 旧结构（`OLD_SCHEMA`）含科目/学期/阶段/题目/进度/模拟快照 → `init_db()` 两次：断言 schools 恰 1 条「默认学校」，subjects 全部带上其 id，terms/phases/questions/进度/模拟逐行不变，`foreign_key_check` 为空，第二次不重建。
+- [x] 新建空库：默认学校存在，5 个种子科目挂其下。
+- [x] 同一学校内重名科目插入被唯一约束拒绝；不同学校同名科目可插入。
+- [x] `test_restore_old_backup_without_new_columns` 所用的 v0.5 结构库在 T3 更新后仍能恢复（此处先锁定迁移行为）。
 
 验收：正式库副本（非正式库本体）迁移前后除新增 schools/subjects.school_id 外逐表一致；7/13/24/250 计数不变；二次 `init_db()` 无变化；外键检查为空。
 
 回滚：T0 备份；迁移异常自动回滚，不产生半成品表。
+
+结果（2026-11-28）：`schools` 表与 `subjects(school_id, UNIQUE(school_id,name))` 落地；`_rebuild_subjects_for_school` 在关闭外键的事务内重建 subjects 并归入默认学校，迁移异常自动回滚；`seed_defaults` 种子科目挂默认学校；分类创建路由同步写 `school_id`（subject 默认学校，也接受学校 parent_id）。为使既有 restore 测试在 T1 后保持全绿，`backup.py` 先落地最小兼容：schools 为可选表、旧备份 subjects.school_id 补默认学校（多校往返与旧备份断言留 T3）。后端 81/81 通过；正式库副本两次 `init_db()`：除新增 schools 与 subjects.school_id 外 8 张表逐行一致（250/7/13/24/0/0/0/0），schools=[(1,'默认学校')]，subjects.school_id 无空值，唯一索引仅 `sqlite_autoindex_subjects_1`，`foreign_key_check` 为空，二次 init 前后快照完全一致。
 
 ### T2 分类 API 与删除语义（M）
 
@@ -122,13 +126,15 @@
 
 测试：
 
-- [ ] 两所学校各自创建同名科目/学期/阶段 → 均成功；`GET` 返回 schools 两条、subjects 的 `school_id` 正确、计数正确。
-- [ ] 同校重复建科目 → 幂等返回同一 id。
-- [ ] 逐级创建不传 subject 的 `parent_id`、整组创建不传 `school` → 落默认学校（现有测试不改即通过）。
-- [ ] 删除学校：无题直接删；有题无 force → 409 且计数正确；force 后题目、科目、学期、阶段、进度全部删除，模拟快照保留。
-- [ ] 跨校同题干导入（配合 T4/T5 的端到端场景，此处先覆盖 API 层：两个 subject 下各插入同 stem → 均 201）。
+- [x] 两所学校各自创建同名科目/学期/阶段 → 均成功；`GET` 返回 schools 两条、subjects 的 `school_id` 正确、计数正确。
+- [x] 同校重复建科目 → 幂等返回同一 id。
+- [x] 逐级创建不传 subject 的 `parent_id`、整组创建不传 `school` → 落默认学校（现有测试不改即通过）。
+- [x] 删除学校：无题直接删；有题无 force → 409 且计数正确；force 后题目、科目、学期、阶段、进度全部删除，模拟快照保留。
+- [x] 跨校同题干导入（配合 T4/T5 的端到端场景，此处先覆盖 API 层：两个 subject 下各插入同 stem → 均 201）。
 
 验收：两校同名分类互不影响；原三参数调用与现有测试无回归。
+
+结果（2026-11-28）：`TaxonomyNodeIn.kind` 扩为 school/subject/term/phase，`TaxonomyIn` 增加可选 `school`；`GET /api/taxonomy` 返回 schools（含聚合 `question_count`），subjects 行带 `school_id`；逐级创建支持学校，subject 可指定学校（缺省落默认学校），term/phase 逻辑不变；整组创建按 `school` 落库、缺省默认学校；`DELETE /api/taxonomy/schools/{id}` 按 join 统计题目数，force 后先删题再删学校，科目/学期/阶段由外键级联删除，进度随之删除、模拟快照保留。新增 `test_taxonomy_school_levels_and_counts` 与 `test_delete_school_cascades`，覆盖跨校同名分类/同题干、同校幂等、默认回退、删除 409/force/404、快照保留；后端 83/83 通过。
 
 ### T3 备份恢复兼容（M）
 
@@ -140,19 +146,21 @@
 步骤：
 
 1. 列定义：`BASE_COLUMNS` 最前增加 `schools: ("id", "name")`；`subjects` 基础列保持 `("id","name")`，`OPTIONAL_COLUMNS["subjects"] = (("school_id", None),)`。字典顺序同时决定恢复插入顺序（schools 先于 subjects）与清理顺序（schools 最后）。
-2. 读取阶段：`schools` 表允许缺失（旧备份）→ 视为空表；若 schools 为空且存在 subjects，合成一条默认学校（固定 id 1）并把缺失/空的 `school_id` 全部指向它。
+2. 读取阶段：`schools` 表允许缺失（旧备份）→ 视为空表；schools 为空时合成一条默认学校（固定 id 1），缺失/空的 `school_id` 全部指向它。
 3. 校验阶段：每个 subject 的 `school_id` 必须存在于 schools；其余原有校验（terms/phases 链、stem_hash、进度、模拟、daily）不变。
 4. 写入阶段：subjects 行按含 `school_id` 的列清单插入，schools 先插入。
 5. 旧备份（v0.5 无 type/options/answer_ids/revision、无 schools）继续可恢复；新备份完整保留多校映射。
 
 测试：
 
-- [ ] 旧 v0.5 备份（无 schools、subjects 无 school_id）恢复成功，分类落在「默认学校」，题目检索正常（更新 `test_restore_old_backup_without_new_columns` 断言）。
-- [ ] 新建学校 A/B 各有题目 → 下载备份 → 恢复另一库/同库：schools 两条、subjects.school_id 映射不变、题目/进度/模拟一致。
-- [ ] 伪造 subject.school_id 指向不存在的学校 → 恢复 400，现库不变。
-- [ ] 现有备份相关测试（roundtrip、非法备份、模拟校验）全部保持通过。
+- [x] 旧 v0.5 备份（无 schools、subjects 无 school_id）恢复成功，分类落在「默认学校」，题目检索正常（更新 `test_restore_old_backup_without_new_columns` 断言）。
+- [x] 新建学校 A/B 各有题目 → 下载备份 → 恢复另一库/同库：schools 两条、subjects.school_id 映射不变、题目/进度/模拟一致。
+- [x] 伪造 subject.school_id 指向不存在的学校 → 恢复 400，现库不变。
+- [x] 现有备份相关测试（roundtrip、非法备份、模拟校验）全部保持通过。
 
 验收：正式库副本下载备份 → 注入标记 → 恢复 → 标记被覆盖且多校映射与学习数据完好；旧备份可用。
+
+结果（2026-11-28）：`backup.py` 的 schools 可选表、`subjects.school_id` 回填与先 schools 后 subjects 的插入顺序经 T3 验证后定稿；`test_restore_old_backup_without_new_columns` 增补「旧备份分类落默认学校」断言；新增 `test_backup_roundtrip_preserves_multiple_schools`（两校同名科目 + 各自题目、进度与模拟，备份→ force 删校 → 恢复，断言 schools 两条、subjects.school_id 映射、题目/进度/模拟一致）与 `test_restore_rejects_unknown_school_reference`（备份副本 `school_id=999999` → 400 且现库标记题仍在）。正式库副本验收：基线 7/13/24/250、默认学校 1 条；备份后注入临时学校 + 标记题 + 进度，恢复 200 返回 `restored: 250`，临时学校与标记题/进度全部消失，分类与题目计数复原。后端 85/85 通过。
 
 ### T4 题库源目录脚本（S）
 
@@ -173,10 +181,12 @@
 
 验证（手工，配临时数据库）：
 
-- [ ] 临时 root 同时放新布局 `学校/学期/科目/阶段/题库.json` 与旧布局 `学期/科目/阶段/题库.json`，`DATABASE_PATH=/tmp/...` 运行脚本：新布局落指定学校，旧布局落默认学校，题目数/跳过数正确。
-- [ ] 现有 `题库源/` 目录原样运行：全部落默认学校，导入/跳过计数与改造前一致。
+- [x] 临时 root 同时放新布局 `学校/学期/科目/阶段/题库.json` 与旧布局 `学期/科目/阶段/题库.json`，`DATABASE_PATH=/tmp/...` 运行脚本：新布局落指定学校，旧布局落默认学校，题目数/跳过数正确。
+- [x] 现有 `题库源/` 目录原样运行：全部落默认学校，导入/跳过计数与改造前一致。
 
 验收：脚本两种布局均可导入；现有目录无需改动。
+
+结果（2026-11-28）：`scripts/import_dir.py` 增加 `ensure_school`，`ensure_subject` 改为按 `(school_id, name)` 幂等；路径 `len(rel) >= 5` 按新四段布局取学校，`len(rel) == 4` 走旧布局落 `ensure_default_school`，不足四级打印所需层级并跳过；输出带学校名。临时库验证：混合布局中新布局落「测试学校甲」、旧布局落「默认学校」，层级不足被跳过，文件内重复题干计入跳过（导入 2 / 跳过 1）；现有 `题库源/` 在全新临时库导入 250 题（golang 133、web 期中 67、web 期末 50），全部科目挂默认学校，无第二学校。
 
 ### T5 前端范围状态与选择器（M）
 
@@ -198,11 +208,13 @@
 
 测试（`node --test`，新增 `scope.test.js`）：
 
-- [ ] 旧 scope（无 school_id）被推导为正确学校；跨校不匹配的 scope 被拒绝。
-- [ ] `defaultScope` 跳过无学期/无阶段的学校，选中第一个完整链。
-- [ ] `subjectsOfSchool` 只返回该校科目。
+- [x] 旧 scope（无 school_id）被推导为正确学校；跨校不匹配的 scope 被拒绝。
+- [x] `defaultScope` 跳过无学期/无阶段的学校，选中第一个完整链。
+- [x] `subjectsOfSchool` 只返回该校科目。
 
 验收：升级后打开页面仍停在原范围；切换学校后科目/学期/阶段自动重置为该校第一个完整链；五个页面（复习/刷题/模拟/错题/管理）均显示学校级联。
+
+结果（2026-11-28）：新增 `lib/scope.js`（`subjectsOfSchool` / `normalizeScope` / `defaultScope`）与 `scope.test.js`；`store.js` 增加 `schools` 初始化、`school_id`、`subjectsOfScope`、`currentSchool`、`setSchool` 级联，`setSubject` 回填 `school_id`，`loadTaxonomy` 用 `normalizeScope` 校验旧 scope、失败回退 `defaultScope`；`ScopePicker` 增加学校行（单校文本、多校按钮组含题数），科目只列当前学校，空态文案含学校。前端 35/35 通过（含新增 scope 用例 4 项）。浏览器实测：旧范围自动补学校；切到第二学校后科目只剩该校 «web»，学期/阶段自动落到唯一链。
 
 ### T6 管理端与复制目标（M）
 
@@ -223,30 +235,34 @@
 
 验证：
 
-- [ ] 两校同名科目下各建一题，管理列表随范围切换正确；分类树显示两所学校且计数正确。
-- [ ] 勾选期中题目复制到另一学校同名科目：成功、复制体独立、进度为空；目标范围重复题干计入跳过。
-- [ ] 导入面板范围标签含学校。
-- [ ] 320/375px：新学校行、复制四下拉 `scrollWidth === clientWidth`。
+- [x] 两校同名科目下各建一题，管理列表随范围切换正确；分类树显示两所学校且计数正确。
+- [x] 勾选期中题目复制到另一学校同名科目：成功、复制体独立、进度为空；目标范围重复题干计入跳过。
+- [x] 导入面板范围标签含学校。
+- [x] 320/375px：新学校行、复制四下拉 `scrollWidth === clientWidth`。
 
 验收：管理端全链路（范围、分类、导入、复制）不再出现同名科目混淆。
 
+结果（2026-11-28）：`TaxonomyPanel` 层级下拉增加「学校」，科目/学期/阶段的上级下拉带学校前缀（如 `测试学校乙 / web / 2026-2027-1`），分类树渲染四级并在学校行显示聚合题数与连带删除提示；`QuestionAdminList` 复制目标增加学校下拉（科目按目标学校过滤，切校清空下级），`copyReady` 要求四级齐全；`ImportPanel` 范围标签改为 `学校 / 科目 / 学期 / 阶段`。浏览器实测（正式库副本 + 临时 token）：建第二学校「测试学校乙」及同名科目 web、学期、阶段；分类树两校计数 1/250；在默认学校 web/期末 勾选一题复制到新校同名科目成功，提示「已复制 1 题」，切校后新范围仅 1 题且默认学校仍 250；导入标签含学校；320/375px 下文档、范围面板、复制条、分类树 `scrollWidth === clientWidth`。重复题干跳过沿用既有后端用例 `test_copy_questions_skips_stems_existing_in_target`，本次未在界面重复构造。
+
 ### T7 文档、回归与验收（S）
 
-- [ ] README：功能表「复习」行改为「学校 → 科目 → 学期 → 阶段」；题库格式去掉「分类由导入时选择」中缺省学校的表述；现有数据升级增加 v0.8 默认学校迁移说明；题库源目录改为四段布局并注明旧三段兼容；API 表 taxonomy 行补充 school 种类。
-- [ ] CHANGELOG 增加 0.8.0：学校顶层、默认学校迁移、旧备份兼容、导入目录双布局、管理端四层级联。
-- [ ] `docs/架构与开发文档.md` 增加「十九、学校维度（2026-11-28）」：模型变化、subjects 重建迁移、备份兼容、目录映射、删除语义。
-- [ ] 全量回归：后端 pytest、前端 npm test、npm run build、`git diff --check`。
-- [ ] 正式库副本迁移取证：迁移前后 subjects/terms/phases/questions/进度/模拟/每日统计逐行对比（允许新增 schools 与 subjects.school_id）；`foreign_key_check` 为空；二次 `init_db()` 幂等。
-- [ ] 浏览器走查（正式库副本 + 临时 token）：
+- [x] README：功能表「复习」行改为「学校 → 科目 → 学期 → 阶段」；题库格式去掉「分类由导入时选择」中缺省学校的表述；现有数据升级增加 v0.8 默认学校迁移说明；题库源目录改为四段布局并注明旧三段兼容；API 表 taxonomy 行补充 school 种类。
+- [x] CHANGELOG 增加 0.8.0：学校顶层、默认学校迁移、旧备份兼容、导入目录双布局、管理端四层级联。
+- [x] `docs/架构与开发文档.md` 增加「十九、学校维度（2026-11-28）」：模型变化、subjects 重建迁移、备份兼容、目录映射、删除语义。
+- [x] 全量回归：后端 pytest、前端 npm test、npm run build、`git diff --check`。
+- [x] 正式库副本迁移取证：迁移前后 subjects/terms/phases/questions/进度/模拟/每日统计逐行对比（允许新增 schools 与 subjects.school_id）；`foreign_key_check` 为空；二次 `init_db()` 幂等。
+- [x] 浏览器走查（正式库副本 + 临时 token）：
   1. 新建第二学校与同名科目/学期/阶段 → 两校范围分别可检索、可刷题，互不影响。
   2. 同题干分别导入两校 → 均成功；同校重复 → 跳过明细。
   3. 管理页勾选题目复制到另一学校同名科目 → 成功、进度独立。
   4. 删除有题学校（force）→ 题目与进度删除、模拟快照保留。
   5. 旧备份恢复 → 默认学校；新备份两校往返一致。
   6. 320/375px：学校行、复制四下拉、分类树无横向溢出。
-- [ ] 写 `docs/verification/2026-11-28-school-dimension.md`（沿用既有格式），在本文件勾选任务并补「结果」段。
+- [x] 写 `docs/verification/2026-11-28-school-dimension.md`（沿用既有格式），在本文件勾选任务并补「结果」段。
 
 验收：上述全部通过；文档与实际行为一致。
+
+结果（2026-11-28）：README/CHANGELOG/架构文档按条目更新；界面版本角标与前端 `package.json` 由 0.6.0 升到 0.8.0 与 CHANGELOG 对齐（升版后前端 35 项与构建重跑通过）。全量回归：后端 85 passed、前端 35 passed、构建 418ms、`git diff --check` 通过。正式库副本迁移取证：除新增 schools 与 subjects.school_id 外 8 张表逐行一致（1/7/13/24/250，进度/模拟/每日统计 0），`foreign_key_check` 为空，二次 `init_db()` 前后快照一致。浏览器走查（`/tmp/t7-ui.db` 正式库副本 + 临时 token + Vite 开发服）：第二学校「测试学校丙」与同名科目/学期/阶段可用，范围切换级联正确；同一题干跨校导入均成功（默认学校 250→251、丙 0→1），丙内重复导入显示「导入 0，跳过 1」明细；丙内刷题「第 1 / 1 题」并可自评（已答 1 · 正确 1）；UI 下载备份后注入「注入学校」+标记题+进度（3/253/2，quick_check ok），经 UI 恢复该备份后注入学校出现（253 题），再恢复干净备份后标记消失、两校 252 题与丙的进度保留——两校往返一致；分类树 UI force 删除丙，确认文案含题数，题目与丙的进度级联删除（模拟快照保留由 `test_delete_school_cascades` 覆盖，该临时库无模拟数据）；v0.5 结构旧备份经 UI 恢复为「默认学校」+「旧版科目」1 题。320/375px 复用 T6 同源视口测量（`scrollWidth === clientWidth` 320/375），本次未改布局。复制到另一学校同名科目已在 T6 走查完成（复制 1 题、切换后 1/250），标题重复跳过由后端用例 `test_copy_questions_skips_stems_existing_in_target` 覆盖。验收记录见 `docs/verification/2026-11-28-school-dimension.md`；临时服务与 `/tmp` 文件已清理，正式库与备份文件未动，未提交未推送。
 
 ## 6. 风险与缓解
 

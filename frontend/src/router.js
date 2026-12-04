@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 const routes = [
-  { path: '/', name: 'review', component: () => import('./views/ReviewView.vue'), meta: { title: '复习' } },
+  { path: '/', name: 'review', component: () => import('./views/ReviewView.vue'), meta: { title: '背题' } },
   { path: '/quiz', name: 'quiz', component: () => import('./views/QuizView.vue'), meta: { title: '刷题' } },
   {
     path: '/simulation',

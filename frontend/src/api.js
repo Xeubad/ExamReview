@@ -87,6 +87,9 @@ export const api = {
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
+  review: (question_id, known) => req('/api/review', json('POST', { question_id, known })),
+  flag: (id, flagged) => req(`/api/questions/${id}/flag`, json('POST', { flagged })),
+  overview: (scope) => req('/api/study/overview?' + scopeQuery(scope)),
   progressSummary: (params = {}) =>
     req('/api/progress/summary' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
   wrongQuestions: (params) => req('/api/wrong-questions?' + new URLSearchParams(params)),
