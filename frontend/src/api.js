@@ -103,7 +103,7 @@ export const api = {
   deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
   copyQuestions: (body) => req('/api/questions/copy', json('POST', body)),
   clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
-  exportUrl: (scope) => '/api/export?' + scopeQuery(scope),
+  exportUrl: (scope) => '/api/export' + (scope ? '?' + scopeQuery(scope) : ''),
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
@@ -131,6 +131,10 @@ export const api = {
     return res.blob()
   },
   restore: (file) => upload('/api/restore', file),
-  downloadExport: async (scope) => saveBlob(await (await fetchWithAuth(api.exportUrl(scope))).blob(), 'exam-questions.json'),
+  downloadExport: async (scope) =>
+    saveBlob(
+      await (await fetchWithAuth(api.exportUrl(scope))).blob(),
+      scope ? 'exam-questions.json' : 'exam-questions-all.json',
+    ),
   downloadBackup: async () => saveBlob(await api.backup(), 'exam-backup.db'),
 }

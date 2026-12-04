@@ -106,9 +106,9 @@ async function importPasted() {
   }
 }
 
-async function downloadExport() {
+async function downloadExport(scope) {
   try {
-    await api.downloadExport(store.scope)
+    await api.downloadExport(scope)
   } catch (err) {
     error.value = err.message
   }
@@ -166,9 +166,10 @@ async function restore(event) {
           :disabled="uploading"
           @change="onFile"
         />
-        <button class="secondary-button" :disabled="!scopeReady" @click="downloadExport">
+        <button class="secondary-button" :disabled="!scopeReady" @click="downloadExport(store.scope)">
           导出当前范围
         </button>
+        <button class="secondary-button" @click="downloadExport()">导出全部题库</button>
       </div>
       <p v-if="uploading" class="state-message">正在导入…</p>
       <p v-if="error" class="message error" role="alert">{{ error }}</p>

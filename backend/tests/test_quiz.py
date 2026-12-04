@@ -345,6 +345,12 @@ def test_stats_and_export_round_trip():
         choice = next(item for item in payload["questions"] if item["stem"] == "导出：单选题")
         assert choice["type"] == "single" and choice["answer_ids"] == ["B"] and choice["options"]
         assert c.get("/api/export", params={"subject_id": sid}, headers=HEADERS).status_code == 400
+        # 不带范围参数导出全库，包含其他范围的题目
+        whole = c.get("/api/export", headers=HEADERS)
+        assert whole.status_code == 200
+        whole_questions = whole.json()["questions"]
+        assert {"导出：单选题", "导出：问答题"} <= {item["stem"] for item in whole_questions}
+        assert len(whole_questions) >= len(payload["questions"])
         # 导出内容可再次导入（去重跳过）
         r = c.post(
             "/api/import",
