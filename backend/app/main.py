@@ -29,7 +29,7 @@ from .auth import (
 from .config import APP_TOKEN, BASE_DIR, REGISTRATION_OPEN
 from .db import get_db, init_db
 from .routers import backup, import_, progress, questions, simulations
-from .schemas import CredentialsIn, UserPatchIn
+from .schemas import CredentialsIn, RegisterIn, UserPatchIn
 
 
 @asynccontextmanager
@@ -60,7 +60,7 @@ app.include_router(backup.router)
 
 
 @app.post("/api/auth/register", status_code=201)
-def register(body: CredentialsIn, request: Request, conn=Depends(get_db)):
+def register(body: RegisterIn, request: Request, conn=Depends(get_db)):
     if not REGISTRATION_OPEN:
         raise HTTPException(status_code=403, detail="注册已关闭，请联系管理员创建账号")
     client = client_ip(request)

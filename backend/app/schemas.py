@@ -81,13 +81,17 @@ class FlagIn(BaseModel):
 
 class CredentialsIn(BaseModel):
     name: str = Field(min_length=1, max_length=50, description="登录名字")
-    password: str = Field(min_length=6, max_length=128, description="登录密码，至少 6 位")
+    password: str = Field(min_length=1, max_length=128, description="登录密码")
+
+
+class RegisterIn(CredentialsIn):
+    password: str = Field(min_length=6, max_length=128, description="注册密码，至少 6 位")
 
 
 class UserPatchIn(BaseModel):
     disabled: bool | None = Field(default=None, description="停用或启用账号")
     password: str | None = Field(
-        default=None, min_length=6, max_length=128, description="重置密码，至少 6 位"
+        default=None, min_length=4, max_length=128, description="重置密码，至少 4 位"
     )
 
 

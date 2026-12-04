@@ -45,7 +45,7 @@ function switchMode(next) {
         <label for="account-name">名字</label>
         <input id="account-name" v-model="name" type="text" placeholder="你的名字" autocomplete="username" required :disabled="busy" />
         <label for="account-password">密码</label>
-        <input id="account-password" v-model="password" type="password" :placeholder="mode === 'login' ? '输入密码' : '设置密码，至少 6 位'" :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" minlength="6" required :disabled="busy" />
+        <input id="account-password" v-model="password" type="password" :placeholder="mode === 'login' ? '输入密码' : '设置密码，至少 6 位'" :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" :minlength="mode === 'login' ? 1 : 6" required :disabled="busy" />
         <button class="search-button" :disabled="busy">{{ busy ? '正在验证…' : mode === 'login' ? '进入题库' : '注册并进入' }}</button>
       </form>
       <p v-if="err" class="message error" role="alert">{{ err }}</p>

@@ -229,6 +229,7 @@ def test_register_login_logout():
             # 重名与弱密码
             assert c.post("/api/auth/register", json={"name": "roommate", "password": "pw123456"}).status_code == 409
             assert c.post("/api/auth/register", json={"name": "short", "password": "123"}).status_code == 422
+            assert c.post("/api/auth/register", json={"name": "short", "password": "admin"}).status_code == 422
             # 密码登录换新会话，旧会话仍有效
             again = c.post("/api/auth/login", json={"name": "roommate", "password": "pw123456"})
             assert again.status_code == 200
@@ -324,6 +325,11 @@ def test_admin_manages_accounts():
                           json={"name": "panel-member", "password": "pw123456"}).status_code == 401
             assert c.post("/api/auth/login",
                           json={"name": "panel-member", "password": "newpass123"}).status_code == 200
+            # 管理员重置的短密码可以正常登录，登录不再按长度拦截
+            assert c.patch(f"/api/users/{member_id}", headers=HEADERS,
+                           json={"password": "abcd"}).status_code == 200
+            assert c.post("/api/auth/login",
+                          json={"name": "panel-member", "password": "abcd"}).status_code == 200
     finally:
         _failures.clear()
 

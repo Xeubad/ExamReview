@@ -38,8 +38,8 @@ async function toggleDisabled(user) {
 
 async function resetPassword(user) {
   const password = newPassword.value.trim()
-  if (password.length < 6) {
-    error.value = '新密码至少 6 位'
+  if (password.length < 4) {
+    error.value = '新密码至少 4 位'
     return
   }
   await patch(user, { password }, `${user.name} 的密码已重置`)
@@ -98,9 +98,9 @@ onMounted(load)
               <input
                 v-model="newPassword"
                 type="password"
-                minlength="6"
+                minlength="4"
                 maxlength="128"
-                placeholder="新密码，至少 6 位"
+                placeholder="新密码，至少 4 位"
                 :aria-label="`给 ${user.name} 设置新密码`"
               />
               <button class="search-button" :disabled="busyId === user.id" @click="resetPassword(user)">保存</button>
