@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.10.0] - 2026-12-05
+
+### Added
+- 多人账号：`users` / `sessions` 表，密码用 `pbkdf2_hmac`（20 万轮 + 每用户 salt）存储，会话 token 以 SHA-256 落库、默认 30 天过期；新增 `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`。注册默认开放，可用 `REGISTRATION_OPEN=0` 关闭。登录页改为名字 + 密码并可切换注册，`APP_TOKEN` 仍可作为管理员入口（旧部署不用改配置）。
+- 角色鉴权：导入、导出、备份恢复、分类与题目写操作全部要求管理员，普通成员在接口层返回 403，前端导航与路由同步隐藏「管理」。
+- 学习数据按人隔离：`question_progress`、`practice_daily` 主键改为（user_id, …），`simulations` 增加 `user_id`；背题标记、疑问、错题本、抽题模式、统计、模拟成绩列表与详情都只返回本人数据，别人的成绩读不到也删不掉。
+- 管理页新增「账号」面板：`GET /api/users`、`PATCH /api/users/{id}` 支持停用/启用与重置密码，停用和改密会立刻吊销该账号的会话，且不能停用自己。
+
+### Changed
+- 恢复只替换题库与分类：按 id 对齐，备份里没有的题目会被删除（其学习进度随题目级联消失），账号、其余题目的进度与模拟成绩一律不动；备份仍是含账号与进度的全量快照，可用于整体兜底。备份里的进度与成绩不再导入。
+- 旧库启动时把存量进度、每日统计与模拟成绩全部归给管理员（`question_progress` / `practice_daily` 在关闭外键的事务内重建并做外键检查），迁移幂等。
+- 界面版本角标、`frontend/package.json` 与后端 `FastAPI(version=...)` 统一为 0.10.0。
+- 后端 99 项、前端 37 项回归测试通过，生产构建通过。
+
 ## [0.9.0] - 2026-12-05
 
 ### Added

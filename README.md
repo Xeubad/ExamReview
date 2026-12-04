@@ -1,6 +1,6 @@
 # ExamReview · 复习与刷题
 
-个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，单用户 token 登录，Docker 单容器部署。
+个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，多人账号登录（名字 + 密码，管理员与成员分权），Docker 单容器部署。
 
 ## 功能与页面
 
@@ -10,11 +10,11 @@
 | 刷题 | `/quiz` | 问答、单选、多选、判断；随机、顺序、未做、错题四种抽题方式；答题卡、前后跳转、键盘操作、即时判分、问答自评、结果回顾 |
 | 模拟 | `/simulation` | 客观题抽题、限时作答、刷新续考、到期交卷、失败重试、成绩历史和逐题快照 |
 | 错题本 | `/wrong` | 自动收录错题、按题型筛选、标记或取消掌握、错题练习、范围内进度统计 |
-| 管理 | `/manage` | 题目增删改、勾选跨范围复制、按范围清空、JSON/CSV/XLSX 导入、JSON/HTML/文本粘贴预览、导出、分类管理、完整备份恢复、学习统计 |
+| 管理 | `/manage` | 题目增删改、勾选跨范围复制、按范围清空、JSON/CSV/XLSX 导入、JSON/HTML/文本粘贴预览、导出、分类管理、账号管理（停用 / 重置密码）、完整备份与题库恢复、学习统计；仅管理员可见 |
 
 单选和判断题选择后立即判分；答对后可自动下一题。多选需提交。问答题先查看参考答案，再自行评价。刷题支持数字 1–8 / A–H 选项、左右键翻题、多选回车提交；输入控件获得焦点时不触发快捷键。
 
-题目、进度和成绩统一存服务器。模拟考试草稿保存在当前浏览器，刷新或离开页面后仍按原截止时间计时；超时交卷失败时保留答案，手动重试使用同一提交 ID 防止重复记分。模拟仅支持客观题，是个人练习工具，计时来自浏览器。每题带版本标识，开考后题目被编辑或删除重建时拒绝按新题判分，需放弃旧场次重新开考。
+题目、进度和成绩统一存服务器，每个人有自己的学习进度。模拟考试草稿保存在当前浏览器，刷新或离开页面后仍按原截止时间计时；超时交卷失败时保留答案，手动重试使用同一提交 ID 防止重复记分。模拟仅支持客观题，是个人练习工具，计时来自浏览器。每题带版本标识，开考后题目被编辑或删除重建时拒绝按新题判分，需放弃旧场次重新开考。
 
 ## 快速开始（本地）
 
@@ -32,7 +32,7 @@ cd frontend && npm ci && cd ..
 ./scripts/dev.sh
 ```
 
-首次启动时，脚本会在不存在根目录 `.env` 时生成随机 `APP_TOKEN`。打开 `http://127.0.0.1:5173`，使用 `.env` 中的 token 登录；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 同时停止两个服务，启动前确保 8000 和 5173 端口可用。
+首次启动时，脚本会在不存在根目录 `.env` 时生成随机 `APP_TOKEN`。打开 `http://127.0.0.1:5173`，用 `.env` 中的 token 登录（token 等同管理员账号 `admin` 的初始密码），或直接注册一个新账号；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 同时停止两个服务，启动前确保 8000 和 5173 端口可用。
 
 ### 手动分别启动（开发模式）
 
@@ -95,9 +95,9 @@ backend/.venv/bin/python -m uvicorn backend.app.main:app \
 
 ## 现有数据升级
 
-v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原题保留为 `qa`，不从原有问答猜测选项。v0.7 起题干唯一键改为（题干哈希, 科目, 学期, 阶段）复合索引，启动时在事务内重建 `questions` 表，保留题目 id、进度与模拟快照，并做外键完整性检查。v0.8 新增学校顶层：旧库启动时在关闭外键的事务内重建 `subjects` 表（`school_id NOT NULL`），存量科目全部归入「默认学校」，科目级唯一变为（学校, 科目名），学期/阶段/题目/进度/模拟原样保留。v0.9 为 `question_progress` 补充 `known/flagged/last_reviewed_at` 三列，旧库启动时逐列 `ALTER TABLE` 补齐，原有答题进度与掌握状态原样保留。迁移幂等；升级前请先备份 SQLite 文件或下载备份。
+v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原题保留为 `qa`，不从原有问答猜测选项。v0.7 起题干唯一键改为（题干哈希, 科目, 学期, 阶段）复合索引，启动时在事务内重建 `questions` 表，保留题目 id、进度与模拟快照，并做外键完整性检查。v0.8 新增学校顶层：旧库启动时在关闭外键的事务内重建 `subjects` 表（`school_id NOT NULL`），存量科目全部归入「默认学校」，科目级唯一变为（学校, 科目名），学期/阶段/题目/进度/模拟原样保留。v0.9 为 `question_progress` 补充 `known/flagged/last_reviewed_at` 三列，旧库启动时逐列 `ALTER TABLE` 补齐，原有答题进度与掌握状态原样保留。v0.10 引入多人账号：旧库启动时在关闭外键的事务内重建 `question_progress`（主键改为 user_id + question_id）与 `practice_daily`（user_id + day），并给 `simulations` 补 `user_id`，**存量进度、每日统计与模拟成绩全部归给管理员账号**，之后每个人的学习数据各自独立。迁移幂等；升级前请先备份 SQLite 文件或下载备份。
 
-完整备份包含题库、分类、答题进度、掌握状态、每日活动和模拟成绩快照。恢复前验证结构、题型和引用关系，再以事务替换全部数据。旧版仅含四张题库表的备份也可恢复，附属学习数据为空。**恢复会覆盖当前全部数据，请先下载当前备份。**
+完整备份包含题库、分类、账号、答题进度、掌握状态、每日活动和模拟成绩快照，可用于整体兜底。**恢复只替换题库与分类**：先验证结构、题型和引用关系，再在事务内按 id 对齐——备份里没有的题目会被删除（这些题目的学习进度随题目一起消失），备份里有的题目被覆盖或新增；账号、其余题目的进度与模拟成绩一律不动，备份里的进度与成绩也不会导入。旧版仅含四张题库表的备份同样可以恢复。**恢复前建议先下载当前备份。**
 
 删除题目或分类会删除对应学习进度，历史模拟快照仍保留原题文本；删除成绩不撤销已累计的练习进度。最近七天活动按 UTC 日期累计作答次数，包含模拟交卷。
 
@@ -115,19 +115,21 @@ v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原�
 
 ## API
 
-除健康检查外均需 `Authorization: Bearer <APP_TOKEN>`；交互文档在 `/docs`。
+除健康检查外均需 `Authorization: Bearer <会话 token>`（登录或注册返回；`APP_TOKEN` 也可作为管理员入口）；交互文档在 `/docs`。
 
 | 接口 | 用途 |
 |---|---|
-| `GET/POST /api/taxonomy`、`DELETE /api/taxonomy/{kind}/{id}` | 分类读取、逐级或整组创建、删除（kind 支持 school/subject/term/phase，有题需 `force=true`） |
-| `GET/POST/DELETE /api/questions`、`PATCH/DELETE /api/questions/{id}` | 检索、新增、按范围清空（需 `force=true`）、编辑、删除 |
-| `POST /api/questions/copy` | 跨范围复制题目；目标范围重复题干跳过，不复制进度、错题与模拟记录 |
+| `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` | 注册、登录、登出、当前账号 |
+| `GET /api/users`、`PATCH /api/users/{id}` | 账号列表（仅管理员）、停用/启用与重置密码 |
+| `GET/POST /api/taxonomy`、`DELETE /api/taxonomy/{kind}/{id}` | 分类读取、逐级或整组创建、删除（kind 支持 school/subject/term/phase，有题需 `force=true`；写操作仅管理员） |
+| `GET/POST/DELETE /api/questions`、`PATCH/DELETE /api/questions/{id}` | 检索、新增、按范围清空（需 `force=true`）、编辑、删除；写操作仅管理员 |
+| `POST /api/questions/copy` | 跨范围复制题目（仅管理员）；目标范围重复题干跳过，不复制进度、错题与模拟记录 |
 | `GET /api/quiz` | 范围、题型、数量、模式抽题 |
 | `POST /api/progress`、`GET /api/progress/summary` | 服务端判分 / 问答自评、进度 |
 | `GET /api/wrong-questions`、`POST /api/wrong-questions/{id}/mastered` | 错题、掌握状态切换 |
 | `GET/POST /api/simulations`、`GET/DELETE /api/simulations/{id}` | 交卷、历史、详情、删除 |
-| `POST /api/import`、`GET /api/export` | 导入、JSON 导出 |
-| `GET /api/backup`、`POST /api/restore` | SQLite 完整备份恢复 |
+| `POST /api/import`、`GET /api/export` | 导入、JSON 导出（仅管理员） |
+| `GET /api/backup`、`POST /api/restore` | SQLite 完整备份；恢复只替换题库与分类（仅管理员） |
 | `GET /api/stats`、`GET /api/health` | 学习统计、健康检查 |
 
 ## Docker 部署
@@ -142,7 +144,7 @@ docker compose up -d --build
 
 访问 `http://<host>:8080`。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。
 
-数据卷为 `docker/data/`，与本地开发的 `data/` 独立；Linux 宿主目录须可由容器 UID 1000 写入。迁移已有数据时应显式使用备份恢复。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
+数据卷为 `docker/data/`，与本地开发的 `data/` 独立；Linux 宿主目录须可由容器 UID 1000 写入。迁移已有数据时直接替换挂载的 SQLite 文件；`/api/restore` 只导入题库与分类，不会带来账号和学习数据。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
 
 依赖默认从 PyPI 下载；可在 `docker/.env` 设置可信 HTTPS `PIP_INDEX_URL`，再执行 `docker compose --progress=plain build`。
 
@@ -150,7 +152,10 @@ docker compose up -d --build
 
 | 环境变量 | 默认 / 说明 |
 |---|---|
-| `APP_TOKEN` | 必填 |
+| `APP_TOKEN` | 必填；也是管理员账号 `admin` 的初始密码，可作为管理员登录入口 |
+| `ADMIN_NAME` | `admin`；首次启动创建的管理员账号名 |
+| `REGISTRATION_OPEN` | `1`；设为 `0` 关闭自助注册 |
+| `SESSION_DAYS` | `30`；登录会话有效期（天） |
 | `DATABASE_PATH` | `data/exam.db` |
 | `UPLOAD_MAX_MB` | `10` |
 | `SEARCH_LIMIT` | API 默认 `50`，界面每页 `20` |

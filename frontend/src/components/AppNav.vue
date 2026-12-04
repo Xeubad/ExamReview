@@ -25,7 +25,7 @@ const links = computed(() => [
       </router-link>
     </nav>
     <div class="nav-side">
-      <span class="version-tag">v0.9</span>
+      <span class="version-tag">v0.10</span>
       <span v-if="store.user" class="user-name">{{ store.user.name }}</span>
       <button class="quiet-button" @click="$emit('logout')">退出</button>
     </div>

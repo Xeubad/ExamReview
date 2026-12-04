@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="ExamReview", version="0.9.0", lifespan=lifespan)
+app = FastAPI(title="ExamReview", version="0.10.0", lifespan=lifespan)
 
 
 # 开发期前端跨域（生产同源，不触发）
