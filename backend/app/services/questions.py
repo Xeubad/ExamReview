@@ -194,25 +194,47 @@ def progress_dict(row=None) -> dict:
     return data
 
 
-COND_WRONG_OPEN = (
-    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
-    " AND p.wrong > 0 AND p.mastered = 0)"
-)
-COND_UNKNOWN = (
-    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id AND p.known = 0)"
-)
-COND_UNREVIEWED = (
-    "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
-    " AND p.known IS NOT NULL)"
-)
-COND_FLAGGED = (
-    "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id AND p.flagged = 1)"
-)
-COND_TODAY = f"({COND_WRONG_OPEN} OR {COND_UNKNOWN} OR {COND_UNREVIEWED})"
+def cond_wrong_open(user_id: int) -> str:
+    return (
+        "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        f" AND p.user_id = {int(user_id)} AND p.wrong > 0 AND p.mastered = 0)"
+    )
 
 
-def attach_progress(conn: sqlite3.Connection, rows) -> list[dict]:
-    """序列化题目并挂上 state，供刷题/背题/查找共用。"""
+def cond_unknown(user_id: int) -> str:
+    return (
+        "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        f" AND p.user_id = {int(user_id)} AND p.known = 0)"
+    )
+
+
+def cond_unreviewed(user_id: int) -> str:
+    return (
+        "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        f" AND p.user_id = {int(user_id)} AND p.known IS NOT NULL)"
+    )
+
+
+def cond_flagged(user_id: int) -> str:
+    return (
+        "EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        f" AND p.user_id = {int(user_id)} AND p.flagged = 1)"
+    )
+
+
+def cond_unseen(user_id: int) -> str:
+    return (
+        "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
+        f" AND p.user_id = {int(user_id)} AND p.attempts > 0)"
+    )
+
+
+def cond_today(user_id: int) -> str:
+    return f"({cond_wrong_open(user_id)} OR {cond_unknown(user_id)} OR {cond_unreviewed(user_id)})"
+
+
+def attach_progress(conn: sqlite3.Connection, rows, user_id: int) -> list[dict]:
+    """序列化题目并挂上该用户自己的 state，供刷题/背题/查找共用。"""
     items = [serialize_question(row) for row in rows]
     if not items:
         return items
@@ -220,8 +242,8 @@ def attach_progress(conn: sqlite3.Connection, rows) -> list[dict]:
     states = {
         row["question_id"]: progress_dict(row)
         for row in conn.execute(
-            f"SELECT * FROM question_progress WHERE question_id IN ({placeholders})",
-            [item["id"] for item in items],
+            f"SELECT * FROM question_progress WHERE user_id = ? AND question_id IN ({placeholders})",
+            [user_id] + [item["id"] for item in items],
         )
     }
     for item in items:

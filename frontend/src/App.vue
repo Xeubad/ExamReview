@@ -3,13 +3,16 @@ import { onMounted, ref } from 'vue'
 
 import AppNav from './components/AppNav.vue'
 import TokenGate from './components/TokenGate.vue'
-import { loadTaxonomy, logout, store } from './store'
+import { api } from './api'
+import { loadTaxonomy, logout, setUser, store } from './store'
 
 const bootError = ref('')
 
 onMounted(async () => {
   if (!store.token) return
   try {
+    const { user } = await api.me()
+    setUser(user)
     await loadTaxonomy()
   } catch (err) {
     bootError.value = err.message
@@ -25,7 +28,10 @@ async function onLogin() {
   }
 }
 
-function exit() {
+async function exit() {
+  try {
+    await api.logout()
+  } catch {}
   logout()
   bootError.value = ''
 }

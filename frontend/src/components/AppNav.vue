@@ -1,13 +1,16 @@
 <script setup>
+import { computed } from 'vue'
+import { isAdmin, store } from '../store.js'
+
 defineEmits(['logout'])
 
-const links = [
+const links = computed(() => [
   { to: '/', label: '背题' },
   { to: '/quiz', label: '刷题' },
   { to: '/simulation', label: '模拟' },
   { to: '/wrong', label: '错题本' },
-  { to: '/manage', label: '管理' },
-]
+  ...(isAdmin.value ? [{ to: '/manage', label: '管理' }] : []),
+])
 </script>
 
 <template>
@@ -23,6 +26,7 @@ const links = [
     </nav>
     <div class="nav-side">
       <span class="version-tag">v0.9</span>
+      <span v-if="store.user" class="user-name">{{ store.user.name }}</span>
       <button class="quiet-button" @click="$emit('logout')">退出</button>
     </div>
   </header>

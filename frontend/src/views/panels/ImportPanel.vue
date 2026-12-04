@@ -125,16 +125,21 @@ async function downloadBackup() {
 async function restore(event) {
   const file = event.target.files?.[0]
   if (!file) return
-  if (!window.confirm('恢复备份会覆盖当前全部题目、进度与模拟成绩，确定继续？')) {
+  if (
+    !window.confirm(
+      '恢复会替换当前题库与分类：备份里没有的题目会被删除，这些题目的学习进度一并消失。\n' +
+        '账号、其余题目的进度和模拟成绩不受影响。确定继续？',
+    )
+  ) {
     if (restoreInput.value) restoreInput.value.value = ''
     return
   }
   restoring.value = true
   error.value = ''
   try {
-    await api.restore(file)
+    const result = await api.restore(file)
     await loadTaxonomy()
-    notify('备份已恢复，页面将重新加载')
+    notify(`题库已恢复：${result.restored} 题，删除 ${result.removed} 题`)
     setTimeout(() => window.location.reload(), 800)
   } catch (err) {
     error.value = err.message
@@ -214,7 +219,10 @@ async function restore(event) {
 
     <section class="panel">
       <h2 class="panel-title">备份与恢复</h2>
-      <p class="search-help">备份下载完整 SQLite 快照（含题目、进度、模拟成绩）；恢复会覆盖当前数据。</p>
+      <p class="search-help">
+        备份下载完整 SQLite 快照（含账号、进度与成绩），可用于整体兜底。恢复只替换题库与分类：
+        备份里没有的题目会被删除，这些题目的进度一并消失；账号、其余题目的进度和模拟成绩不受影响。
+      </p>
       <div class="form-actions">
         <button class="secondary-button" :disabled="restoring" @click="downloadBackup">下载备份</button>
         <label class="secondary-button">

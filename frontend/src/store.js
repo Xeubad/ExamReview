@@ -4,6 +4,7 @@ import { api, clearToken, getToken, setToken } from './api'
 import { defaultScope, normalizeScope, subjectsOfSchool } from './lib/scope'
 
 const SCOPE_KEY = 'exam-scope'
+const USER_KEY = 'exam_user'
 
 function readSavedScope() {
   try {
@@ -13,8 +14,17 @@ function readSavedScope() {
   return { school_id: null, subject_id: null, term_id: null, phase_id: null }
 }
 
+function readSavedUser() {
+  try {
+    return JSON.parse(localStorage.getItem(USER_KEY) || 'null')
+  } catch {
+    return null
+  }
+}
+
 export const store = reactive({
   token: getToken(),
+  user: readSavedUser(),
   taxonomy: { schools: [], subjects: [], terms: [], phases: [] },
   scope: readSavedScope(),
   ready: false,
@@ -22,6 +32,8 @@ export const store = reactive({
   error: '',
   toast: '',
 })
+
+export const isAdmin = computed(() => store.user?.role === 'admin')
 
 export const subjectsOfScope = computed(() =>
   subjectsOfSchool(store.taxonomy, store.scope.school_id),
@@ -67,7 +79,9 @@ if (typeof window !== 'undefined') window.addEventListener('exam-unauthorized', 
 
 export function logout() {
   clearToken()
+  localStorage.removeItem(USER_KEY)
   store.token = ''
+  store.user = null
   store.ready = false
   store.taxonomy = { schools: [], subjects: [], terms: [], phases: [] }
 }
@@ -97,6 +111,16 @@ export async function loadTaxonomy() {
 export function applyToken(token) {
   setToken(token)
   store.token = token
+}
+
+export function setUser(user) {
+  store.user = user
+  localStorage.setItem(USER_KEY, JSON.stringify(user))
+}
+
+export function applySession({ token, user }) {
+  applyToken(token)
+  setUser(user)
 }
 
 function applySubject(id) {

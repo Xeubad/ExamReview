@@ -20,6 +20,24 @@ from .config import DATABASE_PATH
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS users (
+  id            INTEGER PRIMARY KEY,
+  name          TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'member',
+  disabled      INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
 CREATE TABLE IF NOT EXISTS schools (
   id   INTEGER PRIMARY KEY,
   name TEXT UNIQUE NOT NULL
@@ -63,7 +81,8 @@ CREATE TABLE IF NOT EXISTS questions (
 CREATE INDEX IF NOT EXISTS idx_scope ON questions(subject_id, term_id, phase_id);
 
 CREATE TABLE IF NOT EXISTS question_progress (
-  question_id      INTEGER PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+  user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question_id      INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
   attempts         INTEGER NOT NULL DEFAULT 0,
   correct          INTEGER NOT NULL DEFAULT 0,
   wrong            INTEGER NOT NULL DEFAULT 0,
@@ -72,13 +91,14 @@ CREATE TABLE IF NOT EXISTS question_progress (
   last_answered_at TEXT,
   known            INTEGER,
   flagged          INTEGER NOT NULL DEFAULT 0,
-  last_reviewed_at TEXT
+  last_reviewed_at TEXT,
+  PRIMARY KEY (user_id, question_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_progress_wrong ON question_progress(wrong, mastered);
 
 CREATE TABLE IF NOT EXISTS simulations (
   id               INTEGER PRIMARY KEY,
+  user_id          INTEGER REFERENCES users(id) ON DELETE CASCADE,
   subject_id       INTEGER NOT NULL,
   term_id          INTEGER NOT NULL,
   phase_id         INTEGER NOT NULL,
@@ -89,9 +109,12 @@ CREATE TABLE IF NOT EXISTS simulations (
   created_at       TEXT DEFAULT (datetime('now'))
 );
 
+
 CREATE TABLE IF NOT EXISTS practice_daily (
-  day TEXT PRIMARY KEY,
-  attempts INTEGER NOT NULL DEFAULT 0
+  user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day      TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, day)
 );
 
 CREATE TABLE IF NOT EXISTS simulation_items (
@@ -254,6 +277,102 @@ PROGRESS_EXTRA_COLUMNS = (
     ("last_reviewed_at", "TEXT"),
 )
 
+# 多用户：进度、每日统计改为按人，模拟成绩补 user_id。
+# SQLite 不能改主键，只能重建表；存量数据全部归管理员。
+_PROGRESS_REBUILD = """
+CREATE TABLE question_progress_new (
+  user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question_id      INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  correct          INTEGER NOT NULL DEFAULT 0,
+  wrong            INTEGER NOT NULL DEFAULT 0,
+  last_correct     INTEGER,
+  mastered         INTEGER NOT NULL DEFAULT 0,
+  last_answered_at TEXT,
+  known            INTEGER,
+  flagged          INTEGER NOT NULL DEFAULT 0,
+  last_reviewed_at TEXT,
+  PRIMARY KEY (user_id, question_id)
+)
+"""
+
+_PRACTICE_REBUILD = """
+CREATE TABLE practice_daily_new (
+  user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day      TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, day)
+)
+"""
+
+
+def admin_user_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").fetchone()
+    if not row:
+        raise sqlite3.IntegrityError("缺少管理员账号，无法迁移进度数据")
+    return row[0]
+
+
+def _rebuild_progress_for_user(conn: sqlite3.Connection) -> None:
+    if "user_id" in {row[1] for row in conn.execute("PRAGMA table_info(question_progress)")}:
+        return
+    admin_id = admin_user_id(conn)
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN")
+        conn.execute(_PROGRESS_REBUILD)
+        conn.execute(
+            "INSERT INTO question_progress_new"
+            " (user_id, question_id, attempts, correct, wrong, last_correct, mastered,"
+            " last_answered_at, known, flagged, last_reviewed_at)"
+            " SELECT ?, question_id, attempts, correct, wrong, last_correct, mastered,"
+            " last_answered_at, known, flagged, last_reviewed_at FROM question_progress",
+            (admin_id,),
+        )
+        conn.execute("DROP TABLE question_progress")
+        conn.execute("ALTER TABLE question_progress_new RENAME TO question_progress")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_progress_wrong"
+            " ON question_progress(user_id, wrong, mastered)"
+        )
+        problems = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if problems:
+            raise sqlite3.IntegrityError(f"重建后外键检查失败：{problems[:3]}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _rebuild_practice_daily_for_user(conn: sqlite3.Connection) -> None:
+    if "user_id" in {row[1] for row in conn.execute("PRAGMA table_info(practice_daily)")}:
+        return
+    admin_id = admin_user_id(conn)
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN")
+        conn.execute(_PRACTICE_REBUILD)
+        conn.execute(
+            "INSERT INTO practice_daily_new (user_id, day, attempts)"
+            " SELECT ?, day, attempts FROM practice_daily",
+            (admin_id,),
+        )
+        conn.execute("DROP TABLE practice_daily")
+        conn.execute("ALTER TABLE practice_daily_new RENAME TO practice_daily")
+        problems = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if problems:
+            raise sqlite3.IntegrityError(f"重建后外键检查失败：{problems[:3]}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
 
 def _migrate(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(questions)")}
@@ -268,7 +387,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
     sim_columns = {row[1] for row in conn.execute("PRAGMA table_info(simulations)")}
     if "submission_id" not in sim_columns:
         conn.execute("ALTER TABLE simulations ADD COLUMN submission_id TEXT")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sim_submission ON simulations(submission_id)")
+    if "user_id" not in sim_columns:
+        # 带 REFERENCES 的新列默认值必须是 NULL，随后回填给管理员
+        conn.execute("ALTER TABLE simulations ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+    conn.execute("UPDATE simulations SET user_id = ? WHERE user_id IS NULL", (admin_user_id(conn),))
+    conn.execute("DROP INDEX IF EXISTS idx_sim_submission")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sim_submission ON simulations(user_id, submission_id)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(user_id)")
     # 依赖新列的索引必须等 ALTER 之后再建，否则旧库启动即报 no such column: type
     conn.execute("CREATE INDEX IF NOT EXISTS idx_question_type ON questions(type)")
     conn.execute(
@@ -279,12 +406,25 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in PROGRESS_EXTRA_COLUMNS:
         if name not in progress_columns:
             conn.execute(f"ALTER TABLE question_progress ADD COLUMN {name} {ddl}")
+    _rebuild_progress_for_user(conn)
+    _rebuild_practice_daily_for_user(conn)
+    # 依赖 user_id 的索引必须等重建/ALTER 之后再建，旧库启动时列还不存在
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_progress_wrong"
+        " ON question_progress(user_id, wrong, mastered)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(user_id)")
 
 
 def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # 延迟导入：auth 依赖本模块的 get_db
+        from .auth import ensure_admin_user
+
+        # 进度迁移要把存量数据归给管理员，所以管理员必须先存在
+        ensure_admin_user(conn)
         _migrate(conn)
         seed_defaults(conn)
         conn.commit()

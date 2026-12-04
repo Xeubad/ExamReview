@@ -408,7 +408,7 @@ def test_restore_old_backup_without_new_columns():
 
 
 def test_backup_roundtrip_preserves_multiple_schools():
-    """v0.8 新备份跨校往返：学校表与 subjects.school_id 映射、进度原样恢复。"""
+    """v0.8 新备份跨校往返：学校表与 subjects.school_id 映射；恢复只动题库。"""
     with TestClient(app) as c:
         school_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T3 备份学校A'}).json()
         school_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'school', 'name': 'T3 备份学校B'}).json()
@@ -419,8 +419,9 @@ def test_backup_roundtrip_preserves_multiple_schools():
         phase_a = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T3 阶段', 'parent_id': term_a['id']}).json()
         phase_b = c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': 'T3 阶段', 'parent_id': term_b['id']}).json()
         q_a = _create(c, (subj_a['id'], term_a['id'], phase_a['id']), 'T3 学校A的题', _choice('', ['A'])).json()
-        _create(c, (subj_b['id'], term_b['id'], phase_b['id']), 'T3 学校B的题', {'answer': '答案'})
+        q_b = _create(c, (subj_b['id'], term_b['id'], phase_b['id']), 'T3 学校B的题', {'answer': '答案'}).json()
         assert c.post('/api/progress', headers=HEADERS, json={'question_id': q_a['id'], 'answer_ids': ['A']}).status_code == 200
+        assert c.post('/api/progress', headers=HEADERS, json={'question_id': q_b['id'], 'is_correct': True}).status_code == 200
         sim = c.post('/api/simulations', headers=HEADERS, json={
             'subject_id': subj_a['id'], 'term_id': term_a['id'], 'phase_id': phase_a['id'],
             'question_ids': [q_a['id']],
@@ -429,10 +430,6 @@ def test_backup_roundtrip_preserves_multiple_schools():
         })
         assert sim.status_code == 201, sim.text
         sim_id = sim.json()['id']
-        with connect() as conn:
-            progress_before = tuple(conn.execute(
-                'SELECT attempts, correct FROM question_progress WHERE question_id=?', (q_a['id'],)
-            ).fetchone())
         snapshot = c.get('/api/backup', headers=HEADERS).content
 
         assert c.delete(f"/api/taxonomy/schools/{school_a['id']}", params={'force': True}, headers=HEADERS).status_code == 200
@@ -452,14 +449,18 @@ def test_backup_roundtrip_preserves_multiple_schools():
         assert c.get('/api/questions', params=scope_a, headers=HEADERS).json()['total'] == 1
         assert c.get('/api/questions', params=scope_b, headers=HEADERS).json()['total'] == 1
         with connect() as conn:
-            progress_after = tuple(conn.execute(
-                'SELECT attempts, correct FROM question_progress WHERE question_id=?', (q_a['id'],)
-            ).fetchone())
-        assert progress_after == progress_before
-        assert progress_after[0] >= 1
+            # 题目随分类被删过，进度已经级联消失；恢复不会把它找回来
+            assert not conn.execute(
+                'SELECT 1 FROM question_progress WHERE question_id=?', (q_a['id'],)
+            ).fetchone()
+            # 没被动过的题目，进度原样保留
+            assert conn.execute(
+                'SELECT attempts FROM question_progress WHERE question_id=?', (q_b['id'],)
+            ).fetchone()[0] == 1
         detail = c.get(f'/api/simulations/{sim_id}', headers=HEADERS)
         assert detail.status_code == 200
-        assert detail.json()['items'][0]['question_id'] == q_a['id']
+        assert detail.json()['items'][0]['question_id'] is None
+        assert detail.json()['items'][0]['stem'] == q_a['stem']
         assert detail.json()['score'] == 100.0
 
 
@@ -744,6 +745,7 @@ def test_simulation_scope_and_idempotent_submission():
 
 
 def test_backup_restores_progress_simulations_and_validates_choices():
+    """恢复只替换题库：进度与成绩不动，被删的题目回来后进度不会跟着回来。"""
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
         q = _create(c, (sid, tid, pid), '完整备份的单选', _choice('', ['A'])).json()
@@ -751,12 +753,24 @@ def test_backup_restores_progress_simulations_and_validates_choices():
         sim = c.post('/api/simulations', headers=HEADERS, json={'subject_id': sid, 'term_id': tid, 'phase_id': pid, 'question_ids': [q['id']], 'answers': {str(q['id']): ['A']}, 'question_versions': {str(q['id']): q['revision']}}).json()
         before = c.get('/api/stats', headers=HEADERS).json()
         snapshot = c.get('/api/backup', headers=HEADERS).content
-        c.delete(f"/api/questions/{q['id']}", headers=HEADERS)
-        c.delete(f"/api/simulations/{sim['id']}", headers=HEADERS)
+        # 备份后改动题库：改答案、新增一题
+        c.patch(f"/api/questions/{q['id']}", headers=HEADERS, json={'stem': q['stem'], **_choice('', ['B'])})
+        extra = _create(c, (sid, tid, pid), '备份里没有的题', {'answer': 'x'}).json()
         restored = c.post('/api/restore', headers=HEADERS, files={'file': ('full.db', snapshot, 'application/octet-stream')})
         assert restored.status_code == 200, restored.text
+        # 备份里没有的那道题被删掉；restored 是备份里的题目总数，随用例库规模变化
+        assert restored.json()['removed'] == 1
+        assert restored.json()['restored'] >= 1
+        # 题目回到备份时的样子，备份里没有的题被删掉
+        rows = c.get('/api/questions', params={'subject_id': sid, 'term_id': tid, 'phase_id': pid}, headers=HEADERS).json()
+        ids = [item['id'] for item in rows['items']]
+        assert q['id'] in ids and extra['id'] not in ids
+        assert next(item for item in rows['items'] if item['id'] == q['id'])['answer_ids'] == ['A']
+        # 进度、成绩、统计一律不受影响
         assert c.get('/api/stats', headers=HEADERS).json() == before
         assert c.get(f"/api/simulations/{sim['id']}", headers=HEADERS).json() == sim
+        with connect() as conn:
+            assert not conn.execute('SELECT 1 FROM question_progress WHERE question_id=?', (extra['id'],)).fetchone()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'broken.db'
             path.write_bytes(snapshot)
@@ -1348,7 +1362,10 @@ def test_backup_roundtrip_preserves_review_state():
         c.post('/api/review', headers=HEADERS, json={'question_id': question['id'], 'known': False})
         c.post(f"/api/questions/{question['id']}/flag", headers=HEADERS, json={'flagged': True})
         snapshot = c.get('/api/backup', headers=HEADERS).content
-        assert c.delete(f"/api/questions/{question['id']}", headers=HEADERS).status_code == 204
+        assert c.patch(
+            f"/api/questions/{question['id']}", headers=HEADERS,
+            json={'stem': '备份背题：改过的题目', 'answer': '改过的答案'},
+        ).status_code == 200
         restored = c.post(
             '/api/restore', headers=HEADERS,
             files={'file': ('state.db', snapshot, 'application/octet-stream')},
@@ -1356,39 +1373,240 @@ def test_backup_roundtrip_preserves_review_state():
         assert restored.status_code == 200, restored.text
         overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
         assert overview['unknown'] == 1 and overview['flagged'] == 1
+        rows = c.get('/api/questions', params=scope, headers=HEADERS).json()
+        assert [item['stem'] for item in rows['items']] == ['备份背题：题目']
 
 
-def test_restore_old_backup_defaults_review_state():
-    """旧备份的 question_progress 没有 known/flagged 列，恢复后补成「没背过、未标记」。"""
-    from app.services.importer import stem_hash
-
+def test_restore_ignores_progress_from_backup():
+    """恢复只动题库：备份里的进度不导入，本机已有的进度不被覆盖或清空。"""
     with TestClient(app) as c:
-        path = Path(tempfile.mkdtemp()) / 'old-progress.db'
+        scope = _study_scope(c, '恢复不动进度')
+        question = _create(c, tuple(scope.values()), '恢复保留进度的题', {'answer': '答案'}).json()
+        c.post('/api/review', headers=HEADERS, json={'question_id': question['id'], 'known': True})
+        with connect() as conn:
+            before = [
+                tuple(row) for row in conn.execute(
+                    'SELECT user_id, question_id, attempts, known, flagged'
+                    ' FROM question_progress ORDER BY question_id'
+                )
+            ]
+        snapshot = c.get('/api/backup', headers=HEADERS).content
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'tampered-progress.db'
+            path.write_bytes(snapshot)
+            with sqlite3.connect(path) as conn:
+                conn.execute('PRAGMA journal_mode=DELETE')
+                conn.execute('UPDATE question_progress SET attempts = 999, known = 0')
+            restored = c.post(
+                '/api/restore', headers=HEADERS,
+                files={'file': ('tampered.db', path.read_bytes(), 'application/octet-stream')},
+            )
+        assert restored.status_code == 200, restored.text
+        with connect() as conn:
+            after = [
+                tuple(row) for row in conn.execute(
+                    'SELECT user_id, question_id, attempts, known, flagged'
+                    ' FROM question_progress ORDER BY question_id'
+                )
+            ]
+            assert conn.execute(
+                'SELECT 1 FROM questions WHERE id = ?', (question['id'],)
+            ).fetchone()
+        assert after == before
+
+
+def _mate_headers(c: TestClient, name: str) -> dict:
+    from app.auth import _failures
+
+    _failures.clear()
+    r = c.post("/api/auth/register", json={"name": name, "password": "pw123456"})
+    assert r.status_code == 201, r.text
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+def test_progress_is_isolated_between_users():
+    """v0.9 多用户：背题标记、疑问、错题本、抽题、统计都按人隔离。"""
+    from app.auth import _failures
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            scope = _study_scope(c, "多用户隔离")
+            triple = tuple(scope.values())
+            first = _create(c, triple, "隔离：第一题", {"answer": "答案"}).json()
+            second = _create(c, triple, "隔离：第二题", {"answer": "答案"}).json()
+            mate = _mate_headers(c, "隔离-舍友")
+            # /api/stats 是全库口径，用各自的基线做差值断言，避免依赖用例执行顺序
+            admin_before = c.get("/api/stats", headers=HEADERS).json()
+            mate_before = c.get("/api/stats", headers=mate).json()
+
+            c.post("/api/review", headers=mate, json={"question_id": first["id"], "known": False})
+            c.post(f"/api/questions/{first['id']}/flag", headers=mate, json={"flagged": True})
+            c.post("/api/review", headers=HEADERS, json={"question_id": second["id"], "known": True})
+
+            admin = c.get("/api/study/overview", params=scope, headers=HEADERS).json()
+            other = c.get("/api/study/overview", params=scope, headers=mate).json()
+            assert (admin["known"], admin["unknown"], admin["flagged"]) == (1, 0, 0)
+            assert (other["known"], other["unknown"], other["flagged"]) == (0, 1, 1)
+            assert admin["unreviewed"] == other["unreviewed"] == 1
+
+            base = {**scope, "count": 50}
+            quiz = lambda mode, headers: c.get(
+                "/api/quiz", params={**base, "mode": mode}, headers=headers
+            ).json()
+            assert [q["id"] for q in quiz("unknown", mate)["items"]] == [first["id"]]
+            assert quiz("unknown", HEADERS)["items"] == []
+            assert [q["id"] for q in quiz("flagged", mate)["items"]] == [first["id"]]
+            assert quiz("flagged", HEADERS)["items"] == []
+
+            # 检索结果里的 state 也是自己的
+            found = c.get("/api/questions", params={**scope, "q": "隔离：第一题"}, headers=HEADERS).json()
+            assert found["items"][0]["state"]["known"] is None
+            assert found["items"][0]["state"]["flagged"] is False
+
+            # 错题本与「已掌握」互不影响
+            c.post(
+                "/api/progress", headers=mate,
+                json={"question_id": first["id"], "answer_ids": [], "is_correct": False},
+            )
+            assert c.get("/api/wrong-questions", params=scope, headers=mate).json()["total"] == 1
+            assert c.get("/api/wrong-questions", params=scope, headers=HEADERS).json()["total"] == 0
+            c.post(
+                f"/api/wrong-questions/{first['id']}/mastered", headers=HEADERS,
+                json={"mastered": True},
+            )
+            assert c.get("/api/wrong-questions", params=scope, headers=mate).json()["total"] == 1
+            assert c.get("/api/wrong-questions", params=scope, headers=HEADERS).json()["total"] == 0
+
+            admin_stats = c.get("/api/stats", headers=HEADERS).json()
+            mate_stats = c.get("/api/stats", headers=mate).json()
+            assert admin_stats["review"]["known"] == admin_before["review"]["known"] + 1
+            assert admin_stats["review"]["unknown"] == admin_before["review"]["unknown"]
+            assert mate_stats["review"]["known"] == mate_before["review"]["known"]
+            assert mate_stats["review"]["unknown"] == mate_before["review"]["unknown"] + 1
+            assert admin_stats["practice"]["attempts"] == admin_before["practice"]["attempts"]
+            assert mate_stats["practice"]["attempts"] == mate_before["practice"]["attempts"] + 1
+            assert admin_stats["activity"][-1]["practice"] == admin_before["activity"][-1]["practice"]
+            assert mate_stats["activity"][-1]["practice"] == mate_before["activity"][-1]["practice"] + 1
+            assert admin_stats["wrong_open"] == admin_before["wrong_open"]
+            assert mate_stats["wrong_open"] == mate_before["wrong_open"] + 1
+    finally:
+        _failures.clear()
+
+
+def test_simulations_are_isolated_between_users():
+    from app.auth import _failures
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            scope = _study_scope(c, "模拟隔离")
+            triple = tuple(scope.values())
+            single = _create(c, triple, "模拟隔离：单选", _choice("模拟隔离：单选", ["A"])).json()
+            mate = _mate_headers(c, "模拟-舍友")
+            body = {
+                **scope,
+                "question_ids": [single["id"]],
+                "question_versions": {str(single["id"]): single["revision"]},
+                "answers": {str(single["id"]): ["A"]},
+                "duration_seconds": 60,
+            }
+            admin_sim = c.post("/api/simulations", headers=HEADERS, json=body).json()
+            mate_sim = c.post("/api/simulations", headers=mate, json=body).json()
+            assert admin_sim["id"] != mate_sim["id"]
+
+            assert [i["id"] for i in c.get("/api/simulations", params=scope, headers=HEADERS).json()["items"]] == [admin_sim["id"]]
+            assert [i["id"] for i in c.get("/api/simulations", params=scope, headers=mate).json()["items"]] == [mate_sim["id"]]
+            # 别人的成绩读不到也删不掉
+            assert c.get(f"/api/simulations/{admin_sim['id']}", headers=mate).status_code == 404
+            assert c.delete(f"/api/simulations/{admin_sim['id']}", headers=mate).status_code == 404
+            assert c.get(f"/api/simulations/{admin_sim['id']}", headers=HEADERS).status_code == 200
+            # 同一 submission_id 各自幂等，互不串号
+            shared = {**body, "submission_id": "shared-submission"}
+            first = c.post("/api/simulations", headers=HEADERS, json=shared).json()
+            again = c.post("/api/simulations", headers=HEADERS, json=shared).json()
+            other = c.post("/api/simulations", headers=mate, json=shared).json()
+            assert first["id"] == again["id"]
+            assert other["id"] != first["id"]
+            # 模拟也会写各自的答题进度
+            assert c.get("/api/progress/summary", params=scope, headers=HEADERS).json()["overall"]["attempts"] == 2
+            assert c.get("/api/progress/summary", params=scope, headers=mate).json()["overall"]["attempts"] == 2
+    finally:
+        _failures.clear()
+
+
+def test_old_progress_migrates_to_admin(monkeypatch):
+    """v0.8 的库没有 user_id：启动后进度与每日统计全部归管理员，主键变成 (user_id, question_id)。"""
+    from app import db as db_module
+    from app.db import admin_user_id
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "legacy-users.db"
         conn = sqlite3.connect(path)
         conn.executescript(OLD_SCHEMA)
-        stem = '旧进度备份题目'
+        conn.execute(
+            "CREATE TABLE practice_daily (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0)"
+        )
         conn.execute("INSERT INTO subjects (name) VALUES ('旧科目')")
         conn.execute("INSERT INTO terms (subject_id, name) VALUES (1, '旧学期')")
         conn.execute("INSERT INTO phases (term_id, name) VALUES (1, '旧阶段')")
         conn.execute(
             "INSERT INTO questions (subject_id, term_id, phase_id, stem, answer, stem_hash)"
-            " VALUES (1, 1, 1, ?, ?, ?)",
-            (stem, '答案', stem_hash(stem)),
+            " VALUES (1, 1, 1, '旧题', '旧答案', 'hash-old')"
         )
         conn.execute(
-            "INSERT INTO question_progress (question_id, attempts, correct, wrong, last_correct, mastered)"
-            " VALUES (1, 2, 1, 1, 0, 0)"
+            "INSERT INTO question_progress (question_id, attempts, correct, wrong, last_correct)"
+            " VALUES (1, 3, 2, 1, 1)"
         )
+        conn.execute("INSERT INTO practice_daily (day, attempts) VALUES ('2026-11-28', 7)")
         conn.commit()
         conn.close()
-        with path.open('rb') as fh:
+
+        monkeypatch.setattr(db_module, "DATABASE_PATH", path)
+        init_db()
+
+        conn = sqlite3.connect(path)
+        admin_id = admin_user_id(conn)
+        assert conn.execute(
+            "SELECT user_id, question_id, attempts, known, flagged FROM question_progress"
+        ).fetchall() == [(admin_id, 1, 3, None, 0)]
+        assert conn.execute("SELECT user_id, day, attempts FROM practice_daily").fetchall() == [
+            (admin_id, "2026-11-28", 7)
+        ]
+        assert [
+            row[1] for row in conn.execute("PRAGMA table_info(question_progress)") if row[5]
+        ] == ["user_id", "question_id"]
+        conn.close()
+
+
+def test_restore_keeps_every_users_progress():
+    """恢复只动题库：两个人的背题进度在恢复后都原样保留。"""
+    from app.auth import _failures
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            scope = _study_scope(c, "恢复保留两人进度")
+            first = _create(c, tuple(scope.values()), "两人进度：第一题", {"answer": "答案"}).json()
+            mate = _mate_headers(c, "恢复-舍友")
+            c.post("/api/review", headers=HEADERS, json={"question_id": first["id"], "known": True})
+            c.post("/api/review", headers=mate, json={"question_id": first["id"], "known": False})
+            c.post(f"/api/questions/{first['id']}/flag", headers=mate, json={"flagged": True})
+            snapshot = c.get("/api/backup", headers=HEADERS).content
+            assert c.patch(
+                f"/api/questions/{first['id']}", headers=HEADERS,
+                json={"stem": "两人进度：改过的题", "answer": "改过"},
+            ).status_code == 200
             restored = c.post(
-                '/api/restore', headers=HEADERS,
-                files={'file': ('old-progress.db', fh.read(), 'application/octet-stream')},
+                "/api/restore", headers=HEADERS,
+                files={"file": ("two-users.db", snapshot, "application/octet-stream")},
             )
-        assert restored.status_code == 200, restored.text
-        with connect() as conn:
-            row = conn.execute(
-                'SELECT known, flagged, last_reviewed_at, attempts FROM question_progress WHERE question_id=1'
-            ).fetchone()
-        assert tuple(row) == (None, 0, None, 2)
+            assert restored.status_code == 200, restored.text
+            admin = c.get("/api/study/overview", params=scope, headers=HEADERS).json()
+            other = c.get("/api/study/overview", params=scope, headers=mate).json()
+            assert (admin["known"], admin["unknown"], admin["flagged"]) == (1, 0, 0)
+            assert (other["known"], other["unknown"], other["flagged"]) == (0, 1, 1)
+            rows = c.get("/api/questions", params=scope, headers=HEADERS).json()["items"]
+            assert [item["stem"] for item in rows] == ["两人进度：第一题"]
+    finally:
+        _failures.clear()

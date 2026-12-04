@@ -4,15 +4,15 @@ import io
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
-from ..auth import require_token
+from ..auth import require_admin, require_user
 from ..config import UPLOAD_MAX_MB
 from ..db import get_db
 from ..services.importer import MAX_SKIPPED_ITEMS, import_rows, parse_csv, parse_json, parse_xlsx
 
-router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_token)])
+router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_user)])
 
 
-@router.post("/import")
+@router.post("/import", dependencies=[Depends(require_admin)])
 async def import_file(
     file: UploadFile = File(...),
     subject_id: int = 0,

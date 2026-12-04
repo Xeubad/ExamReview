@@ -12,7 +12,7 @@ async function parseError(res) {
   if (res.status === 401) {
     clearToken()
     window.dispatchEvent(new Event('exam-unauthorized'))
-    throw new Error('token 无效，请重新输入')
+    throw new Error('登录已失效，请重新登录')
   }
   let detail = res.statusText
   try {
@@ -20,6 +20,20 @@ async function parseError(res) {
     if (d.detail) detail = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)
   } catch {}
   throw new Error(detail)
+}
+
+// 登录/注册本身不该触发「登录失效」的登出流程
+async function authReq(path, body) {
+  const res = await timedFetch(path, json('POST', body))
+  if (!res.ok) {
+    let detail = res.statusText
+    try {
+      const d = await res.json()
+      if (d.detail) detail = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)
+    } catch {}
+    throw new Error(detail)
+  }
+  return res.json()
 }
 
 async function timedFetch(path, opts = {}) {
@@ -71,6 +85,12 @@ const scopeQuery = ({ subject_id, term_id, phase_id }) =>
 
 export const api = {
   health: () => req('/api/health'),
+  login: (name, password) => authReq('/api/auth/login', { name, password }),
+  register: (name, password) => authReq('/api/auth/register', { name, password }),
+  me: () => req('/api/auth/me'),
+  logout: () => req('/api/auth/logout', { method: 'POST' }),
+  users: () => req('/api/users'),
+  updateUser: (id, body) => req(`/api/users/${id}`, json('PATCH', body)),
   taxonomy: () => req('/api/taxonomy'),
   createTaxonomy: (data) => req('/api/taxonomy', json('POST', data)),
   deleteTaxonomy: (kind, id, force = false) =>

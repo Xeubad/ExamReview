@@ -8,7 +8,7 @@ import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import { api, getToken } from '../api.js'
 import { STUDY_FILTERS, TYPE_LABELS, stateBadges, todayBreakdown } from '../lib/quiz.js'
-import { currentPhase, currentSubject, scopeReady, store } from '../store'
+import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
 const CARD_BATCH = 100
@@ -332,7 +332,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <p class="scope-caption">换个范围，或者直接按顺序把全部题目过一遍。</p>
           <div class="quick-links">
             <button class="btn-primary" @click="filter = 'sequential'">背全部题目</button>
-            <router-link class="secondary-button" to="/manage">去导入题库</router-link>
+            <router-link v-if="isAdmin" class="secondary-button" to="/manage">去导入题库</router-link>
           </div>
         </template>
       </div>
@@ -448,7 +448,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <h3>{{ appliedKeyword || typeFilter ? '没有找到匹配题目' : '当前范围暂无题目' }}</h3>
             <p>{{ appliedKeyword || typeFilter ? '试试更短的片段，或切换科目、范围和题型。' : '导入题库后，即可在这里复习和查找。' }}</p>
             <button v-if="appliedKeyword || typeFilter" class="secondary-button" @click="clearSearch">查看全部题目</button>
-            <router-link v-else class="search-button" to="/manage">去导入题库</router-link>
+            <router-link v-if="isAdmin" class="search-button" to="/manage">去导入题库</router-link>
+            <p v-else class="muted">题库由管理员导入。</p>
           </div>
         </template>
         <Pagination :total="total" :limit="PAGE_SIZE" :offset="offset" :busy="busy" @change="changePage" />

@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+import { store } from './store'
+
 const routes = [
   { path: '/', name: 'review', component: () => import('./views/ReviewView.vue'), meta: { title: '背题' } },
   { path: '/quiz', name: 'quiz', component: () => import('./views/QuizView.vue'), meta: { title: '刷题' } },
@@ -10,7 +12,12 @@ const routes = [
     meta: { title: '模拟测试' },
   },
   { path: '/wrong', name: 'wrong', component: () => import('./views/WrongView.vue'), meta: { title: '错题本' } },
-  { path: '/manage', name: 'manage', component: () => import('./views/ManageView.vue'), meta: { title: '管理' } },
+  {
+    path: '/manage',
+    name: 'manage',
+    component: () => import('./views/ManageView.vue'),
+    meta: { title: '管理', admin: true },
+  },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
@@ -18,6 +25,10 @@ const router = createRouter({
   history: createWebHistory(),
   routes,
   scrollBehavior: () => ({ top: 0 }),
+})
+
+router.beforeEach((to) => {
+  if (to.meta.admin && store.user?.role !== 'admin') return { path: '/' }
 })
 
 router.afterEach((to) => {

@@ -4,12 +4,12 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from ..auth import require_token
+from ..auth import require_user
 from ..db import get_db
 from ..schemas import SimulationIn
 from ..services.questions import check_scope, grade, serialize_question
 
-router = APIRouter(prefix="/api", tags=["simulations"], dependencies=[Depends(require_token)])
+router = APIRouter(prefix="/api", tags=["simulations"], dependencies=[Depends(require_user)])
 
 SIMULATION_TYPES = ("single", "multiple", "judgment")
 
@@ -33,8 +33,10 @@ def _load_items(conn, simulation_id: int) -> list[dict]:
     return items
 
 
-def _load(conn, simulation_id: int) -> dict | None:
-    row = conn.execute("SELECT * FROM simulations WHERE id = ?", (simulation_id,)).fetchone()
+def _load(conn, simulation_id: int, user_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM simulations WHERE id = ? AND user_id = ?", (simulation_id, user_id)
+    ).fetchone()
     if not row:
         return None
     return {
@@ -53,14 +55,17 @@ def _load(conn, simulation_id: int) -> dict | None:
 
 
 @router.post("/simulations", status_code=201)
-def create_simulation(body: SimulationIn, conn=Depends(get_db)):
+def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depends(get_db)):
     # 同一张试卷重试（包括网络断开后刷新）只落一次成绩与进度。
     conn.execute("BEGIN IMMEDIATE")
     if body.submission_id:
-        previous = conn.execute("SELECT id FROM simulations WHERE submission_id=?", (body.submission_id,)).fetchone()
+        previous = conn.execute(
+            "SELECT id FROM simulations WHERE submission_id=? AND user_id=?",
+            (body.submission_id, user["id"]),
+        ).fetchone()
         if previous:
             conn.rollback()
-            return _load(conn, previous[0])
+            return _load(conn, previous[0], user["id"])
     ids = list(dict.fromkeys(body.question_ids))
     placeholders = ",".join("?" for _ in ids)
     rows = {
@@ -86,9 +91,9 @@ def create_simulation(body: SimulationIn, conn=Depends(get_db)):
     try:
         cur = conn.execute(
             "INSERT INTO simulations"
-            " (subject_id, term_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
-            " VALUES (?, ?, ?, ?, 0, 0, ?, ?)",
-            (body.subject_id, body.term_id, body.phase_id, len(selected), body.duration_seconds, body.submission_id),
+            " (user_id, subject_id, term_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
+            " VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)",
+            (user["id"], body.subject_id, body.term_id, body.phase_id, len(selected), body.duration_seconds, body.submission_id),
         )
         simulation_id = cur.lastrowid
         correct = 0
@@ -123,23 +128,27 @@ def create_simulation(body: SimulationIn, conn=Depends(get_db)):
         for question_id, (c, w) in progress_hits.items():
             conn.execute(
                 "INSERT INTO question_progress"
-                " (question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
-                " VALUES (?, 1, ?, ?, ?, 0, datetime('now'))"
-                " ON CONFLICT(question_id) DO UPDATE SET"
+                " (user_id, question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
+                " VALUES (?, ?, 1, ?, ?, ?, 0, datetime('now'))"
+                " ON CONFLICT(user_id, question_id) DO UPDATE SET"
                 " attempts = attempts + 1,"
                 " correct = correct + excluded.correct,"
                 " wrong = wrong + excluded.wrong,"
                 " last_correct = excluded.last_correct,"
                 " mastered = CASE WHEN excluded.last_correct = 0 THEN 0 ELSE mastered END,"
                 " last_answered_at = excluded.last_answered_at",
-                (question_id, c, w, c),
+                (user["id"], question_id, c, w, c),
             )
-        conn.execute("INSERT INTO practice_daily(day,attempts) VALUES (date('now'),?) ON CONFLICT(day) DO UPDATE SET attempts=attempts+excluded.attempts", (len(selected),))
+        conn.execute(
+            "INSERT INTO practice_daily(user_id,day,attempts) VALUES (?,date('now'),?)"
+            " ON CONFLICT(user_id,day) DO UPDATE SET attempts=attempts+excluded.attempts",
+            (user["id"], len(selected)),
+        )
         conn.commit()
     except Exception:
         conn.rollback()
         raise
-    return _load(conn, simulation_id)
+    return _load(conn, simulation_id, user["id"])
 
 
 @router.get("/simulations")
@@ -147,12 +156,13 @@ def list_simulations(
     subject_id: int | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user=Depends(require_user),
     conn=Depends(get_db),
 ):
-    where, params = "", []
+    where, params = " WHERE user_id = ?", [user["id"]]
     if subject_id is not None:
-        where = " WHERE subject_id = ?"
-        params = [subject_id]
+        where += " AND subject_id = ?"
+        params.append(subject_id)
     total = conn.execute("SELECT COUNT(*) FROM simulations" + where, params).fetchone()[0]
     rows = conn.execute(
         "SELECT id, subject_id, term_id, phase_id, total, correct_count, score,"
@@ -170,16 +180,18 @@ def list_simulations(
 
 
 @router.get("/simulations/{simulation_id}")
-def get_simulation(simulation_id: int, conn=Depends(get_db)):
-    data = _load(conn, simulation_id)
+def get_simulation(simulation_id: int, user=Depends(require_user), conn=Depends(get_db)):
+    data = _load(conn, simulation_id, user["id"])
     if not data:
         raise HTTPException(status_code=404, detail="成绩不存在")
     return data
 
 
 @router.delete("/simulations/{simulation_id}", status_code=204)
-def delete_simulation(simulation_id: int, conn=Depends(get_db)):
-    cur = conn.execute("DELETE FROM simulations WHERE id = ?", (simulation_id,))
+def delete_simulation(simulation_id: int, user=Depends(require_user), conn=Depends(get_db)):
+    cur = conn.execute(
+        "DELETE FROM simulations WHERE id = ? AND user_id = ?", (simulation_id, user["id"])
+    )
     conn.commit()
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="成绩不存在")

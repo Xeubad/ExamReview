@@ -79,6 +79,18 @@ class FlagIn(BaseModel):
     flagged: bool = True
 
 
+class CredentialsIn(BaseModel):
+    name: str = Field(min_length=1, max_length=50, description="登录名字")
+    password: str = Field(min_length=6, max_length=128, description="登录密码，至少 6 位")
+
+
+class UserPatchIn(BaseModel):
+    disabled: bool | None = Field(default=None, description="停用或启用账号")
+    password: str | None = Field(
+        default=None, min_length=6, max_length=128, description="重置密码，至少 6 位"
+    )
+
+
 class SimulationIn(BaseModel):
     submission_id: str | None = Field(default=None, min_length=1, max_length=100)
     subject_id: int

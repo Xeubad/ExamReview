@@ -5,27 +5,28 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from ..auth import require_token
+from ..auth import require_admin, require_user
 from ..config import SEARCH_LIMIT
 from ..db import ensure_default_school, get_db
 from ..schemas import CopyQuestionsIn, QuestionIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
-    COND_FLAGGED,
-    COND_TODAY,
-    COND_UNKNOWN,
-    COND_UNREVIEWED,
-    COND_WRONG_OPEN,
     QUESTION_TYPES,
     QuestionError,
     attach_progress,
     check_scope,
+    cond_flagged,
+    cond_today,
+    cond_unknown,
+    cond_unreviewed,
+    cond_unseen,
+    cond_wrong_open,
     insert_question,
     normalize_question,
     serialize_question,
 )
 
-router = APIRouter(prefix="/api", tags=["questions"], dependencies=[Depends(require_token)])
+router = APIRouter(prefix="/api", tags=["questions"], dependencies=[Depends(require_user)])
 
 _TAXONOMY = {
     "schools": ("schools", None),
@@ -53,7 +54,7 @@ def taxonomy(conn=Depends(get_db)):
     return {"schools": schools, "subjects": subjects, "terms": terms, "phases": phases}
 
 
-@router.post("/taxonomy", status_code=201)
+@router.post("/taxonomy", status_code=201, dependencies=[Depends(require_admin)])
 def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
     if isinstance(body, TaxonomyNodeIn):
         name = body.name.strip()
@@ -118,7 +119,7 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
     return {"subject_id": sid, "term_id": tid, "phase_id": pid}
 
 
-@router.delete("/taxonomy/{kind}/{item_id}")
+@router.delete("/taxonomy/{kind}/{item_id}", dependencies=[Depends(require_admin)])
 def delete_taxonomy(kind: str, item_id: int, force: bool = False, conn=Depends(get_db)):
     if kind not in _TAXONOMY:
         raise HTTPException(status_code=400, detail="未知分类类型")
@@ -167,6 +168,7 @@ def search(
     type: str = Query("", max_length=20, description="题型过滤"),
     limit: int = Query(SEARCH_LIMIT, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    user=Depends(require_user),
     conn=Depends(get_db),
 ):
     sql = (
@@ -194,11 +196,11 @@ def search(
     ).fetchone()[0]
     sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
     params += [limit, offset]
-    rows = attach_progress(conn, conn.execute(sql, params))
+    rows = attach_progress(conn, conn.execute(sql, params), user["id"])
     return {"total": total, "items": rows}
 
 
-@router.post("/questions", status_code=201)
+@router.post("/questions", status_code=201, dependencies=[Depends(require_admin)])
 def add_question(
     body: QuestionIn,
     subject_id: int,
@@ -232,7 +234,7 @@ def add_question(
     return serialize_question(row)
 
 
-@router.post("/questions/copy")
+@router.post("/questions/copy", dependencies=[Depends(require_admin)])
 def copy_questions(body: CopyQuestionsIn, conn=Depends(get_db)):
     """把若干题目复制到目标范围；复制出的题目不带进度、错题和模拟记录。"""
     ids = list(dict.fromkeys(body.question_ids))
@@ -281,7 +283,7 @@ def copy_questions(body: CopyQuestionsIn, conn=Depends(get_db)):
     }
 
 
-@router.patch("/questions/{question_id}")
+@router.patch("/questions/{question_id}", dependencies=[Depends(require_admin)])
 def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
     existing = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
     if not existing:
@@ -319,7 +321,7 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
     return serialize_question(row)
 
 
-@router.delete("/questions")
+@router.delete("/questions", dependencies=[Depends(require_admin)])
 def clear_questions(
     subject_id: int = Query(...),
     term_id: int = Query(...),
@@ -341,7 +343,7 @@ def clear_questions(
     return {"deleted_questions": cursor.rowcount}
 
 
-@router.delete("/questions/{question_id}", status_code=204)
+@router.delete("/questions/{question_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_question(question_id: int, conn=Depends(get_db)):
     cur = conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
     conn.commit()
@@ -353,15 +355,12 @@ def delete_question(question_id: int, conn=Depends(get_db)):
 QUIZ_MODES = ("random", "sequential", "wrong", "unseen", "today", "unreviewed", "unknown", "flagged")
 
 _MODE_CONDITIONS = {
-    "wrong": COND_WRONG_OPEN,
-    "unseen": (
-        "NOT EXISTS (SELECT 1 FROM question_progress p WHERE p.question_id = q.id"
-        " AND p.attempts > 0)"
-    ),
-    "today": COND_TODAY,
-    "unreviewed": COND_UNREVIEWED,
-    "unknown": COND_UNKNOWN,
-    "flagged": COND_FLAGGED,
+    "wrong": cond_wrong_open,
+    "unseen": cond_unseen,
+    "today": cond_today,
+    "unreviewed": cond_unreviewed,
+    "unknown": cond_unknown,
+    "flagged": cond_flagged,
 }
 
 
@@ -374,6 +373,7 @@ def quiz(
     count: int = Query(20, ge=1, le=200),
     mode: str = Query("random", description=" / ".join(QUIZ_MODES)),
     question_ids: str = Query("", max_length=4000, description="指定题目 id，逗号分隔；用于重刷本轮错题"),
+    user=Depends(require_user),
     conn=Depends(get_db),
 ):
     base = (
@@ -401,17 +401,17 @@ def quiz(
         sql = base + f" AND q.type IN ({','.join('?' for _ in selected)})"
         params += selected
         if mode in _MODE_CONDITIONS:
-            sql += " AND " + _MODE_CONDITIONS[mode]
+            sql += " AND " + _MODE_CONDITIONS[mode](user["id"])
         if mode == "today":
             order = (
-                " ORDER BY (CASE WHEN " + COND_WRONG_OPEN + " THEN 0 WHEN " + COND_UNKNOWN
-                + " THEN 1 ELSE 2 END), RANDOM()"
+                " ORDER BY (CASE WHEN " + cond_wrong_open(user["id"]) + " THEN 0 WHEN "
+                + cond_unknown(user["id"]) + " THEN 1 ELSE 2 END), RANDOM()"
             )
         else:
             order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
         limit, limit_params = " LIMIT ?", [count]
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
-    rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params))
+    rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params), user["id"])
     return {
         "items": rows,
         "available": available,
@@ -429,7 +429,7 @@ def _export_row(row) -> dict:
     return item
 
 
-@router.get("/export")
+@router.get("/export", dependencies=[Depends(require_admin)])
 def export_questions(
     subject_id: int | None = Query(None),
     term_id: int | None = Query(None),

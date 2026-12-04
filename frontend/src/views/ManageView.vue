@@ -6,11 +6,13 @@ import ImportPanel from './panels/ImportPanel.vue'
 import QuestionAdminList from '../components/QuestionAdminList.vue'
 import StatsPanel from './panels/StatsPanel.vue'
 import TaxonomyPanel from './panels/TaxonomyPanel.vue'
+import UsersPanel from './panels/UsersPanel.vue'
 
 const TABS = [
   { value: 'questions', label: '题目管理' },
   { value: 'import', label: '导入导出' },
   { value: 'taxonomy', label: '分类管理' },
+  { value: 'users', label: '账号' },
   { value: 'stats', label: '统计' },
 ]
 
@@ -37,6 +39,7 @@ const tab = ref('questions')
     <QuestionAdminList v-if="tab === 'questions'" />
     <ImportPanel v-else-if="tab === 'import'" />
     <TaxonomyPanel v-else-if="tab === 'taxonomy'" />
+    <UsersPanel v-else-if="tab === 'users'" />
     <StatsPanel v-else />
   </div>
 </template>
