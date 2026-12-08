@@ -15,7 +15,7 @@ options / answer_ids 存 JSON 文本，校验集中在 services/questions.py。
 
 import sqlite3
 
-from .config import DATABASE_PATH
+from .config import DATABASE_PATH, SEED_DEFAULT_TAXONOMY
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -23,7 +23,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
   id            INTEGER PRIMARY KEY,
   name          TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL,
+  password_hash TEXT NOT NULL,  -- 保留列：密码以 data/users.json 为准，这里恒为空串
   role          TEXT NOT NULL DEFAULT 'member',
   disabled      INTEGER NOT NULL DEFAULT 0,
   created_at    TEXT DEFAULT (datetime('now'))
@@ -421,10 +421,10 @@ def init_db() -> None:
     try:
         conn.executescript(SCHEMA)
         # 延迟导入：auth 依赖本模块的 get_db
-        from .auth import ensure_admin_user
+        from .auth import sync_users
 
-        # 进度迁移要把存量数据归给管理员，所以管理员必须先存在
-        ensure_admin_user(conn)
+        # 进度迁移要把存量数据归给管理员，所以账号文件里的账号必须先落库
+        sync_users(conn)
         _migrate(conn)
         seed_defaults(conn)
         conn.commit()
@@ -439,10 +439,12 @@ DEFAULT_PHASES = ["期中", "期末"]
 
 
 def seed_defaults(conn: sqlite3.Connection) -> None:
-    """首次启动插入默认学校/科目/学期/阶段；已有数据则跳过。"""
+    """空库首次启动：默认只建默认学校；示例分类需显式开启。"""
     if conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]:
         return
     school_id = ensure_default_school(conn)
+    if not SEED_DEFAULT_TAXONOMY:
+        return
     for subj in DEFAULT_SUBJECTS:
         sid = conn.execute(
             "INSERT INTO subjects(school_id, name) VALUES (?, ?)", (school_id, subj)

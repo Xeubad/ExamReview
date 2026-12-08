@@ -22,7 +22,7 @@ async function submit() {
     applySession(session)
     emit('ok')
   } catch (e) {
-    err.value = e.message || '登录失败'
+    err.value = e.message || (mode.value === 'login' ? '登录失败' : '注册失败')
   } finally {
     busy.value = false
   }
@@ -45,7 +45,16 @@ function switchMode(next) {
         <label for="account-name">名字</label>
         <input id="account-name" v-model="name" type="text" placeholder="你的名字" autocomplete="username" required :disabled="busy" />
         <label for="account-password">密码</label>
-        <input id="account-password" v-model="password" type="password" :placeholder="mode === 'login' ? '输入密码' : '设置密码，至少 6 位'" :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" :minlength="mode === 'login' ? 1 : 6" required :disabled="busy" />
+        <input
+          id="account-password"
+          v-model="password"
+          type="password"
+          :placeholder="mode === 'login' ? '输入密码' : '设置密码，至少 6 位'"
+          :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+          :minlength="mode === 'login' ? 1 : 6"
+          required
+          :disabled="busy"
+        />
         <button class="search-button" :disabled="busy">{{ busy ? '正在验证…' : mode === 'login' ? '进入题库' : '注册并进入' }}</button>
       </form>
       <p v-if="err" class="message error" role="alert">{{ err }}</p>
@@ -53,6 +62,7 @@ function switchMode(next) {
         <template v-if="mode === 'login'">还没有账号？<button type="button" class="text-button" @click="switchMode('register')">注册一个</button></template>
         <template v-else>已经有账号？<button type="button" class="text-button" @click="switchMode('login')">去登录</button></template>
       </p>
+      <p class="gate-switch">账号会写进 <code>data/users.json</code>，管理员也可以直接编辑该文件。</p>
     </section>
   </main>
 </template>

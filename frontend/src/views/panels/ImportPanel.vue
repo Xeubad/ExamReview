@@ -14,25 +14,39 @@ const preview = ref(null)
 const restoreInput = ref(null)
 const restoring = ref(false)
 
+const schoolLabel = computed(() => currentSchool.value?.name || '未选择学校')
+
 const scopeLabel = computed(() =>
   scopeReady.value
     ? `${currentSchool.value?.name} / ${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}`
     : '未选择范围',
 )
 
+function importParams() {
+  const params = {}
+  if (currentSchool.value) params.school_id = currentSchool.value.id
+  if (scopeReady.value) {
+    params.subject_id = store.scope.subject_id
+    params.term_id = store.scope.term_id
+    params.phase_id = store.scope.phase_id
+  }
+  return params
+}
+
 async function upload(file) {
   if (!file) return
-  if (!scopeReady.value) {
-    error.value = '请先选择学校、科目、学期和阶段'
+  if (!currentSchool.value) {
+    error.value = '请先选择学校'
     return
   }
   uploading.value = true
   error.value = ''
   result.value = null
   try {
-    result.value = await api.importFile(file, store.scope)
+    result.value = await api.importFile(file, importParams())
     await loadTaxonomy()
-    notify(`已导入 ${result.value.imported} 题`)
+    const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
+    notify(`已导入 ${result.value.imported} 题${made}`)
     return true
   } catch (err) {
     error.value = err.message
@@ -106,9 +120,14 @@ async function importPasted() {
   }
 }
 
-async function downloadExport(scope) {
+async function downloadSchoolExport() {
+  if (!currentSchool.value) return
+  const safeName = currentSchool.value.name.replace(/[\\/:*?"<>|]/g, '_')
   try {
-    await api.downloadExport(scope)
+    await api.downloadExportSchool(
+      currentSchool.value.id,
+      `exam-questions-${safeName}.json`,
+    )
   } catch (err) {
     error.value = err.message
   }
@@ -155,7 +174,9 @@ async function restore(event) {
     <section class="panel">
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
-        导入到：{{ scopeLabel }}。支持 JSON / CSV / XLSX；也支持 QuizMaster 的题目格式（content + options + answerText）。
+        导入到学校：{{ schoolLabel }}。带科目/学期/范围的文件（由「导出本校全部题库」生成）会按文件分类导入，
+        缺少的分类自动新建；没有分类信息的文件导入到当前范围 {{ scopeLabel }}（需先选好范围）。
+        支持 JSON / CSV / XLSX，也支持 QuizMaster 的题目格式（content + options + answerText）。
         同一范围内题干重复会自动跳过，不同范围可重复导入。
       </p>
       <div class="form-actions">
@@ -166,15 +187,18 @@ async function restore(event) {
           :disabled="uploading"
           @change="onFile"
         />
-        <button class="secondary-button" :disabled="!scopeReady" @click="downloadExport(store.scope)">
-          导出当前范围
+        <button class="secondary-button" :disabled="!currentSchool" @click="downloadSchoolExport">
+          导出本校全部题库
         </button>
-        <button class="secondary-button" @click="downloadExport()">导出全部题库</button>
       </div>
       <p v-if="uploading" class="state-message">正在导入…</p>
       <p v-if="error" class="message error" role="alert">{{ error }}</p>
       <div v-if="result" class="message ok" role="status">
-        <p>共 {{ result.total }} 条：导入 {{ result.imported }}，跳过 {{ result.skipped }}（同一范围已存在相同题干）。</p>
+        <p>
+          共 {{ result.total }} 条：导入 {{ result.imported }}，跳过 {{ result.skipped }}（同一范围已存在相同题干）。
+          <template v-if="result.created">新建 {{ result.created }} 个分类。</template>
+          <template v-else-if="result.mode === 'school'">已按文件分类导入本校。</template>
+        </p>
         <details v-if="result.skipped_items?.length">
           <summary>查看跳过的题目（{{ result.skipped_items.length }}）</summary>
           <ul class="preview-list">

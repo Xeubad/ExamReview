@@ -1,12 +1,13 @@
-"""端到端接口测试：token / 分类 / 导入 / 去重 / 检索。"""
+"""端到端接口测试：登录 / 分类 / 导入 / 去重 / 检索。"""
 
 import json
 
 from fastapi.testclient import TestClient
 
 from app.main import app
+from conftest import add_account, admin_headers
 
-HEADERS = {"Authorization": "Bearer test-token"}
+HEADERS = admin_headers()
 
 
 def _scope(c: TestClient) -> tuple[int, int, int]:
@@ -183,6 +184,110 @@ def test_create_taxonomy_and_import():
                       json={"subject": " ", "term": "一", "phase": "期末"}).status_code == 400
 
 
+def test_rename_school():
+    with TestClient(app) as c:
+        school = c.post("/api/taxonomy", headers=HEADERS,
+                        json={"kind": "school", "name": "待改名学校"}).json()
+        other = c.post("/api/taxonomy", headers=HEADERS,
+                       json={"kind": "school", "name": "另一所学校"}).json()
+        subject = c.post("/api/taxonomy", headers=HEADERS,
+                         json={"kind": "subject", "name": "改名下的科目",
+                               "parent_id": school["id"]}).json()
+        made = c.post("/api/taxonomy", headers=HEADERS,
+                      json={"kind": "term", "name": "学期", "parent_id": subject["id"]}).json()
+        phase = c.post("/api/taxonomy", headers=HEADERS,
+                       json={"kind": "phase", "name": "期末", "parent_id": made["id"]}).json()
+        scope = {"subject_id": subject["id"], "term_id": made["id"], "phase_id": phase["id"]}
+        c.post("/api/questions", headers=HEADERS, params=scope,
+               json={"stem": "改名不影响题目", "answer": "答案"})
+
+        renamed = c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
+                          json={"name": "  福工商学校  "})
+        assert renamed.status_code == 200 and renamed.json() == {"id": school["id"], "name": "福工商学校"}
+        tax = c.get("/api/taxonomy", headers=HEADERS).json()
+        assert [s["name"] for s in tax["schools"] if s["id"] == school["id"]] == ["福工商学校"]
+        assert c.get("/api/questions", headers=HEADERS, params=scope).json()["total"] == 1
+
+        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
+                       json={"name": other["name"]}).status_code == 409
+        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
+                       json={"name": "   "}).status_code == 400
+        assert c.patch("/api/taxonomy/schools/999999", headers=HEADERS,
+                       json={"name": "不存在的学校"}).status_code == 404
+        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
+                       json={"name": ""}).status_code == 422
+
+
+def test_register_writes_accounts_file():
+    from app.auth import load_accounts
+
+    with TestClient(app) as c:
+        name = "新同学"
+        password = "roommate-pass"
+        response = c.post("/api/auth/register", json={"name": f"  {name}  ", "password": password})
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["user"]["name"] == name and body["user"]["role"] == "member"
+        headers = {"Authorization": f"Bearer {body['token']}"}
+        assert c.get("/api/auth/me", headers=headers).json()["user"]["name"] == name
+
+        # 写回账号文件，之后可以直接用密码登录
+        assert load_accounts()[name] == password
+        assert c.post("/api/auth/login", json={"name": name, "password": password}).status_code == 200
+
+        assert c.post("/api/auth/register", json={"name": name, "password": password}).status_code == 409
+        assert c.post("/api/auth/register", json={"name": "admin", "password": password}).status_code == 409
+        assert c.post("/api/auth/register", json={"name": "短密码", "password": "123"}).status_code == 422
+        assert c.post("/api/auth/register", json={"name": "   ", "password": password}).status_code == 400
+
+
+def test_import_ai_generated_format():
+    """答案带「答案：」前缀、题型带「新增」、选项内联在题干里都要能导入。"""
+    with TestClient(app) as c:
+        sid, tid, pid = _scope(c)
+        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        payload = {
+            "questions": [
+                {"题型": "新增判断题", "题目": "Go 编译速度快。 (√)", "答案": "答案：正确"},
+                {
+                    "题型": "新增单选题",
+                    "题目": "不属于 Go 特性的是？( ) A. 语法简单 B. 并发模型 C. 自动界面 UI 设计 D. 工具链",
+                    "答案": "答案：自动界面 UI 设计",
+                },
+                {
+                    "题型": "单选题",
+                    "题目": "GOPATH 的作用是 ( ) A.Go 安装包所在目录 B.Go 项目的存储路径 C. 代理地址 D. 可执行文件路径",
+                    "答案": "答案：Go 项目的存储路径",
+                },
+                {"题型": "单选题", "题目": "fmt.Println(1) 输出什么", "答案": "答案：1"},
+            ]
+        }
+        response = c.post(
+            f"/api/import?{qs}",
+            headers=HEADERS,
+            files={"file": ("ai.json", json.dumps(payload, ensure_ascii=False), "application/json")},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["imported"] == 4
+
+        items = c.get(f"/api/questions?{qs}&q=Go", headers=HEADERS).json()["items"]
+        by_stem = {item["stem"]: item for item in items}
+        judgment = by_stem["Go 编译速度快。 (√)"]
+        assert judgment["type"] == "judgment" and judgment["answer_ids"] == ["A"]
+        assert [option["text"] for option in judgment["options"]] == ["对", "错"]
+
+        inline = by_stem["不属于 Go 特性的是？( )"]
+        assert inline["type"] == "single" and inline["answer_ids"] == ["C"]
+        assert [option["id"] for option in inline["options"]] == ["A", "B", "C", "D"]
+
+        spaced = by_stem["GOPATH 的作用是 ( )"]
+        assert spaced["answer_ids"] == ["B"]
+
+        # 标明单选题但没有选项：保留题目和答案，按问答导入
+        fallback = c.get(f"/api/questions?{qs}&q=Println", headers=HEADERS).json()["items"][0]
+        assert fallback["type"] == "qa" and fallback["answer"] == "1"
+
+
 def test_auth_failure_limit():
     from app.auth import _failures
 
@@ -209,31 +314,35 @@ def _member(c: TestClient, name: str, password: str = "pw123456") -> dict:
     from app.auth import _failures
 
     _failures.clear()
-    r = c.post("/api/auth/register", json={"name": name, "password": password})
-    assert r.status_code == 201, r.text
+    add_account(name, password)
+    r = c.post("/api/auth/login", json={"name": name, "password": password})
+    assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
-def test_register_login_logout():
+def test_login_logout():
     from app.auth import _failures
 
     _failures.clear()
     try:
         with TestClient(app) as c:
-            r = c.post("/api/auth/register", json={"name": " roommate ", "password": "pw123456"})
-            assert r.status_code == 201, r.text
+            add_account("roommate", "pw123456")
+            r = c.post("/api/auth/login", json={"name": " roommate ", "password": "pw123456"})
+            assert r.status_code == 200, r.text
             token = r.json()["token"]
             assert r.json()["user"] == {"id": r.json()["user"]["id"], "name": "roommate", "role": "member"}
             headers = {"Authorization": f"Bearer {token}"}
             assert c.get("/api/auth/me", headers=headers).json()["user"]["name"] == "roommate"
-            # 重名与弱密码
-            assert c.post("/api/auth/register", json={"name": "roommate", "password": "pw123456"}).status_code == 409
-            assert c.post("/api/auth/register", json={"name": "short", "password": "123"}).status_code == 422
-            assert c.post("/api/auth/register", json={"name": "short", "password": "admin"}).status_code == 422
+            # 密码不对、账号文件里没有这个名字
+            assert c.post("/api/auth/login", json={"name": "roommate", "password": "wrong-password"}).status_code == 401
+            assert c.post("/api/auth/login", json={"name": "nobody", "password": "pw123456"}).status_code == 401
+            # 注册接口已恢复：直接注册并拿到会话
+            late = c.post("/api/auth/register", json={"name": "late", "password": "roommate-pass"})
+            assert late.status_code == 201, late.text
+            assert late.json()["user"]["role"] == "member"
             # 密码登录换新会话，旧会话仍有效
             again = c.post("/api/auth/login", json={"name": "roommate", "password": "pw123456"})
             assert again.status_code == 200
-            assert c.post("/api/auth/login", json={"name": "roommate", "password": "wrong-password"}).status_code == 401
             # 登出后该会话失效
             assert c.post("/api/auth/logout", headers=headers).status_code == 204
             assert c.get("/api/auth/me", headers=headers).status_code == 401
@@ -241,9 +350,53 @@ def test_register_login_logout():
         _failures.clear()
 
 
-def test_app_token_logs_in_as_admin():
-    with TestClient(app) as c:
-        assert c.get("/api/auth/me", headers=HEADERS).json()["user"]["role"] == "admin"
+def test_password_change_in_accounts_file_takes_effect():
+    """账号文件是唯一密码来源：改完立即生效，不用重启。"""
+    from app.auth import _failures
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            add_account("file-user", "old-pass")
+            assert c.post("/api/auth/login", json={"name": "file-user", "password": "old-pass"}).status_code == 200
+            add_account("file-user", "new-pass")
+            assert c.post("/api/auth/login", json={"name": "file-user", "password": "old-pass"}).status_code == 401
+            assert c.post("/api/auth/login", json={"name": "file-user", "password": "new-pass"}).status_code == 200
+    finally:
+        _failures.clear()
+
+
+def test_disabled_account_cannot_log_in():
+    from app.auth import _failures
+    from app.db import connect
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            _member(c, "disabled-user")
+            conn = connect()
+            try:
+                conn.execute("UPDATE users SET disabled = 1 WHERE name = ?", ("disabled-user",))
+                conn.commit()
+            finally:
+                conn.close()
+            assert c.post("/api/auth/login",
+                          json={"name": "disabled-user", "password": "pw123456"}).status_code == 403
+    finally:
+        _failures.clear()
+
+
+def test_admin_logs_in_with_initial_password():
+    from app.auth import _failures
+
+    _failures.clear()
+    try:
+        with TestClient(app) as c:
+            assert c.get("/api/auth/me", headers=HEADERS).json()["user"]["role"] == "admin"
+            wrong = c.post("/api/auth/login", json={"name": "admin", "password": "not-the-password"})
+            assert wrong.status_code == 401
+    finally:
+        _failures.clear()
 
 
 def test_member_cannot_use_admin_endpoints():
@@ -260,6 +413,8 @@ def test_member_cannot_use_admin_endpoints():
             assert c.post("/api/taxonomy", headers=headers,
                           json={"subject": "s", "term": "t", "phase": "p"}).status_code == 403
             assert c.delete(f"/api/taxonomy/subject/{sid}", headers=headers).status_code == 403
+            assert c.patch("/api/taxonomy/schools/1", headers=headers,
+                           json={"name": "成员不能改名"}).status_code == 403
             assert c.post("/api/questions", headers=headers, params=scope,
                           json={"stem": "成员不能加题", "answer": "a"}).status_code == 403
             assert c.patch("/api/questions/1", headers=headers,
@@ -276,20 +431,8 @@ def test_member_cannot_use_admin_endpoints():
         _failures.clear()
 
 
-def test_registration_can_be_closed(monkeypatch):
-    from app.auth import _failures
-
-    _failures.clear()
-    monkeypatch.setattr("app.main.REGISTRATION_OPEN", False)
-    with TestClient(app) as c:
-        assert c.post("/api/auth/register", json={"name": "late", "password": "pw123456"}).status_code == 403
-        assert c.post("/api/auth/login", json={"name": "admin", "password": "test-token"}).status_code == 200
-    _failures.clear()
-
-
-
-def test_admin_manages_accounts():
-    """管理页用户面板：停用立刻踢掉会话，重置密码后旧密码失效。"""
+def test_admin_lists_accounts():
+    """管理页用户面板只读：账号与密码来自账号文件，面板只展示学习数据。"""
     from app.auth import _failures
 
     _failures.clear()
@@ -301,40 +444,13 @@ def test_admin_manages_accounts():
             row = next(item for item in listed if item["id"] == member_id)
             assert row["name"] == "panel-member" and row["role"] == "member"
             assert row["disabled"] == 0 and row["attempts"] == 0
-
-            # 停用：已签发的会话立刻失效，密码登录被拒
-            assert c.patch(f"/api/users/{member_id}", headers=HEADERS,
-                           json={"disabled": True}).status_code == 200
-            assert c.get("/api/auth/me", headers=headers).status_code == 401
-            assert c.post("/api/auth/login",
-                          json={"name": "panel-member", "password": "pw123456"}).status_code == 403
-
-            # 启用后原密码可登录
-            assert c.patch(f"/api/users/{member_id}", headers=HEADERS,
-                           json={"disabled": False}).status_code == 200
-            fresh = c.post("/api/auth/login",
-                           json={"name": "panel-member", "password": "pw123456"})
-            assert fresh.status_code == 200
-            fresh_headers = {"Authorization": f"Bearer {fresh.json()['token']}"}
-
-            # 重置密码：旧会话失效、旧密码不通、新密码可登录
-            assert c.patch(f"/api/users/{member_id}", headers=HEADERS,
-                           json={"password": "newpass123"}).status_code == 200
-            assert c.get("/api/auth/me", headers=fresh_headers).status_code == 401
-            assert c.post("/api/auth/login",
-                          json={"name": "panel-member", "password": "pw123456"}).status_code == 401
-            assert c.post("/api/auth/login",
-                          json={"name": "panel-member", "password": "newpass123"}).status_code == 200
-            # 管理员重置的短密码可以正常登录，登录不再按长度拦截
-            assert c.patch(f"/api/users/{member_id}", headers=HEADERS,
-                           json={"password": "abcd"}).status_code == 200
-            assert c.post("/api/auth/login",
-                          json={"name": "panel-member", "password": "abcd"}).status_code == 200
+            # 账号文件里的新名字重启前不会出现在列表里，密码也不在响应里
+            assert all("password" not in item and "password_hash" not in item for item in listed)
     finally:
         _failures.clear()
 
 
-def test_account_management_guardrails():
+def test_member_cannot_list_accounts():
     from app.auth import _failures
 
     _failures.clear()
@@ -342,15 +458,46 @@ def test_account_management_guardrails():
         with TestClient(app) as c:
             headers = _member(c, "guard-member")
             assert c.get("/api/users", headers=headers).status_code == 403
-            assert c.patch("/api/users/1", headers=headers,
-                           json={"disabled": True}).status_code == 403
-            admin_id = c.get("/api/auth/me", headers=HEADERS).json()["user"]["id"]
-            assert c.patch(f"/api/users/{admin_id}", headers=HEADERS,
-                           json={"disabled": True}).status_code == 400
-            assert c.patch(f"/api/users/{admin_id}", headers=HEADERS, json={}).status_code == 400
-            assert c.patch("/api/users/999999", headers=HEADERS,
-                           json={"disabled": True}).status_code == 404
-            assert c.patch(f"/api/users/{admin_id}", headers=HEADERS,
-                           json={"password": "123"}).status_code == 422
     finally:
         _failures.clear()
+
+
+def test_rename_subject_term_phase():
+    with TestClient(app) as c:
+        school = c.post("/api/taxonomy", headers=HEADERS,
+                        json={"kind": "school", "name": "改名分层学校"}).json()["id"]
+        subject = c.post("/api/taxonomy", headers=HEADERS,
+                         json={"kind": "subject", "name": "旧科目", "parent_id": school}).json()["id"]
+        term = c.post("/api/taxonomy", headers=HEADERS,
+                      json={"kind": "term", "name": "旧学期", "parent_id": subject}).json()["id"]
+        phase = c.post("/api/taxonomy", headers=HEADERS,
+                       json={"kind": "phase", "name": "旧阶段", "parent_id": term}).json()["id"]
+        other_subject = c.post("/api/taxonomy", headers=HEADERS,
+                               json={"kind": "subject", "name": "另一个科目", "parent_id": school}).json()["id"]
+        c.post("/api/questions", headers=HEADERS,
+               params={"subject_id": subject, "term_id": term, "phase_id": phase},
+               json={"stem": "改名后仍能检索到的题", "answer": "答案"})
+
+        renamed = c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS, json={"name": "新科目"})
+        assert renamed.status_code == 200 and renamed.json()["name"] == "新科目"
+        renamed = c.patch(f"/api/taxonomy/terms/{term}", headers=HEADERS, json={"name": "新学期"})
+        assert renamed.status_code == 200
+        renamed = c.patch(f"/api/taxonomy/phases/{phase}", headers=HEADERS, json={"name": "新阶段"})
+        assert renamed.status_code == 200
+
+        tax = c.get("/api/taxonomy", headers=HEADERS).json()
+        assert any(item["name"] == "新科目" and item["id"] == subject for item in tax["subjects"])
+        assert any(item["name"] == "新学期" and item["id"] == term for item in tax["terms"])
+        assert any(item["name"] == "新阶段" and item["id"] == phase for item in tax["phases"])
+        scope = {"subject_id": subject, "term_id": term, "phase_id": phase}
+        assert c.get("/api/questions", headers=HEADERS,
+                     params={**scope, "q": "改名后"}).json()["total"] == 1
+
+        assert c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS,
+                       json={"name": "另一个科目"}).status_code == 409
+        assert c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS,
+                       json={"name": "   "}).status_code == 400
+        assert c.patch(f"/api/taxonomy/subjects/999999", headers=HEADERS,
+                       json={"name": "不存在"}).status_code == 404
+        assert c.patch(f"/api/taxonomy/widgets/{other_subject}", headers=HEADERS,
+                       json={"name": "未知"}).status_code == 400

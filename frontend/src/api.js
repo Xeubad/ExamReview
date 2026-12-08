@@ -19,10 +19,12 @@ async function parseError(res) {
     const d = await res.json()
     if (d.detail) detail = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)
   } catch {}
-  throw new Error(detail)
+  const error = new Error(detail)
+  error.status = res.status
+  throw error
 }
 
-// 登录/注册本身不该触发「登录失效」的登出流程
+// 登录本身不该触发「登录失效」的登出流程
 async function authReq(path, body) {
   const res = await timedFetch(path, json('POST', body))
   if (!res.ok) {
@@ -90,9 +92,9 @@ export const api = {
   me: () => req('/api/auth/me'),
   logout: () => req('/api/auth/logout', { method: 'POST' }),
   users: () => req('/api/users'),
-  updateUser: (id, body) => req(`/api/users/${id}`, json('PATCH', body)),
   taxonomy: () => req('/api/taxonomy'),
   createTaxonomy: (data) => req('/api/taxonomy', json('POST', data)),
+  renameTaxonomy: (kind, id, name) => req(`/api/taxonomy/${kind}/${id}`, json('PATCH', { name })),
   deleteTaxonomy: (kind, id, force = false) =>
     req(`/api/taxonomy/${kind}/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 
@@ -103,12 +105,10 @@ export const api = {
   deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
   copyQuestions: (body) => req('/api/questions/copy', json('POST', body)),
   clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
-  exportUrl: (scope) => '/api/export' + (scope ? '?' + scopeQuery(scope) : ''),
+  exportSchoolUrl: (schoolId) => '/api/export?school_id=' + schoolId,
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
-  review: (question_id, known) => req('/api/review', json('POST', { question_id, known })),
-  flag: (id, flagged) => req(`/api/questions/${id}/flag`, json('POST', { flagged })),
   overview: (scope) => req('/api/study/overview?' + scopeQuery(scope)),
   progressSummary: (params = {}) =>
     req('/api/progress/summary' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
@@ -124,17 +124,14 @@ export const api = {
 
   stats: () => req('/api/stats'),
 
-  importFile: (file, scope) => upload('/api/import?' + scopeQuery(scope), file),
+  importFile: (file, params) => upload('/api/import?' + new URLSearchParams(params), file),
   backup: async () => {
     const res = await timedFetch('/api/backup', { headers: authHeaders() })
     if (!res.ok) await parseError(res)
     return res.blob()
   },
   restore: (file) => upload('/api/restore', file),
-  downloadExport: async (scope) =>
-    saveBlob(
-      await (await fetchWithAuth(api.exportUrl(scope))).blob(),
-      scope ? 'exam-questions.json' : 'exam-questions-all.json',
-    ),
+  downloadExportSchool: async (schoolId, filename) =>
+    saveBlob(await (await fetchWithAuth(api.exportSchoolUrl(schoolId))).blob(), filename),
   downloadBackup: async () => saveBlob(await api.backup(), 'exam-backup.db'),
 }

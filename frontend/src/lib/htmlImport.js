@@ -23,7 +23,7 @@ export function htmlToText(html) {
 
 const QUESTION_LINE = /^(\d+)\s*[.、．)）]\s*(.*)$/
 const OPTION_LINE = /^([A-Za-z])\s*[.、．)）]\s*(.+)$/
-const ANSWER_LINE = /^答案\s*[:：]?\s*(.+)$/
+const ANSWER_LINE = /^(?:正确|参考)?答案\s*[:：]?\s*(.+)$/
 const EXPLAIN_LINE = /^(解析|分析)\s*[:：]/
 const MULTIPLE_MARK = /[【\[(（]\s*(多选|多选题|多项选择)\s*[】\])）]/
 const JUDGMENT_MARK = /[【\[(（]\s*判断(题)?\s*[】\])）]/
@@ -58,18 +58,29 @@ function detectType(stem, options, answerIds) {
 }
 
 function parseAnswerIds(raw, options) {
-  const text = String(raw || '').trim()
+  const text = String(raw || '')
+    .trim()
+    .replace(/^(?:正确|参考)?答案\s*[:：]\s*/, '')
   if (!text) return []
   if (options.length) {
     const judgment = text.replace(/[。.]$/, '')
     if (judgment === '对' || judgment === '正确' || judgment === '√') return ['A']
     if (judgment === '错' || judgment === '错误' || judgment === '×') return ['B']
-    const byId = text.match(/[A-Za-z]/g)
-    if (byId) {
-      const ids = [...new Set(byId.map((c) => c.toUpperCase()))].filter((id) =>
-        options.some((option) => option.id === id),
-      )
-      if (ids.length) return ids
+    // 只有整段都是选项字母时才按 id 解析，避免「TCP」被拆成 C
+    const compact = text.replace(/[\s、,，;；/|]+/g, '')
+    if (/^[A-Za-z]+$/.test(compact)) {
+      const ids = [...new Set(compact.toUpperCase().split(''))]
+      if (ids.every((id) => options.some((option) => option.id === id))) return ids
+    }
+    const prefix = text.match(/^([A-Za-z])\s*[.、．:：)）]\s*(.*)$/)
+    if (prefix) {
+      const id = prefix[1].toUpperCase()
+      if (options.some((option) => option.id === id)) {
+        const rest = prefix[2].trim()
+        if (!rest) return [id]
+        const byText = options.filter((option) => rest.includes(option.text)).map((option) => option.id)
+        return byText.length ? byText : [id]
+      }
     }
     const byText = options.filter((option) => text.includes(option.text)).map((option) => option.id)
     if (byText.length) return byText

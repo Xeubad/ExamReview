@@ -60,6 +60,10 @@ class TaxonomyNodeIn(BaseModel):
     parent_id: int | None = None
 
 
+class RenameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
 class AnswerIn(BaseModel):
     question_id: int
     answer_ids: list[str] = Field(default_factory=list)
@@ -86,13 +90,6 @@ class CredentialsIn(BaseModel):
 
 class RegisterIn(CredentialsIn):
     password: str = Field(min_length=6, max_length=128, description="注册密码，至少 6 位")
-
-
-class UserPatchIn(BaseModel):
-    disabled: bool | None = Field(default=None, description="停用或启用账号")
-    password: str | None = Field(
-        default=None, min_length=4, max_length=128, description="重置密码，至少 4 位"
-    )
 
 
 class SimulationIn(BaseModel):

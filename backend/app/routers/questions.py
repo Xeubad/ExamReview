@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from ..auth import require_admin, require_user
 from ..config import SEARCH_LIMIT
 from ..db import ensure_default_school, get_db
-from ..schemas import CopyQuestionsIn, QuestionIn, TaxonomyIn, TaxonomyNodeIn
+from ..schemas import CopyQuestionsIn, QuestionIn, RenameIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
     QUESTION_TYPES,
@@ -16,7 +16,6 @@ from ..services.questions import (
     attach_progress,
     check_scope,
     cond_flagged,
-    cond_today,
     cond_unknown,
     cond_unreviewed,
     cond_unseen,
@@ -117,6 +116,59 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
         conn.rollback()
         raise
     return {"subject_id": sid, "term_id": tid, "phase_id": pid}
+
+
+@router.patch("/taxonomy/schools/{school_id}", dependencies=[Depends(require_admin)])
+def rename_school(school_id: int, body: RenameIn, conn=Depends(get_db)):
+    """改学校名；题目和进度都挂在 id 上，改名不动任何归属。"""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="名称不能为空")
+    if not conn.execute("SELECT 1 FROM schools WHERE id = ?", (school_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="学校不存在")
+    if conn.execute(
+        "SELECT 1 FROM schools WHERE name = ? AND id != ?", (name, school_id)
+    ).fetchone():
+        raise HTTPException(status_code=409, detail="学校名已存在")
+    conn.execute("UPDATE schools SET name = ? WHERE id = ?", (name, school_id))
+    conn.commit()
+    return {"id": school_id, "name": name}
+
+
+@router.patch("/taxonomy/{kind}/{item_id}", dependencies=[Depends(require_admin)])
+def rename_taxonomy(kind: str, item_id: int, body: RenameIn, conn=Depends(get_db)):
+    """改分类名；题目和进度都挂在 id 上，改名不动任何归属。"""
+    mapping = {
+        "schools": ("schools", None),
+        "subjects": ("subjects", "school_id"),
+        "terms": ("terms", "subject_id"),
+        "phases": ("phases", "term_id"),
+    }
+    if kind not in mapping:
+        raise HTTPException(status_code=400, detail="未知分类类型")
+    table, parent = mapping[kind]
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="名称不能为空")
+    row = conn.execute(
+        f"SELECT {parent or 'id'} FROM {table} WHERE id = ?", (item_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="分类不存在")
+    if parent:
+        duplicate = conn.execute(
+            f"SELECT 1 FROM {table} WHERE {parent} = ? AND name = ? AND id != ?",
+            (row[0], name, item_id),
+        ).fetchone()
+    else:
+        duplicate = conn.execute(
+            "SELECT 1 FROM schools WHERE name = ? AND id != ?", (name, item_id)
+        ).fetchone()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="名称已存在")
+    conn.execute(f"UPDATE {table} SET name = ? WHERE id = ?", (name, item_id))
+    conn.commit()
+    return {"id": item_id, "name": name}
 
 
 @router.delete("/taxonomy/{kind}/{item_id}", dependencies=[Depends(require_admin)])
@@ -352,12 +404,11 @@ def delete_question(question_id: int, conn=Depends(get_db)):
     return None
 
 
-QUIZ_MODES = ("random", "sequential", "wrong", "unseen", "today", "unreviewed", "unknown", "flagged")
+QUIZ_MODES = ("random", "sequential", "wrong", "unseen", "unreviewed", "unknown", "flagged")
 
 _MODE_CONDITIONS = {
     "wrong": cond_wrong_open,
     "unseen": cond_unseen,
-    "today": cond_today,
     "unreviewed": cond_unreviewed,
     "unknown": cond_unknown,
     "flagged": cond_flagged,
@@ -402,13 +453,7 @@ def quiz(
         params += selected
         if mode in _MODE_CONDITIONS:
             sql += " AND " + _MODE_CONDITIONS[mode](user["id"])
-        if mode == "today":
-            order = (
-                " ORDER BY (CASE WHEN " + cond_wrong_open(user["id"]) + " THEN 0 WHEN "
-                + cond_unknown(user["id"]) + " THEN 1 ELSE 2 END), RANDOM()"
-            )
-        else:
-            order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
+        order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
         limit, limit_params = " LIMIT ?", [count]
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
     rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params), user["id"])
@@ -426,25 +471,52 @@ def _export_row(row) -> dict:
     if data["type"] != "qa":
         item["options"] = data["options"]
         item["answer_ids"] = data["answer_ids"]
+    item["school"] = data.get("school_name")
+    item["subject"] = data.get("subject_name")
+    item["term"] = data.get("term_name")
+    item["phase"] = data.get("phase_name")
     return item
 
 
 @router.get("/export", dependencies=[Depends(require_admin)])
 def export_questions(
+    school_id: int | None = Query(None, ge=1),
     subject_id: int | None = Query(None),
     term_id: int | None = Query(None),
     phase_id: int | None = Query(None),
     conn=Depends(get_db),
 ):
     provided = [v for v in (subject_id, term_id, phase_id) if v is not None]
+    if school_id is not None and provided:
+        raise HTTPException(status_code=400, detail="按学校导出时不能再指定科目、学期和阶段")
     if provided and len(provided) != 3:
         raise HTTPException(status_code=400, detail="导出范围需同时提供科目、学期和阶段")
-    sql, params = "SELECT * FROM questions", []
-    if provided:
-        sql += " WHERE subject_id = ? AND term_id = ? AND phase_id = ?"
+
+    school_name = None
+    sql = (
+        "SELECT q.*, s.name AS subject_name, t.name AS term_name,"
+        " p.name AS phase_name, sc.name AS school_name"
+        " FROM questions q"
+        " JOIN subjects s ON s.id = q.subject_id"
+        " JOIN terms t ON t.id = q.term_id"
+        " JOIN phases p ON p.id = q.phase_id"
+        " JOIN schools sc ON sc.id = s.school_id"
+    )
+    params: list = []
+    if school_id is not None:
+        row = conn.execute("SELECT name FROM schools WHERE id = ?", (school_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="学校不存在")
+        school_name = row[0]
+        sql += " WHERE sc.id = ?"
+        params.append(school_id)
+    elif provided:
+        sql += " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
         params = [subject_id, term_id, phase_id]
-    sql += " ORDER BY id ASC"
+    sql += " ORDER BY q.id ASC"
     payload = {"questions": [_export_row(r) for r in conn.execute(sql, params)]}
+    if school_name is not None:
+        payload["school"] = school_name
     return Response(
         content=json.dumps(payload, ensure_ascii=False, indent=2),
         media_type="application/json",

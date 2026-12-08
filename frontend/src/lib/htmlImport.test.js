@@ -114,6 +114,28 @@ test('stripCodeFence 不处理普通文本和未闭合围栏', () => {
   assert.equal(stripCodeFence('```json\n{"questions":[]}'), '```json\n{"questions":[]}')
 })
 
+test('parseQuizText 识别「正确答案：」与「参考答案：」', () => {
+  const correct = parseQuizText('1. 题干\nA. 甲\nB. 乙\n正确答案：B')
+  assert.equal(correct.rows[0].type, 'single')
+  assert.deepEqual(correct.rows[0].answer_ids, ['B'])
+
+  const reference = parseQuizText('2. 【判断】TCP 面向连接。\n参考答案：正确')
+  assert.equal(reference.rows[0].type, 'judgment')
+  assert.deepEqual(reference.rows[0].answer_ids, ['A'])
+})
+
+test('parseQuizText 不把英文答案拆成选项字母', () => {
+  const { rows } = parseQuizText(`
+    1. TCP 属于哪一层？
+    A. UDP
+    B. TCP
+    C. 其他
+    答案：TCP
+  `)
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rows[0].answer_ids, ['B'])
+})
+
 test('parseQuizText 支持 Markdown 列表、引用与加粗答案', () => {
   const { rows } = parseQuizText(`
     - 1. **CSS 中用于绝对定位的值是？**

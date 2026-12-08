@@ -1,67 +1,152 @@
-"""账号密码登录、会话与角色校验。
+"""账号登录、会话与角色校验。
 
-- 密码用标准库 pbkdf2_hmac + 每用户 salt 存储，不引入新依赖。
+- 账号密码放在 data/users.json（名字 + 明文密码）；登录时现读，注册时追加写回。
+- 数据库 users 表只保留 id、角色和停用状态，用来关联学习数据和签发会话。
 - 会话 token 以 SHA-256 存库，可吊销（登出、停用账号）。
-- APP_TOKEN 继续作为管理员入口：旧部署不用改配置即可登录。
-- 按客户端 IP 的失败限流保留，登录、注册与携带无效 token 的请求共用。
+- 按客户端 IP 的失败限流保留，登录与携带无效 token 的请求共用。
 """
 
 import hashlib
+import json
+import os
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
 
 from fastapi import Depends, Header, HTTPException, Request
 
-from .config import ADMIN_NAME, APP_TOKEN, SESSION_DAYS
+from .config import ADMIN_NAME, SESSION_DAYS, USERS_FILE
 from .db import get_db
 
 _FAILURE_LIMIT = 10
 _WINDOW_SECONDS = 60
 _MAX_CLIENTS = 4096
-_PBKDF2_ROUNDS = 200_000
 _failures: OrderedDict[str, deque[float]] = OrderedDict()
 _lock = threading.Lock()
+_accounts_lock = threading.Lock()
 
 
-def hash_password(password: str, salt: str | None = None) -> str:
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ROUNDS)
-    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt}${digest.hex()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
+def load_accounts() -> dict[str, str]:
+    """读账号文件，返回 名字 -> 密码。"""
     try:
-        algorithm, rounds, salt, digest = stored.split("$")
-        rounds = int(rounds)
-    except ValueError:
-        return False
-    if algorithm != "pbkdf2_sha256":
-        return False
-    expected = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), rounds).hex()
-    return secrets.compare_digest(expected, digest)
+        payload = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"缺少账号文件 {USERS_FILE}，格式："
+            '{"users": [{"name": "admin", "password": "admin"}]}'
+        ) from None
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"账号文件 {USERS_FILE} 不是合法 JSON：{exc}") from None
+    entries = payload.get("users") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError(f"账号文件 {USERS_FILE} 里没有账号")
+    accounts: dict[str, str] = {}
+    for entry in entries:
+        name = str(entry.get("name") or "").strip() if isinstance(entry, dict) else ""
+        password = entry.get("password") if isinstance(entry, dict) else None
+        if not name or not isinstance(password, str) or not password:
+            raise RuntimeError(f"账号文件 {USERS_FILE} 里有条目缺少 name 或 password")
+        accounts[name] = password
+    return accounts
 
 
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def ensure_admin_user(conn: sqlite3.Connection) -> None:
-    """没有管理员时用 APP_TOKEN 作为初始密码创建，旧部署不用改配置。"""
-    if conn.execute("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").fetchone():
-        return
-    row = conn.execute("SELECT id FROM users WHERE name = ?", (ADMIN_NAME,)).fetchone()
+def add_account(name: str, password: str) -> None:
+    """把新账号追加写回 users.json；重名 409，文件缺失/损坏/不可写 500。
+
+    同一进程内串行化读写，并用临时文件 + os.replace 保证不会读到写了一半的文件。
+    """
+    with _accounts_lock:
+        try:
+            payload = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=500, detail=f"缺少账号文件 {USERS_FILE}，无法注册"
+            ) from None
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=500, detail=f"账号文件 {USERS_FILE} 不是合法 JSON：{exc}"
+            ) from None
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail=f"读取账号文件 {USERS_FILE} 失败：{exc}"
+            ) from exc
+        entries = payload.get("users") if isinstance(payload, dict) else None
+        if not isinstance(entries, list) or not entries:
+            raise HTTPException(
+                status_code=500, detail=f"账号文件 {USERS_FILE} 里没有账号"
+            )
+        names = {
+            str(entry.get("name") or "").strip()
+            for entry in entries
+            if isinstance(entry, dict)
+        }
+        if name in names:
+            raise HTTPException(status_code=409, detail="这个名字已被占用")
+        payload["users"] = [*entries, {"name": name, "password": password}]
+
+        handle = None
+        temp_name = ""
+        try:
+            fd, temp_name = tempfile.mkstemp(
+                prefix=".users-", suffix=".tmp", dir=str(USERS_FILE.parent)
+            )
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            handle = None
+            os.replace(temp_name, USERS_FILE)
+        except OSError as exc:
+            if handle is not None:
+                handle.close()
+            if temp_name:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+            raise HTTPException(
+                status_code=500, detail=f"写入账号文件 {USERS_FILE} 失败：{exc}"
+            ) from exc
+
+
+def ensure_user(conn: sqlite3.Connection, name: str) -> dict:
+    """取账号行；账号文件里有而库里没有时补一行，角色按 ADMIN_NAME 判定。"""
+    row = conn.execute(
+        "SELECT id, name, role, disabled FROM users WHERE name = ?", (name,)
+    ).fetchone()
     if row:
-        conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (row[0],))
-        return
-    # 没配 APP_TOKEN 时也要有管理员行（进度迁移依赖它），此时密码不可猜、无法登录
-    password = APP_TOKEN or secrets.token_urlsafe(32)
-    conn.execute(
-        "INSERT INTO users(name, password_hash, role) VALUES (?, ?, 'admin')",
-        (ADMIN_NAME, hash_password(password)),
-    )
+        return dict(row)
+    role = "admin" if name == ADMIN_NAME else "member"
+    user_id = conn.execute(
+        "INSERT INTO users(name, password_hash, role) VALUES (?, '', ?)", (name, role)
+    ).lastrowid
+    return {"id": user_id, "name": name, "role": role, "disabled": 0}
+
+
+def authenticate(conn: sqlite3.Connection, name: str, password: str) -> dict | None:
+    """按账号文件校验密码，返回账号行；名字或密码不对返回 None。"""
+    expected = load_accounts().get(name)
+    if expected is None or not secrets.compare_digest(
+        password.encode("utf-8"), expected.encode("utf-8")
+    ):
+        return None
+    return ensure_user(conn, name)
+
+
+def sync_users(conn: sqlite3.Connection) -> None:
+    """启动时把账号文件里的名字补进数据库；密码以账号文件为准，清掉库里的旧哈希。"""
+    conn.execute("UPDATE users SET password_hash = '' WHERE password_hash != ''")
+    for name in load_accounts():
+        ensure_user(conn, name)
 
 
 def create_session(conn: sqlite3.Connection, user_id: int) -> str:
@@ -132,12 +217,6 @@ def resolve_user(conn: sqlite3.Connection, token: str) -> dict | None:
     ).fetchone()
     if row:
         return dict(row)
-    if APP_TOKEN and secrets.compare_digest(token.encode("utf-8"), APP_TOKEN.encode("utf-8")):
-        row = conn.execute(
-            "SELECT id, name, role FROM users WHERE role = 'admin' AND disabled = 0 ORDER BY id LIMIT 1"
-        ).fetchone()
-        if row:
-            return dict(row)
     return None
 
 
@@ -146,8 +225,6 @@ def require_user(
     authorization: str | None = Header(default=None),
     conn=Depends(get_db),
 ) -> dict:
-    if not APP_TOKEN:
-        raise HTTPException(status_code=500, detail="服务端未配置 APP_TOKEN")
     client = client_ip(request)
     check_rate_limit(client)
     user = resolve_user(conn, bearer_token(authorization))

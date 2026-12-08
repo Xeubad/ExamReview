@@ -61,6 +61,9 @@ _JUDGMENT_FALSE_WORDS = {"错", "错误", "×", "✗", "F", "FALSE", "否"}
 _JUDGMENT_TRUE_TEXTS = {"对", "正确", "是"}
 _JUDGMENT_FALSE_TEXTS = {"错", "错误", "否"}
 _ANSWER_PREFIX_RE = re.compile(r"^(?:选\s*)?[（(]?([A-Za-z])[)）]?\s*[.、．:：]?\s*(.*)$")
+_ANSWER_LABEL_RE = re.compile(r"^\s*(?:正确|参考)?答案\s*[:：]\s*")
+# 题干里内联的选项标记，如「( ) A. 甲 B. 乙」，只认行首或空白/括号后的 A–H
+_INLINE_OPTION_RE = re.compile(r"(?:^|(?<=[\s)）]))([A-H])[.、．:：)）]\s*")
 
 
 def _first(mapping: dict, *keys):
@@ -71,15 +74,54 @@ def _first(mapping: dict, *keys):
     return None
 
 
+def _strip_answer_label(value) -> str:
+    """去掉答案文本自带的「答案：/正确答案：/参考答案：」前缀。"""
+    return _ANSWER_LABEL_RE.sub("", str(value or ""), count=1).strip()
+
+
 def _coerce_type(value, options: list, answer_ids: list) -> str:
     if value is not None:
         key = str(value).strip().lower()
+        if key.startswith("新增"):
+            key = key[2:].strip()
         if key in _TYPE_ALIASES:
             return _TYPE_ALIASES[key]
         raise QuestionError(f"未知题型：{value}")
     if options:
         return "multiple" if len(answer_ids) > 1 else "single"
     return "qa"
+
+
+def _split_inline_options(stem: str) -> tuple[str, list[dict]]:
+    """题干里的「A. 甲 B. 乙 …」拆成选项；拆不出来时原样返回。"""
+    matches = list(_INLINE_OPTION_RE.finditer(stem))
+    run: list[int] = []
+    for start, match in enumerate(matches):
+        if match.group(1).upper() != "A":
+            continue
+        candidate = []
+        for index in range(start, len(matches)):
+            expected = chr(65 + len(candidate))
+            if matches[index].group(1).upper() != expected:
+                break
+            candidate.append(index)
+        if len(candidate) >= 2:
+            run = candidate
+            break
+    if not run or len(run) > 8:
+        return stem, []
+    options = []
+    for position, index in enumerate(run):
+        begin = matches[index].end()
+        end = matches[run[position + 1]].start() if position + 1 < len(run) else len(stem)
+        text = stem[begin:end].strip()
+        if not text:
+            return stem, []
+        options.append({"id": chr(65 + position), "text": text})
+    clean_stem = stem[: matches[run[0]].start()].strip()
+    if not clean_stem:
+        return stem, []
+    return clean_stem, options
 
 
 def _parse_options(raw) -> tuple[list[dict], list[str]]:
@@ -123,6 +165,20 @@ def _parse_answer_ids(raw) -> list[str] | None:
 
 def _normalized_text(value) -> str:
     return re.sub(r"\s+", "", str(value))
+
+
+def _match_exact_option(text: str, options: list[dict]) -> list[str]:
+    target = _normalized_text(text)
+    if not target:
+        return []
+    hits = [
+        str(item["id"]).strip().upper()
+        for item in options
+        if _normalized_text(item["text"]) == target
+    ]
+    if len(hits) > 1:
+        raise QuestionError(f"答案「{text}」同时匹配多个选项，请使用 answer_ids")
+    return hits
 
 
 def _match_option_text(text: str, options: list[dict]) -> list[str]:
@@ -179,6 +235,18 @@ def _match_answer_token(token: str, options: list[dict], qtype: str) -> list[str
 
 def _answer_to_ids(raw, options: list[dict], qtype: str) -> list[str]:
     """把答案列文本（正确、传输层、A. 传输层、A、C）归一为选项 id。"""
+    if isinstance(raw, str):
+        raw = _strip_answer_label(raw)
+        # 答案与某个选项完全一样时直接采用，即使中间有中文逗号
+        exact = _match_exact_option(raw, options)
+        if exact:
+            return exact
+        # 再按整段匹配，避免「Go 项目的存储路径」被空格切成「Go」；
+        # 带分隔符的（A. 甲；C. 丙、甲、丙）仍按 token 拆开处理
+        if raw and not re.search(r"[,，、;；]", raw):
+            whole = _match_answer_token(raw, options, qtype)
+            if whole:
+                return list(dict.fromkeys(whole))
     tokens = _parse_answer_ids(raw) or []
     ids: list[str] = []
     for token in tokens:
@@ -197,23 +265,44 @@ def coerce_row(mapping: dict) -> dict:
     if not isinstance(stem, str) or not stem.strip():
         raise QuestionError("题目缺少题干（stem/content/题目）")
     options, marked = _parse_options(_first(mapping, "options", "option_list", "选项"))
+    raw_type = _first(mapping, "type", "题型")
+    hint = _coerce_type(raw_type, [], [])
+    if hint in ("single", "multiple") and not options:
+        # AI 生成的题库常把「A. 甲 B. 乙」直接写在题干里
+        stem, options = _split_inline_options(stem)
     answer_ids = _parse_answer_ids(
         _first(mapping, "answer_ids", "answerOptionIds", "answer_options", "答案ID", "correct")
     )
     if answer_ids is None:
         answer_ids = marked
-    answer = _first(mapping, "answer", "answerText", "答案") or ""
-    qtype = _coerce_type(_first(mapping, "type", "题型"), options, answer_ids)
+    answer_text = _strip_answer_label(_first(mapping, "answer", "answerText", "答案"))
+    qtype = _coerce_type(raw_type, options, answer_ids)
+    if qtype in ("single", "multiple") and not options:
+        # 标明选择题但既没选项也没内联选项：保留题干和答案，按问答导入
+        qtype = "qa"
+        answer_ids = None
     if qtype != "qa" and not answer_ids:
         # 答案列可能写文本（"传输层"、"正确"）而非 id，统一映射到选项 id
-        answer_ids = _answer_to_ids(_first(mapping, "answerText", "answer", "答案"), options, qtype)
-    return normalize_question(
+        answer_ids = _answer_to_ids(answer_text, options, qtype)
+    row = normalize_question(
         stem=stem,
-        answer=str(answer),
+        answer=answer_text,
         type=qtype,
         options=options or None,
         answer_ids=answer_ids or None,
     )
+    hints = {}
+    for key, aliases in (
+        ("subject", ("subject", "subject_name", "科目")),
+        ("term", ("term", "term_name", "学期")),
+        ("phase", ("phase", "phase_name", "阶段", "考试范围")),
+    ):
+        value = _first(mapping, *aliases)
+        if value is not None and str(value).strip():
+            hints[key] = str(value).strip()
+    if hints:
+        row["_scope_hint"] = hints
+    return row
 
 
 _FENCE_RE = re.compile(r"^```[^\r\n`]*\r?\n([\s\S]*?)\r?\n?```$")
@@ -294,6 +383,9 @@ def parse_xlsx(raw: bytes) -> list[dict]:
             "type": ("type", "题型"),
             "options": ("options", "选项"),
             "answer_ids": ("answer_ids", "答案ID", "answerOptionIds"),
+            "subject": ("subject", "subject_name", "科目"),
+            "term": ("term", "term_name", "学期"),
+            "phase": ("phase", "phase_name", "阶段", "考试范围"),
         }
         index = {}
         for key, names in aliases.items():
@@ -348,3 +440,74 @@ def import_rows(
         raise
     conn.commit()
     return imported, skipped, skipped_items
+
+
+def _ensure_node(conn: sqlite3.Connection, table: str, parent_column: str, parent_id: int, name: str) -> tuple[int, bool]:
+    row = conn.execute(
+        f"SELECT id FROM {table} WHERE {parent_column} = ? AND name = ?", (parent_id, name)
+    ).fetchone()
+    if row:
+        return row[0], False
+    cur = conn.execute(
+        f"INSERT INTO {table}({parent_column}, name) VALUES (?, ?)"
+        f" ON CONFLICT({parent_column}, name) DO NOTHING",
+        (parent_id, name),
+    )
+    if cur.rowcount:
+        return cur.lastrowid, True
+    row = conn.execute(
+        f"SELECT id FROM {table} WHERE {parent_column} = ? AND name = ?", (parent_id, name)
+    ).fetchone()
+    return row[0], False
+
+
+def import_rows_school(
+    conn: sqlite3.Connection, rows: list[dict], school_id: int
+) -> tuple[int, int, list[dict], int]:
+    """按学校导入：每道题用自带的科目/学期/范围，缺失的分类自动新建。
+
+    返回 (imported, skipped, skipped_items, created_nodes)。
+    """
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise ValueError(f"单次导入不能超过 {MAX_IMPORT_ROWS} 条")
+    if not conn.execute("SELECT 1 FROM schools WHERE id = ?", (school_id,)).fetchone():
+        raise ValueError(f"学校不存在：{school_id}")
+    normalized = []
+    for index, row in enumerate(rows, 1):
+        item = row if "stem_hash" in row else coerce_row(row)
+        hint = item.get("_scope_hint") or {}
+        missing = [key for key in ("subject", "term", "phase") if not hint.get(key)]
+        if missing:
+            raise ValueError(
+                f"第 {index} 条题目缺少 {' / '.join(missing)}，按学校导入需要每道题都带分类"
+            )
+        normalized.append((item, (hint["subject"], hint["term"], hint["phase"])))
+    imported = skipped = created = 0
+    skipped_items: list[dict] = []
+    scopes: dict[tuple[str, str, str], tuple[int, int, int]] = {}
+    try:
+        for index, (row, key) in enumerate(normalized, 1):
+            if key not in scopes:
+                subject_id, made_subject = _ensure_node(conn, "subjects", "school_id", school_id, key[0])
+                term_id, made_term = _ensure_node(conn, "terms", "subject_id", subject_id, key[1])
+                phase_id, made_phase = _ensure_node(conn, "phases", "term_id", term_id, key[2])
+                scopes[key] = (subject_id, term_id, phase_id)
+                created += made_subject + made_term + made_phase
+            subject_id, term_id, phase_id = scopes[key]
+            qid = insert_question(conn, row, subject_id, term_id, phase_id)
+            if qid is None:
+                skipped += 1
+                skipped_items.append(
+                    {
+                        "index": index,
+                        "stem": row["stem"][:SKIPPED_STEM_PREVIEW],
+                        "reason": DUPLICATE_REASON,
+                    }
+                )
+            else:
+                imported += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return imported, skipped, skipped_items, created

@@ -7,7 +7,14 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from ..auth import require_admin, require_user
 from ..config import UPLOAD_MAX_MB
 from ..db import get_db
-from ..services.importer import MAX_SKIPPED_ITEMS, import_rows, parse_csv, parse_json, parse_xlsx
+from ..services.importer import (
+    MAX_SKIPPED_ITEMS,
+    import_rows,
+    import_rows_school,
+    parse_csv,
+    parse_json,
+    parse_xlsx,
+)
 
 router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_user)])
 
@@ -18,11 +25,9 @@ async def import_file(
     subject_id: int = 0,
     term_id: int = 0,
     phase_id: int = 0,
+    school_id: int = 0,
     conn=Depends(get_db),
 ):
-    if not (subject_id and term_id and phase_id):
-        raise HTTPException(status_code=400, detail="必须指定 subject_id / term_id / phase_id")
-
     raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
     if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
@@ -42,13 +47,39 @@ async def import_file(
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"解析失败: {e}")
 
-    try:
-        imported, skipped, skipped_items = import_rows(conn, rows, subject_id, term_id, phase_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    with_hints = [bool(row.get("_scope_hint")) for row in rows]
+    created = 0
+    mode = "scope"
+    if school_id and rows and any(with_hints):
+        if not all(with_hints):
+            raise HTTPException(status_code=400, detail="文件里有的题目带分类、有的没有，无法按学校导入")
+        if not conn.execute("SELECT 1 FROM schools WHERE id = ?", (school_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="学校不存在")
+        try:
+            imported, skipped, skipped_items, created = import_rows_school(conn, rows, school_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        mode = "school"
+    elif school_id and not rows:
+        imported, skipped, skipped_items = 0, 0, []
+        mode = "school"
+    elif subject_id and term_id and phase_id:
+        try:
+            imported, skipped, skipped_items = import_rows(conn, rows, subject_id, term_id, phase_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    elif school_id:
+        raise HTTPException(
+            status_code=400, detail="文件没有分类信息，导入本校需要每题带 subject / term / phase"
+        )
+    else:
+        raise HTTPException(status_code=400, detail="必须指定 subject_id / term_id / phase_id")
+
     return {
         "imported": imported,
         "skipped": skipped,
         "total": len(rows),
         "skipped_items": skipped_items[:MAX_SKIPPED_ITEMS],
+        "mode": mode,
+        "created": created,
     }
