@@ -1,10 +1,18 @@
 import { computed, reactive } from 'vue'
 
 import { api, clearToken, getToken, setToken } from './api'
-import { defaultScope, normalizeScope, subjectsOfSchool } from './lib/scope'
+import {
+  defaultScope,
+  normalizeScope,
+  richest,
+  scopeOfSubject,
+  subjectsInTerms,
+  termNames,
+} from './lib/scope'
 
 const SCOPE_KEY = 'exam-scope'
 const USER_KEY = 'exam_user'
+const FILTER_KEY = 'exam-term-filter'
 
 function readSavedScope() {
   try {
@@ -12,6 +20,14 @@ function readSavedScope() {
     if (saved && saved.subject_id && saved.term_id && saved.phase_id) return saved
   } catch {}
   return { school_id: null, subject_id: null, term_id: null, phase_id: null }
+}
+
+function readSavedTermFilter() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || '[]')
+    if (Array.isArray(saved)) return saved.filter((name) => typeof name === 'string')
+  } catch {}
+  return []
 }
 
 function readSavedUser() {
@@ -27,6 +43,7 @@ export const store = reactive({
   user: readSavedUser(),
   taxonomy: { schools: [], subjects: [], terms: [], phases: [] },
   scope: readSavedScope(),
+  termFilter: readSavedTermFilter(),
   ready: false,
   loading: false,
   error: '',
@@ -35,14 +52,11 @@ export const store = reactive({
 
 export const isAdmin = computed(() => store.user?.role === 'admin')
 
-export const subjectsOfScope = computed(() =>
-  subjectsOfSchool(store.taxonomy, store.scope.school_id),
-)
+export const termOptions = computed(() => termNames(store.taxonomy, store.scope.school_id))
 
-export const termsOfSubject = computed(() => {
-  const { subject_id } = store.scope
-  return store.taxonomy.terms.filter((t) => t.subject_id === subject_id)
-})
+export const subjectsOfScope = computed(() =>
+  subjectsInTerms(store.taxonomy, store.scope.school_id, store.termFilter),
+)
 
 export const phasesOfTerm = computed(() => {
   const { term_id } = store.scope
@@ -90,13 +104,21 @@ export function saveScope() {
   localStorage.setItem(SCOPE_KEY, JSON.stringify(store.scope))
 }
 
+function saveTermFilter() {
+  localStorage.setItem(FILTER_KEY, JSON.stringify(store.termFilter))
+}
+
 export async function loadTaxonomy() {
   store.loading = true
   store.error = ''
   try {
     store.taxonomy = await api.taxonomy()
     store.token = getToken()
+    const known = new Set(store.taxonomy.terms.map((term) => term.name))
+    store.termFilter = store.termFilter.filter((name) => known.has(name))
+    saveTermFilter()
     store.scope = normalizeScope(store.taxonomy, store.scope) || defaultScope(store.taxonomy)
+    reconcileScope()
     saveScope()
     store.ready = true
   } catch (err) {
@@ -125,17 +147,46 @@ export function applySession({ token, user }) {
 
 function applySubject(id) {
   const subject = store.taxonomy.subjects.find((s) => s.id === id)
-  store.scope.subject_id = id
-  store.scope.school_id = subject?.school_id ?? null
-  const term = store.taxonomy.terms.find((t) => t.subject_id === id)
-  store.scope.term_id = term ? term.id : null
-  const phase = term ? store.taxonomy.phases.find((p) => p.term_id === term.id) : null
-  store.scope.phase_id = phase ? phase.id : null
+  if (!subject) {
+    store.scope.subject_id = null
+    store.scope.term_id = null
+    store.scope.phase_id = null
+    return
+  }
+  Object.assign(store.scope, scopeOfSubject(store.taxonomy, subject, store.termFilter))
+}
+
+/** 学期筛选和当前范围对不上时，把范围挪到筛选结果里题量最多的科目、学期上。 */
+function reconcileScope() {
+  if (!store.termFilter.length) return
+  const matches = subjectsOfScope.value
+  const subject = currentSubject.value
+  if (!matches.some((item) => item.id === subject?.id)) {
+    const next = richest(matches)
+    if (next) applySubject(next.id)
+    else {
+      store.scope.subject_id = null
+      store.scope.term_id = null
+      store.scope.phase_id = null
+    }
+    return
+  }
+  const term = currentTerm.value
+  if (!term || !store.termFilter.includes(term.name)) applySubject(subject.id)
+}
+
+export function toggleTermName(name) {
+  const index = store.termFilter.indexOf(name)
+  if (index >= 0) store.termFilter.splice(index, 1)
+  else store.termFilter.push(name)
+  saveTermFilter()
+  reconcileScope()
+  saveScope()
 }
 
 export function setSchool(id) {
   store.scope.school_id = id
-  const first = subjectsOfSchool(store.taxonomy, id)[0]
+  const first = richest(subjectsOfScope.value)
   if (first) applySubject(first.id)
   else {
     store.scope.subject_id = null
@@ -147,13 +198,6 @@ export function setSchool(id) {
 
 export function setSubject(id) {
   applySubject(id)
-  saveScope()
-}
-
-export function setTerm(id) {
-  store.scope.term_id = id
-  const phase = store.taxonomy.phases.find((p) => p.term_id === id)
-  store.scope.phase_id = phase ? phase.id : null
   saveScope()
 }
 

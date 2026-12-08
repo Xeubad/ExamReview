@@ -9,10 +9,10 @@ import {
   setPhase,
   setSchool,
   setSubject,
-  setTerm,
   store,
   subjectsOfScope,
-  termsOfSubject,
+  termOptions,
+  toggleTermName,
 } from '../store'
 
 const expanded = ref(!window.matchMedia('(max-width: 700px)').matches)
@@ -49,6 +49,24 @@ const scopeLabel = computed(() =>
         </button>
       </div>
     </div>
+    <div v-if="termOptions.length" class="scope-row">
+      <span id="term-label" class="scope-label">学期</span>
+      <div class="scope-options" role="group" aria-labelledby="term-label">
+        <label
+          v-for="term in termOptions"
+          :key="term.name"
+          class="pick"
+          :class="{ empty: !term.question_count }"
+        >
+          <input
+            type="checkbox"
+            :checked="store.termFilter.includes(term.name)"
+            @change="toggleTermName(term.name)"
+          >
+          {{ term.name }} <span class="scope-count">{{ term.question_count }}</span>
+        </label>
+      </div>
+    </div>
     <div class="scope-row">
       <span id="subject-label" class="scope-label">科目</span>
       <div class="scope-options" role="group" aria-labelledby="subject-label">
@@ -62,22 +80,12 @@ const scopeLabel = computed(() =>
         >
           {{ subject.name }} <span class="scope-count">{{ subject.question_count }}</span>
         </button>
-        <span v-if="!subjectsOfScope.length" class="scope-note">暂无题库</span>
+        <span v-if="!subjectsOfScope.length" class="scope-note">所选学期下暂无科目</span>
       </div>
     </div>
-    <div v-if="termsOfSubject.length" class="scope-row secondary-scope">
-      <span id="term-label" class="scope-label">学期</span>
-      <span v-if="termsOfSubject.length === 1" class="term-value">{{ currentTerm?.name }}</span>
-      <div v-else class="scope-options" role="group" aria-labelledby="term-label">
-        <button
-          v-for="term in termsOfSubject"
-          :key="term.id"
-          class="scope-button"
-          :aria-pressed="store.scope.term_id === term.id"
-          @click="setTerm(term.id)"
-        >{{ term.name }}</button>
-      </div>
-      <div v-if="phasesOfTerm.length" class="scope-options phase-options" role="group" aria-label="考试范围">
+    <div v-if="phasesOfTerm.length" class="scope-row secondary-scope">
+      <span id="phase-label" class="scope-label">{{ currentTerm ? `考试范围 · ${currentTerm.name}` : '考试范围' }}</span>
+      <div class="scope-options phase-options" role="group" aria-labelledby="phase-label">
         <button
           v-for="phase in phasesOfTerm"
           :key="phase.id"

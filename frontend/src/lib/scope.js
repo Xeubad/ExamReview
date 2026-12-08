@@ -2,6 +2,39 @@ export function subjectsOfSchool(taxonomy, schoolId) {
   return (taxonomy?.subjects || []).filter((subject) => subject.school_id === schoolId)
 }
 
+/** 学期复选框的选项：同一学校下按学期名去重，题量累加。 */
+export function termNames(taxonomy, schoolId) {
+  const subjectIds = new Set(subjectsOfSchool(taxonomy, schoolId).map((subject) => subject.id))
+  const byName = new Map()
+  for (const term of taxonomy?.terms || []) {
+    if (!subjectIds.has(term.subject_id)) continue
+    const seen = byName.get(term.name)
+    if (seen) seen.question_count += term.question_count || 0
+    else byName.set(term.name, { name: term.name, question_count: term.question_count || 0 })
+  }
+  return [...byName.values()]
+}
+
+/** 勾了学期就只留有这些学期的科目；一个都没勾就是全部。 */
+export function subjectsInTerms(taxonomy, schoolId, names = []) {
+  const subjects = subjectsOfSchool(taxonomy, schoolId)
+  if (!names.length) return subjects
+  const wanted = new Set(names)
+  const subjectIds = new Set(
+    (taxonomy?.terms || []).filter((term) => wanted.has(term.name)).map((term) => term.subject_id),
+  )
+  return subjects.filter((subject) => subjectIds.has(subject.id))
+}
+
+/** 同级里优先选有题目的；题量相同或都没有题目时保持原顺序取第一个。 */
+export function richest(list) {
+  let best = null
+  for (const item of list) {
+    if (!best || (item.question_count || 0) > (best.question_count || 0)) best = item
+  }
+  return best
+}
+
 export function normalizeScope(taxonomy, saved) {
   if (!saved) return null
   const subjects = taxonomy?.subjects || []
@@ -18,25 +51,33 @@ export function normalizeScope(taxonomy, saved) {
   return { school_id: schoolId, subject_id: subject.id, term_id: term.id, phase_id: phase.id }
 }
 
+/** 科目下的学期与阶段各取题量最多的那一个，避免切科目后落在空范围上。 */
+export function scopeOfSubject(taxonomy, subject, names = []) {
+  const terms = taxonomy?.terms || []
+  const phases = taxonomy?.phases || []
+  const own = terms.filter((item) => item.subject_id === subject.id)
+  const wanted = names.length ? own.filter((item) => names.includes(item.name)) : own
+  const term = richest(wanted.length ? wanted : own)
+  const phase = term ? richest(phases.filter((item) => item.term_id === term.id)) : null
+  return {
+    school_id: subject.school_id ?? null,
+    subject_id: subject.id,
+    term_id: term ? term.id : null,
+    phase_id: phase ? phase.id : null,
+  }
+}
+
 export function defaultScope(taxonomy) {
   const schools = taxonomy?.schools || []
   const subjects = taxonomy?.subjects || []
-  const terms = taxonomy?.terms || []
-  const phases = taxonomy?.phases || []
   const ordered = schools.length
     ? schools.flatMap((school) => subjects.filter((subject) => subject.school_id === school.id))
     : subjects
-  for (const subject of ordered) {
-    const term = terms.find((item) => item.subject_id === subject.id)
-    if (!term) continue
-    const phase = phases.find((item) => item.term_id === term.id)
-    if (!phase) continue
-    return {
-      school_id: subject.school_id ?? null,
-      subject_id: subject.id,
-      term_id: term.id,
-      phase_id: phase.id,
-    }
+  // sort 稳定：题量相同的科目保持原有顺序
+  const byCount = [...ordered].sort((a, b) => (b.question_count || 0) - (a.question_count || 0))
+  for (const subject of byCount) {
+    const scope = scopeOfSubject(taxonomy, subject)
+    if (scope.term_id && scope.phase_id) return scope
   }
   return { school_id: null, subject_id: null, term_id: null, phase_id: null }
 }

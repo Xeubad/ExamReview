@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { defaultScope, normalizeScope, subjectsOfSchool } from './scope.js'
+import { defaultScope, normalizeScope, richest, scopeOfSubject, subjectsInTerms, subjectsOfSchool, termNames } from './scope.js'
 
 const taxonomy = {
   schools: [
@@ -59,5 +59,107 @@ test('defaultScope 跳过无学期/无阶段的科目与空学校', () => {
     subject_id: null,
     term_id: null,
     phase_id: null,
+  })
+})
+
+test('richest 同题量时保持原顺序', () => {
+  assert.equal(richest([]), null)
+  assert.equal(richest([{ id: 1 }, { id: 2 }]).id, 1)
+  assert.equal(richest([{ id: 1, question_count: 0 }, { id: 2, question_count: 5 }]).id, 2)
+})
+
+test('默认范围与切换科目都落在有题目的学期和阶段上', () => {
+  const bank = {
+    schools: [{ id: 1, name: '默认学校', question_count: 292 }],
+    subjects: [
+      { id: 1, name: '空科目', school_id: 1, question_count: 0 },
+      { id: 2, name: '有题科目', school_id: 1, question_count: 292 },
+    ],
+    terms: [
+      { id: 1, subject_id: 1, name: '2026-2027-1', question_count: 0 },
+      { id: 2, subject_id: 2, name: '未指定学期', question_count: 0 },
+      { id: 3, subject_id: 2, name: '2026-2027-1', question_count: 292 },
+    ],
+    phases: [
+      { id: 1, term_id: 1, name: '期中', question_count: 0 },
+      { id: 2, term_id: 3, name: '期中', question_count: 67 },
+      { id: 3, term_id: 3, name: '期末', question_count: 225 },
+    ],
+  }
+  assert.deepEqual(defaultScope(bank), {
+    school_id: 1,
+    subject_id: 2,
+    term_id: 3,
+    phase_id: 3,
+  })
+  assert.deepEqual(scopeOfSubject(bank, bank.subjects[1]), {
+    school_id: 1,
+    subject_id: 2,
+    term_id: 3,
+    phase_id: 3,
+  })
+  assert.deepEqual(scopeOfSubject(bank, bank.subjects[0]), {
+    school_id: 1,
+    subject_id: 1,
+    term_id: 1,
+    phase_id: 1,
+  })
+})
+
+const termBank = {
+  schools: [{ id: 1, name: '默认学校', question_count: 300 }],
+  subjects: [
+    { id: 1, name: '操作系统', school_id: 1, question_count: 200 },
+    { id: 2, name: '数据结构', school_id: 1, question_count: 100 },
+  ],
+  terms: [
+    { id: 1, subject_id: 1, name: '上学期', question_count: 120 },
+    { id: 2, subject_id: 1, name: '下学期', question_count: 80 },
+    { id: 3, subject_id: 2, name: '下学期', question_count: 100 },
+  ],
+  phases: [
+    { id: 1, term_id: 1, name: '期末', question_count: 120 },
+    { id: 2, term_id: 2, name: '期末', question_count: 80 },
+    { id: 3, term_id: 3, name: '期末', question_count: 100 },
+  ],
+}
+
+test('学期复选框按学期名去重并累加题量', () => {
+  assert.deepEqual(termNames(termBank, 1), [
+    { name: '上学期', question_count: 120 },
+    { name: '下学期', question_count: 180 },
+  ])
+  assert.deepEqual(termNames(termBank, 99), [])
+})
+
+test('勾选学期只筛科目，一个都不勾就是全部', () => {
+  const ids = (names) => subjectsInTerms(termBank, 1, names).map((s) => s.id)
+  assert.deepEqual(ids([]), [1, 2])
+  assert.deepEqual(ids(['上学期']), [1])
+  assert.deepEqual(ids(['下学期']), [1, 2])
+  assert.deepEqual(ids(['上学期', '下学期']), [1, 2])
+  assert.deepEqual(ids(['不存在的学期']), [])
+})
+
+test('选科目时学期跟着勾选项走', () => {
+  const os = termBank.subjects[0]
+  assert.deepEqual(scopeOfSubject(termBank, os, ['下学期']), {
+    school_id: 1,
+    subject_id: 1,
+    term_id: 2,
+    phase_id: 2,
+  })
+  assert.deepEqual(scopeOfSubject(termBank, os, ['上学期', '下学期']), {
+    school_id: 1,
+    subject_id: 1,
+    term_id: 1,
+    phase_id: 1,
+  })
+  // 勾的学期这门课没有：退回它自己题量最多的学期
+  assert.deepEqual(scopeOfSubject(termBank, termBank.subjects[1], ['上学期']), {
+    school_id: 1,
+    subject_id: 2,
+    term_id: 3,
+    phase_id: 3,
   })
 })
