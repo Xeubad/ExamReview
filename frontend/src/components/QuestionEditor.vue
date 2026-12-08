@@ -131,12 +131,21 @@ function submit() {
       <button type="button" class="text-button" @click="$emit('cancel')">关闭</button>
     </header>
 
-    <label class="field">
-      <span>题型</span>
-      <select :value="form.type" @change="changeType($event.target.value)">
-        <option v-for="type in TYPES" :key="type" :value="type">{{ TYPE_LABELS[type] }}</option>
-      </select>
-    </label>
+    <fieldset class="field">
+      <legend>题型</legend>
+      <div class="pick-row">
+        <label v-for="type in TYPES" :key="type" class="pick">
+          <input
+            type="radio"
+            name="question-type"
+            :value="type"
+            :checked="form.type === type"
+            @change="changeType(type)"
+          />
+          {{ TYPE_LABELS[type] }}
+        </label>
+      </div>
+    </fieldset>
 
     <label class="field">
       <span>题干</span>
@@ -147,7 +156,7 @@ function submit() {
       <fieldset class="option-editor">
         <legend>选项与正确答案</legend>
         <div v-for="option in form.options" :key="option.id" class="option-row">
-          <label class="answer-pick">
+          <label class="pick bare">
             <input
               :type="form.type === 'multiple' ? 'checkbox' : 'radio'"
               :name="`answer-${question?.id || 'new'}`"

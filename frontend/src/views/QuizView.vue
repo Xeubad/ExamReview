@@ -6,7 +6,7 @@ import { store, scopeReady, notify } from '../store.js'
 import ScopePicker from '../components/ScopePicker.vue'
 import QuestionText from '../components/QuestionText.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
-import { TYPE_LABELS, formatDuration, accuracy, stateBadges, todayBreakdown } from '../lib/quiz.js'
+import { TYPE_LABELS, formatDuration, accuracy, stateBadges } from '../lib/quiz.js'
 
 const route = useRoute()
 const phase = ref('setup')
@@ -32,15 +32,14 @@ const correct = computed(() => Object.values(results.value).filter((r) => r.corr
 const wrongItems = computed(() => questions.value.filter((q) => results.value[q.id]?.correct === false))
 
 const MODES = [
-  { value: 'today', label: '今日任务', count: (o) => o.today },
-  { value: 'unreviewed', label: '没背过的题', count: (o) => o.unreviewed },
-  { value: 'unknown', label: '背过不会的题', count: (o) => o.unknown },
   { value: 'wrong', label: '错题再练', count: (o) => o.wrong_open },
-  { value: 'flagged', label: '有疑问的题', count: (o) => o.flagged },
   { value: 'random', label: '随机练习', count: (o) => o.total },
   { value: 'sequential', label: '顺序练习', count: (o) => o.total },
   { value: 'unseen', label: '没做过的题', count: () => null },
 ]
+
+// 旧书签里的 ?mode=today、没背过的题等已不存在，落到随机练习上
+if (!MODES.some((item) => item.value === mode.value)) mode.value = 'random'
 
 function modeLabel(item) {
   const value = overview.value ? item.count(overview.value) : null
@@ -75,11 +74,6 @@ async function start(extra = {}) {
   finally { busy.value = false }
 }
 
-function startToday() {
-  mode.value = 'today'
-  start()
-}
-
 function redrillWrong() {
   const ids = wrongItems.value.map((q) => q.id)
   if (ids.length) start({ question_ids: ids.join(',') })
@@ -88,14 +82,6 @@ function redrillWrong() {
 function backToSetup() {
   phase.value = 'setup'
   loadOverview()
-}
-
-async function toggleFlag() {
-  if (!current.value || busy.value) return
-  try {
-    const { progress } = await api.flag(current.value.id, !current.value.state?.flagged)
-    questions.value[index.value].state = progress
-  } catch (e) { error.value = e.message }
 }
 
 function go(next) {
@@ -162,31 +148,19 @@ watch(
 <template>
   <section v-if="phase === 'setup'">
     <ScopePicker />
-    <div v-if="overview" class="panel today-panel">
-      <div class="today-main">
-        <div>
-          <p class="eyebrow">TODAY</p>
-          <h1>今天要刷 {{ overview.today }} 题</h1>
-          <p class="muted">{{ todayBreakdown(overview) }}</p>
-        </div>
-        <button class="btn-primary" :disabled="busy || !overview.today || !scopeReady" @click="startToday">
-          {{ overview.today ? '开始今日任务' : '今天没有任务' }}
-        </button>
-      </div>
+    <div v-if="overview" class="panel overview-panel">
       <div class="score-grid">
-        <div><strong>{{ overview.unreviewed }}</strong><span>没背过</span></div>
-        <div><strong>{{ overview.unknown }}</strong><span>背过不会</span></div>
         <div><strong>{{ overview.wrong_open }}</strong><span>错题未掌握</span></div>
-        <div><strong>{{ overview.flagged }}</strong><span>有疑问</span></div>
         <div><strong>{{ overview.accuracy }}%</strong><span>正确率</span></div>
         <div><strong>{{ overview.total }}</strong><span>本范围题量</span></div>
       </div>
+      <p class="overview-foot">本范围共 {{ overview.total }} 题 · 已作答 {{ overview.attempts }} 次</p>
     </div>
     <div class="panel setup-panel">
       <p class="eyebrow">PRACTICE</p><h1>自己挑题练</h1>
       <p class="muted">选择题由系统判分，问答题先看参考答案再自评。每次作答都会保存进度。</p>
       <div class="setup-grid">
-        <fieldset class="field"><legend>题型</legend><div class="check-row"><label v-for="(label, type) in TYPE_LABELS" :key="type"><input v-model="types" type="checkbox" :value="type">{{ label }}</label></div></fieldset>
+        <fieldset class="field field-wide"><legend>题型</legend><div class="pick-row"><label v-for="(label, type) in TYPE_LABELS" :key="type" class="pick"><input v-model="types" type="checkbox" :value="type">{{ label }}</label></div></fieldset>
         <label class="field">抽题方式<select v-model="mode"><option v-for="item in MODES" :key="item.value" :value="item.value">{{ modeLabel(item) }}</option></select></label>
         <label class="field">本轮题量<select v-model.number="count"><option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label>
       </div>
@@ -202,7 +176,6 @@ watch(
     <span class="state-badges">
       <span v-for="badge in stateBadges(current.state)" :key="badge.key" class="state-badge" :class="badge.key">{{ badge.label }}</span>
     </span>
-    <button class="btn-text flag-button" :aria-pressed="Boolean(current.state?.flagged)" :disabled="busy" @click="toggleFlag">{{ current.state?.flagged ? '取消疑问' : '标为疑问' }}</button>
     <QuestionText :text="current.stem" class="quiz-stem" />
     <QuestionOptions v-if="current.type !== 'qa'" :question="current" :model-value="selected" :mode="result ? 'review' : 'select'" :disabled="busy" @update:model-value="choose" />
     <div v-if="current.type === 'qa' && (shown[current.id] || result)" class="answer-box"><strong>参考答案</strong><QuestionText :text="current.answer" /></div>
@@ -215,7 +188,7 @@ watch(
       </template>
       <button :disabled="busy || index === 0" @click="go(index - 1)">上一题</button><button :disabled="busy || index === questions.length - 1" @click="go(index + 1)">下一题</button><button :disabled="busy" @click="finish">结束本轮</button>
     </div>
-    <label class="practice-setting"><input v-model="autoNext" type="checkbox"> 单选、判断答对后自动下一题</label><p class="muted keyboard-hint">数字 1–8 或 A–H 选答案 · ← → 翻题 · 多选按回车提交</p>
+    <label class="pick setting"><input v-model="autoNext" type="checkbox"> 单选、判断答对后自动下一题</label><p class="muted keyboard-hint">数字 1–8 或 A–H 选答案 · ← → 翻题 · 多选按回车提交</p>
   </section>
   <section v-else class="panel result-panel"><p class="eyebrow">PRACTICE COMPLETE</p><h1>本轮练习完成</h1>
     <div class="score-grid"><div><strong>{{ answered }}</strong><span>已作答 / {{ questions.length }}</span></div><div><strong>{{ correct }}</strong><span>答对</span></div><div><strong>{{ answered - correct }}</strong><span>答错</span></div><div><strong>{{ accuracy(correct, answered) }}%</strong><span>正确率</span></div></div><p class="muted">用时 {{ formatDuration(elapsed) }}</p>

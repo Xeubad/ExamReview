@@ -10,7 +10,6 @@ import {
   shorten,
   shuffle,
   stateBadges,
-  todayBreakdown,
 } from './quiz.js'
 
 const single = {
@@ -77,30 +76,10 @@ test('shuffle 不修改原数组且元素齐全', () => {
   assert.deepEqual([...result].sort(), [1, 2, 3, 4, 5])
 })
 
-test('stateBadges 按优先级给出学习状态', () => {
-  assert.deepEqual(stateBadges(null), [{ key: 'unreviewed', label: '没背过' }])
-  assert.deepEqual(stateBadges({ attempts: 0, known: null, flagged: false }), [
-    { key: 'unreviewed', label: '没背过' },
-  ])
-  assert.deepEqual(stateBadges({ known: true, flagged: false }), [{ key: 'known', label: '会' }])
-  assert.deepEqual(stateBadges({ known: false, flagged: true }), [
-    { key: 'flagged', label: '有疑问' },
-    { key: 'unknown', label: '不会' },
-  ])
-  assert.deepEqual(stateBadges({ known: true, flagged: false, wrong: 2, mastered: false }), [
-    { key: 'wrong', label: '错 2 次' },
-    { key: 'known', label: '会' },
-  ])
-  assert.deepEqual(stateBadges({ known: null, flagged: false, wrong: 1, mastered: true }), [
-    { key: 'mastered', label: '已掌握' },
-  ])
-})
-
-test('todayBreakdown 讲清今日任务构成', () => {
-  assert.equal(todayBreakdown(null), '')
-  assert.equal(
-    todayBreakdown({ wrong_open: 2, unknown: 1, unreviewed: 5 }),
-    '错题未掌握 2 · 背过不会 1 · 没背过 5',
-  )
-  assert.equal(todayBreakdown({ wrong_open: 0, unknown: 0, unreviewed: 0 }), '本范围已全部背过一遍')
+test('stateBadges 只显示作答记录', () => {
+  assert.deepEqual(stateBadges(null), [])
+  assert.deepEqual(stateBadges({ attempts: 0, known: null, flagged: false }), [])
+  assert.deepEqual(stateBadges({ known: false, flagged: true }), [])
+  assert.deepEqual(stateBadges({ wrong: 2, mastered: false }), [{ key: 'wrong', label: '错 2 次' }])
+  assert.deepEqual(stateBadges({ wrong: 1, mastered: true }), [{ key: 'mastered', label: '已掌握' }])
 })

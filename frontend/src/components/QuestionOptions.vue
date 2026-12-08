@@ -6,6 +6,7 @@ const props = defineProps({
   modelValue: { type: Array, default: () => [] },
   disabled: { type: Boolean, default: false },
   mode: { type: String, default: 'select' }, // select | review
+  hint: { type: String, default: '多选题：选完后点「提交答案」。' },
 })
 const emit = defineEmits(['update:modelValue'])
 
@@ -47,6 +48,6 @@ function classes(option) {
       <span v-if="mode === 'review' && classes(option).correct" class="option-flag">正确答案</span>
       <span v-else-if="mode === 'review' && classes(option).chosen" class="option-flag wrong-flag">你的选择</span>
     </button>
-    <p v-if="multiple && mode === 'select'" class="option-hint">多选题：选完后点「提交答案」。</p>
+    <p v-if="hint && multiple && mode === 'select'" class="option-hint">{{ hint }}</p>
   </div>
 </template>

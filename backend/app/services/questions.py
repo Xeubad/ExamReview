@@ -229,10 +229,6 @@ def cond_unseen(user_id: int) -> str:
     )
 
 
-def cond_today(user_id: int) -> str:
-    return f"({cond_wrong_open(user_id)} OR {cond_unknown(user_id)} OR {cond_unreviewed(user_id)})"
-
-
 def attach_progress(conn: sqlite3.Connection, rows, user_id: int) -> list[dict]:
     """序列化题目并挂上该用户自己的 state，供刷题/背题/查找共用。"""
     items = [serialize_question(row) for row in rows]

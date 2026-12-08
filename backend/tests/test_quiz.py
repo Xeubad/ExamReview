@@ -10,13 +10,22 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db
 from app.main import app
+from conftest import add_account, admin_headers
 
-HEADERS = {"Authorization": "Bearer test-token"}
+HEADERS = admin_headers()
 
 
 def _scope(c: TestClient) -> tuple[int, int, int]:
     tax = c.get("/api/taxonomy", headers=HEADERS).json()
-    subj = tax["subjects"][0]
+    ready = [
+        subj for subj in tax["subjects"]
+        if any(
+            phase["term_id"] == term["id"]
+            for term in tax["terms"] if term["subject_id"] == subj["id"]
+            for phase in tax["phases"]
+        )
+    ]
+    subj = ready[0]
     term = next(t for t in tax["terms"] if t["subject_id"] == subj["id"])
     phase = next(p for p in tax["phases"] if p["term_id"] == term["id"])
     return subj["id"], term["id"], phase["id"]
@@ -1085,7 +1094,7 @@ def test_import_returns_skipped_items_with_positions():
         raw = json.dumps({'questions': rows}, ensure_ascii=False).encode()
         first = c.post('/api/import', params=ids, headers=HEADERS, files={'file': ('a.json', raw, 'application/json')})
         assert first.status_code == 200
-        assert set(first.json()) == {'imported', 'skipped', 'total', 'skipped_items'}
+        assert {'imported', 'skipped', 'total', 'skipped_items', 'mode', 'created'} <= set(first.json())
         assert first.json()['skipped_items'] == []
         second = c.post('/api/import', params=ids, headers=HEADERS, files={'file': ('a.json', raw, 'application/json')})
         body = second.json()
@@ -1295,7 +1304,7 @@ def test_review_flag_and_study_overview():
 
         overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
         assert overview['total'] == 3
-        assert overview['unreviewed'] == 3 and overview['today'] == 3
+        assert overview['unreviewed'] == 3
 
         marked = c.post('/api/review', headers=HEADERS, json={'question_id': known['id'], 'known': True})
         assert marked.status_code == 200
@@ -1312,19 +1321,18 @@ def test_review_flag_and_study_overview():
 
         overview = c.get('/api/study/overview', params=scope, headers=HEADERS).json()
         assert overview['known'] == 1 and overview['unknown'] == 1 and overview['unreviewed'] == 1
-        assert overview['flagged'] == 1 and overview['today'] == 2
+        assert overview['flagged'] == 1
 
         base = {**scope, 'count': 50}
         quiz = lambda mode: c.get('/api/quiz', params={**base, 'mode': mode}, headers=HEADERS).json()
-        assert [q['id'] for q in quiz('unknown')['items']] == [unknown['id']]
+        unknown_items = quiz('unknown')['items']
+        assert [q['id'] for q in unknown_items] == [unknown['id']]
         assert [q['id'] for q in quiz('flagged')['items']] == [unknown['id']]
         assert [q['id'] for q in quiz('unreviewed')['items']] == [fresh['id']]
-        today = quiz('today')
-        assert {q['id'] for q in today['items']} == {unknown['id'], fresh['id']}
-        assert today['items'][0]['id'] == unknown['id']
-        state = today['items'][0]['state']
+        state = unknown_items[0]['state']
         assert state['known'] is False and state['flagged'] is True
         assert c.get('/api/quiz', params={**base, 'mode': 'nonsense'}, headers=HEADERS).status_code == 400
+        assert c.get('/api/quiz', params={**base, 'mode': 'today'}, headers=HEADERS).status_code == 400
 
         found = c.get('/api/questions', params={**scope, 'q': '背题状态：不会'}, headers=HEADERS).json()
         assert found['items'][0]['state']['known'] is False
@@ -1425,8 +1433,9 @@ def _mate_headers(c: TestClient, name: str) -> dict:
     from app.auth import _failures
 
     _failures.clear()
-    r = c.post("/api/auth/register", json={"name": name, "password": "pw123456"})
-    assert r.status_code == 201, r.text
+    add_account(name)
+    r = c.post("/api/auth/login", json={"name": name, "password": "pw123456"})
+    assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
@@ -1616,3 +1625,127 @@ def test_restore_keeps_every_users_progress():
             assert [item["stem"] for item in rows] == ["两人进度：第一题"]
     finally:
         _failures.clear()
+
+
+def _school(c: TestClient, name: str) -> int:
+    return c.post("/api/taxonomy", headers=HEADERS, json={"kind": "school", "name": name}).json()["id"]
+
+
+def _node(c: TestClient, kind: str, name: str, parent_id: int) -> int:
+    return c.post(
+        "/api/taxonomy", headers=HEADERS, json={"kind": kind, "name": name, "parent_id": parent_id}
+    ).json()["id"]
+
+
+def test_export_by_school_includes_scope_names():
+    with TestClient(app) as c:
+        school = _school(c, "按学校导出学校")
+        subject = _node(c, "subject", "按学校导出科目", school)
+        term = _node(c, "term", "2026-2027-1", subject)
+        phase = _node(c, "phase", "期末", term)
+        scope = {"subject_id": subject, "term_id": term, "phase_id": phase}
+        assert c.post("/api/questions", params=scope, headers=HEADERS,
+                      json={"stem": "按学校导出题", "answer": "答案"}).status_code == 201
+
+        export = c.get("/api/export", params={"school_id": school}, headers=HEADERS)
+        assert export.status_code == 200
+        payload = export.json()
+        assert payload["school"] == "按学校导出学校"
+        assert len(payload["questions"]) == 1
+        item = payload["questions"][0]
+        assert (item["school"], item["subject"], item["term"], item["phase"]) == (
+            "按学校导出学校", "按学校导出科目", "2026-2027-1", "期末",
+        )
+
+        assert c.get("/api/export", params={"school_id": school, "subject_id": subject},
+                     headers=HEADERS).status_code == 400
+        assert c.get("/api/export", params={"school_id": 999999}, headers=HEADERS).status_code == 404
+
+
+def test_school_import_creates_taxonomy_and_round_trips():
+    with TestClient(app) as c:
+        target = _school(c, "目标学校")
+        payload = {
+            "school": "来源学校",
+            "questions": [
+                {"stem": "学校导入：问答A", "answer": "答A",
+                 "subject": "数据结构", "term": "2026-2027-1", "phase": "期末"},
+                {"stem": "学校导入：单选B", "type": "single",
+                 "options": [{"id": "A", "text": "甲"}, {"id": "B", "text": "乙"}], "answer_ids": ["B"],
+                 "subject": "数据结构", "term": "2026-2027-1", "phase": "期末"},
+                {"stem": "学校导入：问答C", "answer": "答C",
+                 "subject": "网络", "term": "2026-2027-1", "phase": "期中"},
+            ],
+        }
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        scope_hint = _scope(c)
+        first = c.post(
+            "/api/import",
+            params={"school_id": target, "subject_id": scope_hint[0],
+                    "term_id": scope_hint[1], "phase_id": scope_hint[2]},
+            headers=HEADERS,
+            files={"file": ("school.json", raw, "application/json")},
+        )
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert (body["mode"], body["imported"], body["skipped"], body["created"]) == ("school", 3, 0, 6)
+
+        tax = c.get("/api/taxonomy", headers=HEADERS).json()
+        subject = next(s for s in tax["subjects"] if s["name"] == "数据结构" and s["school_id"] == target)
+        term = next(t for t in tax["terms"] if t["name"] == "2026-2027-1" and t["subject_id"] == subject["id"])
+        phase = next(p for p in tax["phases"] if p["name"] == "期末" and p["term_id"] == term["id"])
+        scope = {"subject_id": subject["id"], "term_id": term["id"], "phase_id": phase["id"]}
+        items = c.get("/api/questions", params={**scope, "q": "学校导入"}, headers=HEADERS).json()["items"]
+        assert {item["stem"] for item in items} == {"学校导入：问答A", "学校导入：单选B"}
+
+        again = c.post("/api/import", params={"school_id": target}, headers=HEADERS,
+                       files={"file": ("school.json", raw, "application/json")}).json()
+        assert (again["imported"], again["skipped"], again["created"]) == (0, 3, 0)
+
+        export = c.get("/api/export", params={"school_id": target}, headers=HEADERS).json()
+        assert export["school"] == "目标学校"
+        assert {item["stem"] for item in export["questions"]} == {
+            "学校导入：问答A", "学校导入：单选B", "学校导入：问答C",
+        }
+        copy = _school(c, "复制学校")
+        copied = c.post("/api/import", params={"school_id": copy}, headers=HEADERS,
+                        files={"file": ("copy.json", json.dumps(export, ensure_ascii=False).encode(),
+                                        "application/json")}).json()
+        assert (copied["imported"], copied["created"]) == (3, 6)
+
+
+def test_school_import_requires_classification_on_every_row():
+    with TestClient(app) as c:
+        target = _school(c, "分类缺失学校")
+        missing = {"questions": [{"stem": "学校导入：没有分类", "answer": "答案"}]}
+        response = c.post("/api/import", params={"school_id": target}, headers=HEADERS,
+                          files={"file": ("m.json", json.dumps(missing, ensure_ascii=False).encode(),
+                                          "application/json")})
+        assert response.status_code == 400
+        assert "没有分类" in response.json()["detail"]
+
+        mixed = {"questions": [
+            {"stem": "学校导入：有分类", "answer": "答案",
+             "subject": "科目", "term": "学期", "phase": "阶段"},
+            {"stem": "学校导入：没分类", "answer": "答案"},
+        ]}
+        response = c.post("/api/import", params={"school_id": target}, headers=HEADERS,
+                          files={"file": ("m.json", json.dumps(mixed, ensure_ascii=False).encode(),
+                                          "application/json")})
+        assert response.status_code == 400
+        assert "有的题目带分类" in response.json()["detail"]
+
+
+def test_school_import_csv_with_classification():
+    with TestClient(app) as c:
+        target = _school(c, "CSV学校导入学校")
+        csv_text = (
+            "stem,answer,subject,term,phase\n"
+            "CSV学校导入：问答,答,CSV科目,2026-2027-1,期末\n"
+        )
+        response = c.post(
+            "/api/import", params={"school_id": target}, headers=HEADERS,
+            files={"file": ("school.csv", csv_text.encode("utf-8"), "text/csv")},
+        )
+        assert response.status_code == 200, response.text
+        assert (response.json()["imported"], response.json()["created"]) == (1, 3)

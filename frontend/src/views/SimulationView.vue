@@ -73,6 +73,11 @@ async function submit(auto = false) {
     await loadHistory()
   } catch (e) {
     if (!alive) return
+    if (e.status === 409) {
+      // 题库改过版本，这场考试已经交不上去：重试没用，只能放弃后重开
+      error.value = '题库已发生变化，这场考试无法交卷。请点「放弃本次」后重新开始。'
+      return
+    }
     error.value = `交卷未确认：${e.message}。答案已保留，请点击交卷重试。`
     // 到期后只自动提交一次，失败交由用户重试；同一 submission_id 由后端保证幂等。
     remaining.value = Math.max(0, Math.ceil((draft.value.deadline - Date.now()) / 1000))
@@ -131,7 +136,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
   <section v-if="phase === 'setup'">
     <ScopePicker />
     <div class="panel setup-panel"><p class="eyebrow">MOCK EXAM</p><h1>模拟测试</h1><p class="muted">随机抽取客观题，交卷后统一查看答案。问答题请在刷题页自评练习。</p>
-      <div class="setup-grid"><label class="field">题量<select v-model.number="count"><option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label><label class="field">限时<select v-model.number="minutes"><option v-for="n in [1, 10, 20, 30, 60, 90, 120]" :key="n" :value="n">{{ n }} 分钟</option></select></label><fieldset class="field"><legend>题型</legend><div class="check-row"><label v-for="type in ['single', 'multiple', 'judgment']" :key="type"><input v-model="types" type="checkbox" :value="type">{{ TYPE_LABELS[type] }}</label></div></fieldset></div>
+      <div class="setup-grid"><label class="field">题量<select v-model.number="count"><option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label><label class="field">限时<select v-model.number="minutes"><option v-for="n in [1, 10, 20, 30, 60, 90, 120]" :key="n" :value="n">{{ n }} 分钟</option></select></label><fieldset class="field field-wide"><legend>题型</legend><div class="pick-row"><label v-for="type in ['single', 'multiple', 'judgment']" :key="type" class="pick"><input v-model="types" type="checkbox" :value="type">{{ TYPE_LABELS[type] }}</label></div></fieldset></div>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p><button class="btn-primary" :disabled="busy || !scopeReady || !types.length" @click="start">{{ busy ? '正在抽题…' : '开始模拟测试' }}</button>
     </div>
   </section>

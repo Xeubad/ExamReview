@@ -66,38 +66,12 @@ export function answerText(question) {
     .join('；')
 }
 
-export const STUDY_FILTERS = [
-  { key: 'today', label: '今日任务' },
-  { key: 'unreviewed', label: '没背过' },
-  { key: 'unknown', label: '背过不会' },
-  { key: 'flagged', label: '有疑问' },
-  { key: 'sequential', label: '全部题目' },
-]
-
-/** 一道题当前的学习状态标签，按「最该先看」排序。 */
+/** 只看作答记录的状态标签：错过的题标错次，掌握后标已掌握。 */
 export function stateBadges(state) {
-  if (!state) return [{ key: 'unreviewed', label: '没背过' }]
-  const badges = []
-  if (state.flagged) badges.push({ key: 'flagged', label: '有疑问' })
-  if (state.wrong > 0) {
-    badges.push(
-      state.mastered
-        ? { key: 'mastered', label: '已掌握' }
-        : { key: 'wrong', label: `错 ${state.wrong} 次` },
-    )
-  }
-  if (state.known === true) badges.push({ key: 'known', label: '会' })
-  else if (state.known === false) badges.push({ key: 'unknown', label: '不会' })
-  if (!badges.length) badges.push({ key: 'unreviewed', label: '没背过' })
-  return badges
-}
-
-/** 今日任务的构成说明，用于把面板上的数字讲清楚。 */
-export function todayBreakdown(overview) {
-  if (!overview) return ''
-  const parts = []
-  if (overview.wrong_open) parts.push(`错题未掌握 ${overview.wrong_open}`)
-  if (overview.unknown) parts.push(`背过不会 ${overview.unknown}`)
-  if (overview.unreviewed) parts.push(`没背过 ${overview.unreviewed}`)
-  return parts.length ? parts.join(' · ') : '本范围已全部背过一遍'
+  if (!state?.wrong) return []
+  return [
+    state.mastered
+      ? { key: 'mastered', label: '已掌握' }
+      : { key: 'wrong', label: `错 ${state.wrong} 次` },
+  ]
 }

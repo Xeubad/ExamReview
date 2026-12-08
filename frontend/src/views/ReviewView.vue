@@ -7,7 +7,7 @@ import QuestionOptions from '../components/QuestionOptions.vue'
 import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import { api, getToken } from '../api.js'
-import { STUDY_FILTERS, TYPE_LABELS, stateBadges, todayBreakdown } from '../lib/quiz.js'
+import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -15,70 +15,47 @@ const CARD_BATCH = 100
 
 const tab = ref('cards')
 
-/* ---------- 范围盘点 ---------- */
-const overview = ref(null)
-const overviewError = ref('')
-
-async function loadOverview() {
-  overview.value = null
-  overviewError.value = ''
-  if (!scopeReady.value) return
-  try {
-    overview.value = await api.overview(store.scope)
-  } catch (err) {
-    if (!getToken()) store.token = ''
-    overviewError.value = err.message
-  }
-}
-
-function filterCount(key) {
-  const data = overview.value
-  if (!data) return ''
-  const value = {
-    today: data.today,
-    unreviewed: data.unreviewed,
-    unknown: data.unknown,
-    flagged: data.flagged,
-    sequential: data.total,
-  }[key]
-  return value === undefined ? '' : value
-}
-
 /* ---------- 卡片流 ---------- */
-const filter = ref('today')
+const cardType = ref('')
 const cards = ref([])
 const available = ref(0)
 const cardIndex = ref(0)
+const chosen = ref([])
 const revealed = ref(false)
 const cardLoading = ref(false)
 const cardError = ref('')
-const marking = ref(false)
 const finished = ref(false)
-const marks = ref({ known: 0, unknown: 0 })
 let cardVersion = 0
+let cardsStale = false
 
 const card = computed(() => cards.value[cardIndex.value] || null)
-const remaining = computed(() => Math.max(0, available.value - cards.value.length))
 const progressPercent = computed(() =>
   cards.value.length ? Math.round(((cardIndex.value + 1) / cards.value.length) * 100) : 0,
 )
-const filterLabel = computed(
-  () => STUDY_FILTERS.find((item) => item.key === filter.value)?.label || '',
-)
+const verdict = computed(() => {
+  if (!revealed.value || !card.value || card.value.type === 'qa' || !chosen.value.length) return null
+  return gradeAnswer(card.value, chosen.value)
+})
+const emptyTypeLabel = computed(() => TYPE_LABELS[cardType.value] || '全部题目')
 
 async function loadCards() {
   const version = ++cardVersion
   cards.value = []
   available.value = 0
   cardIndex.value = 0
+  chosen.value = []
   revealed.value = false
   finished.value = false
   cardError.value = ''
-  marks.value = { known: 0, unknown: 0 }
   if (!scopeReady.value) return
   cardLoading.value = true
   try {
-    const data = await api.quiz({ ...store.scope, mode: filter.value, count: CARD_BATCH })
+    const data = await api.quiz({
+      ...store.scope,
+      mode: 'random',
+      count: CARD_BATCH,
+      ...(cardType.value ? { types: cardType.value } : {}),
+    })
     if (version !== cardVersion) return
     cards.value = data.items
     available.value = data.available
@@ -94,47 +71,23 @@ async function loadCards() {
 
 function go(delta) {
   const next = cardIndex.value + delta
-  if (next < 0 || next >= cards.value.length) return
+  if (next < 0) return
+  if (next >= cards.value.length) {
+    finished.value = true
+    return
+  }
   cardIndex.value = next
+  chosen.value = []
   revealed.value = false
+}
+
+function choose(ids) {
+  chosen.value = ids
+  if (card.value?.type !== 'multiple') reveal()
 }
 
 function reveal() {
   revealed.value = true
-}
-
-async function mark(known) {
-  if (!card.value || !revealed.value || marking.value) return
-  marking.value = true
-  cardError.value = ''
-  try {
-    const { progress } = await api.review(card.value.id, known)
-    cards.value[cardIndex.value].state = progress
-    marks.value[known ? 'known' : 'unknown'] += 1
-    loadOverview()
-    if (cardIndex.value + 1 < cards.value.length) {
-      cardIndex.value += 1
-      revealed.value = false
-    } else {
-      finished.value = true
-    }
-  } catch (err) {
-    cardError.value = err.message
-  } finally {
-    marking.value = false
-  }
-}
-
-async function toggleFlag() {
-  if (!card.value) return
-  cardError.value = ''
-  try {
-    const { progress } = await api.flag(card.value.id, !card.value.state?.flagged)
-    cards.value[cardIndex.value].state = progress
-    loadOverview()
-  } catch (err) {
-    cardError.value = err.message
-  }
 }
 
 function onKey(event) {
@@ -143,15 +96,11 @@ function onKey(event) {
   if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON', 'A'].includes(tag)) return
   if (event.key === ' ' || event.key === 'Enter') {
     event.preventDefault()
-    reveal()
+    if (!revealed.value) reveal()
   } else if (event.key === 'ArrowRight') {
     go(1)
   } else if (event.key === 'ArrowLeft') {
     go(-1)
-  } else if (event.key === '1') {
-    mark(true)
-  } else if (event.key === '2') {
-    mark(false)
   }
 }
 
@@ -238,24 +187,28 @@ async function changePage(delta) {
 function switchTab(next) {
   tab.value = next
   if (next === 'list' && !items.value.length && !loading.value) load()
-  if (next === 'cards') loadOverview()
+  else if (next === 'cards' && (cardsStale || (!cards.value.length && !finished.value))) {
+    cardsStale = false
+    loadCards()
+  }
 }
 
-watch(filter, () => loadCards())
+watch(cardType, () => loadCards())
 watch(typeFilter, () => load())
 watch(
   () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
   () => {
-    loadOverview()
     if (tab.value === 'cards') loadCards()
-    else load()
+    else {
+      cardsStale = true
+      load()
+    }
   },
 )
 
 onMounted(() => {
   window.addEventListener('keydown', onKey)
   if (!scopeReady.value) return
-  loadOverview()
   loadCards()
 })
 
@@ -265,22 +218,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 <template>
   <div class="view">
     <ScopePicker />
-
-    <section v-if="overview" class="panel overview-panel" aria-label="本范围学习进度">
-      <div class="score-grid">
-        <div><strong>{{ overview.today }}</strong><span>今日任务</span></div>
-        <div><strong>{{ overview.unreviewed }}</strong><span>没背过</span></div>
-        <div><strong>{{ overview.unknown }}</strong><span>背过不会</span></div>
-        <div><strong>{{ overview.wrong_open }}</strong><span>错题未掌握</span></div>
-        <div><strong>{{ overview.flagged }}</strong><span>有疑问</span></div>
-        <div><strong>{{ overview.accuracy }}%</strong><span>正确率</span></div>
-      </div>
-      <p class="overview-foot">
-        今日任务 = {{ todayBreakdown(overview) }} · 本范围共 {{ overview.total }} 题 · 已作答
-        {{ overview.attempts }} 次
-      </p>
-    </section>
-    <p v-else-if="overviewError" class="message error" role="alert">{{ overviewError }}</p>
 
     <div class="tab-bar" role="tablist">
       <button
@@ -294,17 +231,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     </div>
 
     <section v-if="tab === 'cards'" class="study-deck" aria-label="背题卡片">
-      <div class="chip-row" role="group" aria-label="背题范围">
-        <button
-          v-for="item in STUDY_FILTERS"
-          :key="item.key"
-          class="chip"
-          :class="{ active: filter === item.key }"
-          :aria-pressed="filter === item.key"
-          @click="filter = item.key"
-        >
-          {{ item.label }} <span class="chip-count">{{ filterCount(item.key) }}</span>
-        </button>
+      <div class="pick-row" role="group" aria-label="背题题型">
+        <span class="pick-label">题型</span>
+        <label v-for="type in types" :key="type.value" class="pick">
+          <input v-model="cardType" type="radio" name="card-type" :value="type.value">{{ type.label }}
+        </label>
       </div>
 
       <p v-if="cardError" class="message error" role="alert">{{ cardError }}</p>
@@ -312,26 +243,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
       <div v-else-if="finished" class="panel deck-done">
         <template v-if="cards.length">
-          <h2>这一批背完了</h2>
-          <div class="score-grid">
-            <div><strong>{{ marks.known }}</strong><span>标了会</span></div>
-            <div><strong>{{ marks.unknown }}</strong><span>标了不会</span></div>
-            <div><strong>{{ overview?.unknown ?? 0 }}</strong><span>本范围还不会</span></div>
-          </div>
-          <p class="scope-caption">
-            {{ remaining ? `还有 ${remaining} 题没加载` : '本范围这一批已全部过完' }}
-          </p>
+          <h2>这一批过完了</h2>
+          <p class="scope-caption">本范围共 {{ available }} 题，再来一批会重新随机抽。</p>
           <div class="quick-links">
             <button class="btn-primary" @click="loadCards">再来一批</button>
-            <router-link class="secondary-button" to="/quiz?mode=today">用今日任务刷题</router-link>
+            <router-link class="secondary-button" to="/quiz">去刷题</router-link>
             <router-link class="secondary-button" to="/wrong">去错题本</router-link>
           </div>
         </template>
         <template v-else>
-          <h2>「{{ filterLabel }}」里没有题目</h2>
-          <p class="scope-caption">换个范围，或者直接按顺序把全部题目过一遍。</p>
+          <h2>「{{ emptyTypeLabel }}」里没有题目</h2>
+          <p class="scope-caption">换个范围，或者改选题型。</p>
           <div class="quick-links">
-            <button class="btn-primary" @click="filter = 'sequential'">背全部题目</button>
+            <button v-if="cardType" class="btn-primary" @click="cardType = ''">看全部题型</button>
             <router-link v-if="isAdmin" class="secondary-button" to="/manage">去导入题库</router-link>
           </div>
         </template>
@@ -343,52 +267,44 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <div class="study-card-head">
             <span class="study-position">第 {{ cardIndex + 1 }} / {{ cards.length }} 题</span>
             <span v-if="card.type !== 'qa'" class="type-chip">{{ TYPE_LABELS[card.type] }}</span>
-            <span class="state-badges">
-              <span
-                v-for="badge in stateBadges(card.state)"
-                :key="badge.key"
-                class="state-badge"
-                :class="badge.key"
-              >{{ badge.label }}</span>
-            </span>
-            <button
-              class="btn-text flag-button"
-              :aria-pressed="Boolean(card.state?.flagged)"
-              @click="toggleFlag"
-            >{{ card.state?.flagged ? '取消疑问' : '标为疑问' }}</button>
           </div>
 
           <QuestionText class="study-stem" :text="card.stem" />
           <QuestionOptions
             v-if="card.options.length && !revealed"
             :question="card"
-            :model-value="[]"
-            disabled
+            :hint="card.type === 'multiple' ? '多选题：选完后点「对答案」。' : ''"
+            :model-value="chosen"
+            @update:model-value="choose"
           />
 
-          <div v-if="revealed" class="study-answer">
-            <strong>答案</strong>
+          <div v-else-if="revealed" class="study-answer">
+            <strong>{{ card.type === 'qa' ? '答案' : '结果' }}</strong>
+            <p v-if="verdict !== null" class="study-verdict" :class="verdict ? 'text-correct' : 'text-wrong'">
+              {{ verdict ? '答对了' : '答错了' }}
+            </p>
             <QuestionOptions
               v-if="card.options.length"
               mode="review"
               :question="card"
-              :model-value="[]"
+              :model-value="chosen"
             />
             <QuestionText :text="card.answer" />
           </div>
 
-          <div class="study-actions">
-            <button v-if="!revealed" class="btn-primary reveal-button" @click="reveal">看答案</button>
-            <template v-else>
-              <button class="mark-known" :disabled="marking" @click="mark(true)">会了</button>
-              <button class="mark-unknown" :disabled="marking" @click="mark(false)">不会</button>
-            </template>
+          <div v-if="!revealed && card.type === 'multiple'" class="study-actions">
+            <button
+              class="btn-primary reveal-button" :disabled="!chosen.length" @click="reveal"
+            >对答案</button>
           </div>
 
           <div class="study-nav">
             <button class="btn-text" :disabled="cardIndex === 0" @click="go(-1)">← 上一题</button>
-            <span class="study-hint">空格看答案 · 1 会了 · 2 不会</span>
-            <button class="btn-text" :disabled="cardIndex + 1 >= cards.length" @click="go(1)">下一题 →</button>
+            <span class="study-hint">{{ card.type === 'qa' ? '空格看答案' : '点选项看结果' }} · ← → 翻题</span>
+            <button class="btn-text" @click="go(1)">{{ cardIndex + 1 >= cards.length ? '过完这一批' : '下一题 →' }}</button>
+          </div>
+          <div v-if="!revealed" class="study-reveal">
+            <button class="secondary-button" @click="reveal">看答案</button>
           </div>
         </article>
       </template>
@@ -411,14 +327,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             @compositionstart="composing = true"
             @compositionend="composing = false"
           />
-          <select v-model="typeFilter" aria-label="题型过滤" :disabled="!scopeReady">
+          <select v-model="typeFilter" class="filter-select" aria-label="题型过滤" :disabled="!scopeReady">
             <option v-for="type in types" :key="type.value" :value="type.value">{{ type.label }}</option>
           </select>
           <button class="search-button" :disabled="!scopeReady">搜索</button>
         </form>
         <div class="search-options">
           <p class="search-help">多个关键词用空格分开，同时包含才算命中</p>
-          <label class="reveal-control"><input v-model="hideAnswers" type="checkbox" /><span>隐藏答案</span></label>
+          <label class="pick setting"><input v-model="hideAnswers" type="checkbox" /><span>隐藏答案</span></label>
         </div>
       </section>
 

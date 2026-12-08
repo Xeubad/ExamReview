@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ..auth import require_user
 from ..db import get_db
 from ..schemas import AnswerIn, FlagIn, MasteredIn, ReviewIn
-from ..services.questions import check_scope, cond_today, grade, progress_dict, serialize_question
+from ..services.questions import check_scope, grade, progress_dict, serialize_question
 
 router = APIRouter(prefix="/api", tags=["progress"], dependencies=[Depends(require_user)])
 
@@ -111,30 +111,27 @@ def study_overview(
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
-    """当前范围的学习状态盘点，今日任务 = 错题未掌握 + 背过不会 + 没背过。"""
+    """当前范围的学习状态盘点。"""
     try:
         check_scope(conn, subject_id, term_id, phase_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     scope = " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
     params = [subject_id, term_id, phase_id]
+    wrong_open = "(COALESCE(p.wrong, 0) > 0 AND COALESCE(p.mastered, 0) = 0)"
     row = conn.execute(
         "SELECT COUNT(*) AS total,"
         " COALESCE(SUM(p.known IS NULL), 0) AS unreviewed,"
         " COALESCE(SUM(p.known = 1), 0) AS known,"
         " COALESCE(SUM(p.known = 0), 0) AS unknown,"
         " COALESCE(SUM(p.flagged = 1), 0) AS flagged,"
-        " COALESCE(SUM(p.wrong > 0 AND p.mastered = 0), 0) AS wrong_open,"
+        f" COALESCE(SUM({wrong_open}), 0) AS wrong_open,"
         " COALESCE(SUM(p.correct), 0) AS correct,"
         " COALESCE(SUM(p.wrong), 0) AS wrong"
         " FROM questions q LEFT JOIN question_progress p"
         " ON p.question_id = q.id AND p.user_id = ?" + scope,
         [user["id"]] + params,
     ).fetchone()
-    today = conn.execute(
-        "SELECT COUNT(*) FROM questions q" + scope + " AND " + cond_today(user["id"]),
-        params,
-    ).fetchone()[0]
     attempts = row["correct"] + row["wrong"]
     return {
         "total": row["total"],
@@ -143,7 +140,6 @@ def study_overview(
         "unknown": row["unknown"],
         "flagged": row["flagged"],
         "wrong_open": row["wrong_open"],
-        "today": today,
         "attempts": attempts,
         "accuracy": round(row["correct"] * 100 / attempts, 1) if attempts else 0.0,
     }

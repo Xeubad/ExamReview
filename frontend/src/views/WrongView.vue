@@ -92,10 +92,10 @@ onMounted(() => load())
           <p class="scope-caption">{{ currentSubject?.name }} · {{ currentPhase?.name }} · 答错后自动收录，标记「已掌握」后移出</p>
         </div>
         <div class="heading-actions">
-          <select v-model="mastered" aria-label="掌握状态">
+          <select v-model="mastered" class="filter-select" aria-label="掌握状态">
             <option :value="false">待复习</option><option :value="true">已掌握</option>
           </select>
-          <select v-model="type" aria-label="题型过滤">
+          <select v-model="type" class="filter-select" aria-label="题型过滤">
             <option value="">全部题型</option>
             <option v-for="(label, value) in TYPE_LABELS" :key="value" :value="value">{{ label }}</option>
           </select>

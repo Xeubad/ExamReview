@@ -215,7 +215,7 @@ defineExpose({ reload: load })
     <form class="search-form" role="search" @submit.prevent="search">
       <label class="sr-only" for="manage-keyword">搜索题目</label>
       <input id="manage-keyword" v-model="keyword" type="search" maxlength="500" placeholder="搜索题目、答案或选项" />
-      <select v-model="type" aria-label="题型过滤">
+      <select v-model="type" class="filter-select" aria-label="题型过滤">
         <option v-for="item in types" :key="item.value" :value="item.value">{{ item.label }}</option>
       </select>
       <button class="search-button">搜索</button>
@@ -224,7 +224,7 @@ defineExpose({ reload: load })
     </form>
 
     <div v-if="items.length" class="select-bar">
-      <label class="select-all">
+      <label class="pick">
         <input type="checkbox" :checked="allSelected" @change="toggleAll" />
         全选当前页
       </label>
@@ -285,13 +285,15 @@ defineExpose({ reload: load })
     <ul v-else class="admin-rows">
       <li v-for="question in items" :key="question.id" class="admin-row">
         <div class="admin-row-main">
-          <input
-            type="checkbox"
-            class="row-select"
-            :checked="selected.has(question.id)"
-            :aria-label="`选择题目：${shorten(question.stem, 30)}`"
-            @change="toggle(question.id)"
-          />
+          <label class="pick bare">
+            <input
+              type="checkbox"
+              class="row-select"
+              :checked="selected.has(question.id)"
+              :aria-label="`选择题目：${shorten(question.stem, 30)}`"
+              @change="toggle(question.id)"
+            />
+          </label>
           <span class="type-chip">{{ TYPE_LABELS[question.type] }}</span>
           <span class="admin-stem">{{ shorten(question.stem, 60) }}</span>
         </div>
