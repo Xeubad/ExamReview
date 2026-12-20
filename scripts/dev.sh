@@ -42,6 +42,7 @@ fi
 if [[ ! -f "$ENV_FILE" ]]; then
   "$PYTHON" - "$PROJECT_DIR/.env.example" "$ENV_FILE" <<'PY'
 import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -70,14 +71,19 @@ from backend.app.config import ADMIN_NAME, USERS_FILE
 
 if not USERS_FILE.exists():
     USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    password = secrets.token_urlsafe(18)
     fd = os.open(USERS_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as output:
         output.write(
             '{\n  "users": [\n'
-            f'    {{ "name": "{ADMIN_NAME}", "password": "admin" }}\n'
+            f'    {{ "name": "{ADMIN_NAME}", "password": "{password}" }}\n'
             '  ]\n}\n'
         )
-    print(f"已生成账号文件 {USERS_FILE}（{ADMIN_NAME} / admin），请按需增改账号和密码。", file=sys.stderr)
+    print(
+        f"已生成账号文件 {USERS_FILE}（账号 {ADMIN_NAME}，初始密码 {password}）。"
+        "密码只显示这一次，请立即保存。",
+        file=sys.stderr,
+    )
 print(USERS_FILE)
 PY
 )"

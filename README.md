@@ -63,13 +63,13 @@ backend/.venv/bin/python -m uvicorn backend.app.main:app \
 
 ## 账号与登录
 
-账号和密码存在一个 JSON 文件里：登录时读取，注册时追加写回；也可以直接编辑这个文件：
+账号和密码存在一个 JSON 文件里：登录时读取，注册时追加写回；也可以直接编辑这个文件。下面只是字段格式示例，`<...>` 是必须替换的占位符，不要原样使用：
 
 ```json
 {
   "users": [
-    { "name": "admin", "password": "admin" },
-    { "name": "jing", "password": "admin" }
+    { "name": "admin", "password": "<随机强密码>" },
+    { "name": "jing", "password": "<随机强密码>" }
   ]
 }
 ```
@@ -78,7 +78,7 @@ backend/.venv/bin/python -m uvicorn backend.app.main:app \
 - 登录页可以注册新账号：名字唯一、密码至少 6 位；注册成功自动登录，并把名字和密码写进 `users.json`。管理员名（`ADMIN_NAME`，默认 `admin`）不能通过注册占用。
 - 加账号、改密码也可以直接编辑这个文件，**保存即生效，不用重启**；文件里的新名字第一次登录时自动建库内账号，角色为成员。
 - 名字等于 `ADMIN_NAME`（默认 `admin`）的账号是管理员，其余都是成员。数据库 `users` 表只保留 id、角色和停用状态，用来关联学习数据和签发会话，密码不再入库。
-- 密码是明文存放，文件权限和数据库一样需要自己保管（`data/` 已在 `.gitignore` 里）。注册接口是公开入口，放到公网前请用 HTTPS 并限制访问范围。
+- 密码是明文存放，务必把 `users.json` 权限设为 `600`、数据目录设为 `700`（Docker 部署命令已包含）；注册接口是公开入口，放到公网前请用 HTTPS 并限制访问范围。
 - 管理页「账号」面板只读，展示每个账号的角色和累计作答情况。
 
 ## 题库格式
@@ -186,18 +186,24 @@ sudo curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/docker/
 # 3. 按需编辑端口、EXAM_DEPLOY_DIR、上传上限等
 sudo nano .env
 
-# 4. 创建数据目录和账号文件
+# 4. 创建数据目录和账号文件（现场生成随机管理员密码）
 sudo mkdir -p data
-sudo tee data/users.json >/dev/null <<'EOF'
+ADMIN_PASSWORD="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-32)"
+sudo tee data/users.json >/dev/null <<EOF
 {
   "users": [
-    { "name": "admin", "password": "改成强密码" }
+    { "name": "admin", "password": "${ADMIN_PASSWORD}" }
   ]
 }
 EOF
+echo "管理员账号：admin"
+echo "管理员初始密码（只显示一次，请立即保存）：${ADMIN_PASSWORD}"
+unset ADMIN_PASSWORD
 
-# 5. 数据目录需要让容器内 UID 1000 可写
+# 5. 数据目录和账号文件权限（容器内 UID 1000 可写，其他用户不可读）
 sudo chown -R 1000:1000 data
+sudo chmod 700 data
+sudo chmod 600 data/users.json
 
 # 6. 拉取 GHCR 镜像并启动主应用 + 更新代理
 sudo docker compose pull
@@ -232,7 +238,7 @@ compose 会启动两个服务：
 
 更新或恢复前自动生成的数据库快照位于 `docker/data/backups/`，默认最多保留最近 10 份且不超过 30 天，但始终保留最新一份；可通过 `BACKUP_KEEP_COUNT`、`BACKUP_MAX_AGE_DAYS` 调整。页面左上角的版本标签会显示当前版本，并检查 GitHub 标签是否有新版本；`GITHUB_REPO` 可改检查目标，置空可关闭检查。检查不阻塞页面，GitHub 不可达时只在提示中显示失败，不影响刷题。
 
-**安全提示：** 不要把 `docker/data/`、`data/`、题库 JSON（`imports/`）和 `.env`/`docker/.env` 提交到仓库；公开仓库只包含代码与部署配置。
+**安全提示：** 不要使用示例或占位符密码，不要把 `docker/data/`、`data/`、题库 JSON（`imports/`）和 `.env`/`docker/.env` 提交到仓库；公开仓库只包含代码与部署配置。
 
 ## 独立可执行文件
 

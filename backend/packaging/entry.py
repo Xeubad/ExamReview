@@ -58,12 +58,18 @@ def ensure_accounts(users_file: Path) -> str | None:
     if users_file.exists():
         return None
     admin = os.getenv("ADMIN_NAME", "admin").strip() or "admin"
-    password = secrets.token_urlsafe(12)
-    users_file.write_text(
-        json.dumps({"users": [{"name": admin, "password": password}]}, ensure_ascii=False, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
+    password = secrets.token_urlsafe(18)
+    users_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(users_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {"users": [{"name": admin, "password": password}]},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
     return f"账号 {admin} · 密码 {password}"
 
 

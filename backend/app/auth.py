@@ -36,7 +36,7 @@ def load_accounts() -> dict[str, str]:
     except FileNotFoundError:
         raise RuntimeError(
             f"缺少账号文件 {USERS_FILE}，格式："
-            '{"users": [{"name": "admin", "password": "admin"}]}'
+            '{"users": [{"name": "admin", "password": "<随机强密码>"}]}'
         ) from None
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"账号文件 {USERS_FILE} 不是合法 JSON：{exc}") from None
