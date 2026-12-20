@@ -170,9 +170,37 @@ backend/.venv/bin/python scripts/import_bank.py --school-id 1 imports/*.json
 `ghcr.io/xeubad/examreview`（`main` 打 `latest`，`v*` 标签打版本号，另带 commit 标签）。
 项目只使用 GitHub 软件包（GHCR），不创建 GitHub Release。前端已在 Docker 多阶段构建中编译，VPS 不需要安装 Node 或提前执行 `npm run build`，也不需要克隆仓库。
 
-### 首次部署
+### 一键安装（推荐）
 
-服务器只需安装 Docker 和 Docker Compose v2。从空目录开始，在 VPS 上执行：
+在一台全新的 Linux VPS 上执行下面的命令即可，无需预先安装 Docker、Node，也不需要克隆仓库：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/scripts/install.sh -o /tmp/examreview-install.sh
+sudo bash /tmp/examreview-install.sh
+```
+
+脚本会依次完成：
+
+1. 检测系统；如果缺少 Docker 或 Docker Compose v2，使用 Docker 官方安装脚本安装并启动 Docker；
+2. 创建 `/opt/examreview/docker`，下载 `compose.yaml` 和 `.env`；
+3. 首次安装时生成 `admin` 账号和随机管理员密码，设置 `data/` 权限；重复运行脚本会保留已有账号、数据和 `.env`，不会重置密码；
+4. 如果 `EXAM_PORT`（默认 `8080`）被占用，自动寻找下一个空闲端口并写回 `.env`；启动过程中若端口再次冲突也会自动重试；
+5. 从 GHCR 拉取镜像，启动 `exam` 和 `updater`，等待健康检查通过；
+6. 在已启用的 `ufw` / `firewalld` 中自动放行端口（云厂商安全组仍需自行放行）。
+
+安装完成后脚本会打印访问地址以及 `admin` 的初始密码。**初始密码只显示一次，请立即保存**；如果已有 `data/users.json`，脚本会保留现有账号。
+
+可以通过环境变量自定义安装行为，例如：
+
+```bash
+sudo INSTALL_DIR=/opt/examreview EXAM_PORT=8080 EXAM_IMAGE_TAG=latest bash /tmp/examreview-install.sh
+```
+
+脚本需要 root 权限，目前面向 Linux（Debian/Ubuntu、RHEL/CentOS/Rocky/Fedora 等）。服务器无法访问 `get.docker.com` 或 GitHub 时，请先手动安装 Docker 与 Compose，再按下方手动部署步骤操作。
+
+### 手动部署（可选）
+
+如果不使用安装脚本，服务器只需安装 Docker 和 Docker Compose v2。从空目录开始，在 VPS 上执行：
 
 ```bash
 # 1. 创建部署目录，并进入目录

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.3] - 2026-12-20
+
+### Added
+- 新增 Linux/VPS 一键安装脚本 `scripts/install.sh`：自动安装 Docker Engine 与 Docker Compose v2、下载部署配置、生成随机管理员账号、配置数据目录权限、拉取 GHCR 镜像并启动 `exam` 与 `updater`，最后等待健康检查并打印访问地址。
+- 安装脚本自动处理端口冲突：启动前检测目标端口，被占用时顺延到下一个空闲端口并写回 `.env`；`docker compose up` 阶段如仍遇到端口竞争会自动重试。已部署环境重复运行脚本会保留已有 `.env`、数据和 `users.json`。
+- README 的 Docker 部署增加“一键安装（推荐）”章节，手动部署步骤保留为可选方式。
+
 ## [0.12.2] - 2026-12-20
 
 ### Fixed
