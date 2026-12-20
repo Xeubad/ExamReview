@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import Pagination from '../components/Pagination.vue'
 import QuestionList from '../components/QuestionList.vue'
@@ -11,12 +12,14 @@ import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
-const CARD_BATCH = 100
+const route = useRoute()
+const router = useRouter()
+const initialType = TYPE_LABELS[route.query.type] ? String(route.query.type) : ''
 
-const tab = ref('cards')
+const tab = ref(route.query.tab === 'list' ? 'list' : 'cards')
 
 /* ---------- 卡片流 ---------- */
-const cardType = ref('')
+const cardType = ref(initialType)
 const cards = ref([])
 const available = ref(0)
 const cardIndex = ref(0)
@@ -33,7 +36,7 @@ const progressPercent = computed(() =>
   cards.value.length ? Math.round(((cardIndex.value + 1) / cards.value.length) * 100) : 0,
 )
 const verdict = computed(() => {
-  if (!revealed.value || !card.value || card.value.type === 'qa' || !chosen.value.length) return null
+  if (!revealed.value || !card.value || !card.value.options.length || !chosen.value.length) return null
   return gradeAnswer(card.value, chosen.value)
 })
 const emptyTypeLabel = computed(() => TYPE_LABELS[cardType.value] || '全部题目')
@@ -53,7 +56,7 @@ async function loadCards() {
     const data = await api.quiz({
       ...store.scope,
       mode: 'random',
-      count: CARD_BATCH,
+      all_questions: true,
       ...(cardType.value ? { types: cardType.value } : {}),
     })
     if (version !== cardVersion) return
@@ -107,7 +110,7 @@ function onKey(event) {
 /* ---------- 查找 ---------- */
 const keyword = ref('')
 const appliedKeyword = ref('')
-const typeFilter = ref('')
+const typeFilter = ref(initialType)
 const items = ref([])
 const total = ref(0)
 const offset = ref(0)
@@ -121,10 +124,7 @@ let requestVersion = 0
 
 const types = [
   { value: '', label: '全部题型' },
-  { value: 'qa', label: '问答' },
-  { value: 'single', label: '单选' },
-  { value: 'multiple', label: '多选' },
-  { value: 'judgment', label: '判断' },
+  ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
 ]
 
 const busy = computed(() => loading.value)
@@ -193,8 +193,23 @@ function switchTab(next) {
   }
 }
 
-watch(cardType, () => loadCards())
-watch(typeFilter, () => load())
+function saveQuery() {
+  const query = {}
+  if (tab.value === 'list') query.tab = 'list'
+  const activeType = tab.value === 'list' ? typeFilter.value : cardType.value
+  if (activeType) query.type = activeType
+  router.replace({ query }).catch(() => {})
+}
+
+watch(cardType, () => {
+  if (tab.value === 'cards') saveQuery()
+  loadCards()
+})
+watch(typeFilter, () => {
+  if (tab.value === 'list') saveQuery()
+  load()
+})
+watch(tab, saveQuery)
 watch(
   () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
   () => {
@@ -209,7 +224,8 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onKey)
   if (!scopeReady.value) return
-  loadCards()
+  if (tab.value === 'list') load()
+  else loadCards()
 })
 
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
@@ -247,8 +263,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <p class="scope-caption">本范围共 {{ available }} 题，再来一批会重新随机抽。</p>
           <div class="quick-links">
             <button class="btn-primary" @click="loadCards">再来一批</button>
-            <router-link class="secondary-button" to="/quiz">去刷题</router-link>
-            <router-link class="secondary-button" to="/wrong">去错题本</router-link>
+            <router-link
+              class="secondary-button"
+              :to="{ path: '/quiz', query: cardType ? { types: cardType } : {} }"
+            >去刷题</router-link>
+            <router-link
+              class="secondary-button"
+              :to="{ path: '/wrong', query: cardType ? { type: cardType } : {} }"
+            >去错题本</router-link>
           </div>
         </template>
         <template v-else>
@@ -266,7 +288,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <article class="study-card">
           <div class="study-card-head">
             <span class="study-position">第 {{ cardIndex + 1 }} / {{ cards.length }} 题</span>
-            <span v-if="card.type !== 'qa'" class="type-chip">{{ TYPE_LABELS[card.type] }}</span>
+            <span class="type-chip">{{ TYPE_LABELS[card.type] }}</span>
           </div>
 
           <QuestionText class="study-stem" :text="card.stem" />
@@ -279,7 +301,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           />
 
           <div v-else-if="revealed" class="study-answer">
-            <strong>{{ card.type === 'qa' ? '答案' : '结果' }}</strong>
+            <strong>{{ !card.options.length ? '答案' : '结果' }}</strong>
             <p v-if="verdict !== null" class="study-verdict" :class="verdict ? 'text-correct' : 'text-wrong'">
               {{ verdict ? '答对了' : '答错了' }}
             </p>
@@ -290,6 +312,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               :model-value="chosen"
             />
             <QuestionText :text="card.answer" />
+            <QuestionText v-if="card.explanation" :text="card.explanation" />
           </div>
 
           <div v-if="!revealed && card.type === 'multiple'" class="study-actions">
@@ -300,7 +323,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
           <div class="study-nav">
             <button class="btn-text" :disabled="cardIndex === 0" @click="go(-1)">← 上一题</button>
-            <span class="study-hint">{{ card.type === 'qa' ? '空格看答案' : '点选项看结果' }} · ← → 翻题</span>
+            <span class="study-hint">{{ !card.options.length ? '空格看答案' : '点选项看结果' }} · ← → 翻题</span>
             <button class="btn-text" @click="go(1)">{{ cardIndex + 1 >= cards.length ? '过完这一批' : '下一题 →' }}</button>
           </div>
           <div v-if="!revealed" class="study-reveal">

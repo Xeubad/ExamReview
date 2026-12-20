@@ -48,10 +48,7 @@ const copyReady = computed(() =>
 
 const types = [
   { value: '', label: '全部题型' },
-  { value: 'qa', label: '问答' },
-  { value: 'single', label: '单选' },
-  { value: 'multiple', label: '多选' },
-  { value: 'judgment', label: '判断' },
+  ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
 ]
 
 let requestVersion = 0

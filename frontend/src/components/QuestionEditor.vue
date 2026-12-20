@@ -1,7 +1,7 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
 
-import { TYPE_LABELS } from '../lib/quiz.js'
+import { TYPE_LABELS, CHOICE_TYPES } from '../lib/quiz.js'
 
 const props = defineProps({
   question: { type: Object, default: null },
@@ -9,33 +9,35 @@ const props = defineProps({
 })
 const emit = defineEmits(['save', 'cancel'])
 
-const TYPES = ['qa', 'single', 'multiple', 'judgment']
+const TYPES = Object.keys(TYPE_LABELS)
 const LETTERS = 'ABCDEFGH'
 
 const form = reactive({
   type: 'qa',
   stem: '',
   answer: '',
+  explanation: '',
   options: [],
   answerIds: [],
 })
 const error = ref('')
 
-const isChoice = computed(() => form.type !== 'qa')
+const isChoice = computed(() => CHOICE_TYPES.includes(form.type))
 const canAddOption = computed(() => form.options.length < 8)
 
 function reset(source) {
   error.value = ''
   if (!source) {
-    Object.assign(form, { type: 'qa', stem: '', answer: '', options: [], answerIds: [] })
+    Object.assign(form, { type: 'qa', stem: '', answer: '', explanation: '', options: [], answerIds: [] })
     return
   }
   Object.assign(form, {
     type: source.type || 'qa',
     stem: source.stem || '',
-    answer: source.type === 'qa' ? source.answer || '' : '',
+    explanation: source.explanation || '',
+    answer: !CHOICE_TYPES.includes(source.type) ? source.answer || '' : '',
     options: (source.options || []).map((option) => ({ id: option.id, text: option.text })),
-    answerIds: source.type === 'qa' ? [] : [...(source.answer_ids || [])],
+    answerIds: !CHOICE_TYPES.includes(source.type) ? [] : [...(source.answer_ids || [])],
   })
 }
 
@@ -75,7 +77,7 @@ function changeType(type) {
       { id: 'A', text: '对' },
       { id: 'B', text: '错' },
     ]
-  } else if (type === 'qa') {
+  } else if (!CHOICE_TYPES.includes(type)) {
     form.options = []
   } else if (form.options.length < 2) {
     form.options = [
@@ -94,10 +96,10 @@ function submit() {
   }
   if (!isChoice.value) {
     if (!form.answer.trim()) {
-      error.value = '问答题必须填写答案'
+      error.value = '请填写参考答案'
       return
     }
-    emit('save', { stem, type: 'qa', answer: form.answer.trim() })
+    emit('save', { stem, type: form.type, explanation: form.explanation.trim(), answer: form.answer.trim() })
     return
   }
   const options = form.options
@@ -120,7 +122,7 @@ function submit() {
     error.value = '单选和判断题只能有一个正确答案'
     return
   }
-  emit('save', { stem, type: form.type, answer: '', options, answer_ids: form.answerIds })
+  emit('save', { stem, type: form.type, explanation: form.explanation.trim(), answer: '', options, answer_ids: form.answerIds })
 }
 </script>
 
@@ -176,6 +178,10 @@ function submit() {
       <textarea v-model="form.answer" rows="3" placeholder="背题时显示的内容" />
     </label>
 
+    <label class="field">
+      <span>解析与来源（选填）</span>
+      <textarea v-model="form.explanation" rows="3" />
+    </label>
     <p v-if="error" class="message error" role="alert">{{ error }}</p>
     <div class="form-actions">
       <button class="search-button" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>

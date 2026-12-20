@@ -49,6 +49,7 @@ function toggle(id) {
             :model-value="[]"
           />
           <QuestionText :text="question.answer" :query="query" />
+          <QuestionText v-if="question.explanation" :text="question.explanation" />
         </div>
       </div>
     </article>

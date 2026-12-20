@@ -5,6 +5,8 @@ export const TYPE_LABELS = {
   single: '单选',
   multiple: '多选',
   judgment: '判断',
+  fill: '填空',
+  code: '编程与操作',
 }
 
 export const CHOICE_TYPES = ['single', 'multiple', 'judgment']

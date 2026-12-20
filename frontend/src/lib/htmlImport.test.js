@@ -101,6 +101,15 @@ test('答案后的多行解析不串入题目或选项', () => {
   const { rows } = parseQuizText('1. 单选题\nA. 是\nB. 否\n答案：A\n解析：第一行\n这是解释的后续行')
   assert.equal(rows[0].options[1].text, '否')
   assert.deepEqual(rows[0].answer_ids, ['A'])
+  assert.equal(rows[0].explanation, '第一行\n这是解释的后续行')
+})
+
+test('程序填空和编程题保留题型与参考答案', () => {
+  const { rows } = parseQuizText('1. 【程序填空题】关键字 ____\n答案：go\n2. 【编程题】输出数字\n答案：fmt.Println(42)')
+  assert.deepEqual(rows, [
+    { type: 'fill', stem: '关键字 ____', answer: 'go' },
+    { type: 'code', stem: '输出数字', answer: 'fmt.Println(42)' },
+  ])
 })
 
 test('stripCodeFence 剥离整段 JSON 围栏', () => {

@@ -1,5 +1,6 @@
 services:
   exam:
+    image: ${EXAM_IMAGE:-ghcr.io/xeubad/examreview}:${EXAM_IMAGE_TAG:-latest}
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -8,7 +9,7 @@ services:
     container_name: exam-review
     restart: unless-stopped
     ports:
-      - "8080:8000"
+      - "${EXAM_PORT:-8080}:8000"
     volumes:
       - ./data:/app/data
     environment:
@@ -16,5 +17,10 @@ services:
       - UPLOAD_MAX_MB=${UPLOAD_MAX_MB:-10}
       - SEARCH_LIMIT=${SEARCH_LIMIT:-50}
       - SEED_DEFAULT_TAXONOMY=${SEED_DEFAULT_TAXONOMY:-0}
+      - BACKUP_KEEP_COUNT=${BACKUP_KEEP_COUNT:-10}
+      - BACKUP_MAX_AGE_DAYS=${BACKUP_MAX_AGE_DAYS:-30}
+      - GITHUB_REPO=${GITHUB_REPO:-Xeubad/ExamReview}
+      - UPDATE_CHECK_TTL_SECONDS=${UPDATE_CHECK_TTL_SECONDS:-600}
+      - UPDATE_CHECK_TIMEOUT_SECONDS=${UPDATE_CHECK_TIMEOUT_SECONDS:-5}
 
   # HTTPS 交给外部反向代理（Nginx / 云 SLB），本 compose 不含 Caddy。

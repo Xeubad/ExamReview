@@ -24,7 +24,8 @@ import zipfile
 
 from openpyxl import load_workbook
 
-from .questions import QuestionError, check_scope, insert_question, normalize_question
+from ..db import transaction
+from .questions import CHOICE_TYPES, QuestionError, check_scope, insert_question, normalize_question
 
 MAX_IMPORT_ROWS = 20000
 MAX_SKIPPED_ITEMS = 50
@@ -53,6 +54,8 @@ _TYPE_ALIASES = {
     "single": "single", "单选": "single", "单选题": "single", "单项选择": "single",
     "multiple": "multiple", "多选": "multiple", "多选题": "multiple", "多项选择": "multiple",
     "judgment": "judgment", "judge": "judgment", "判断": "judgment", "判断题": "judgment",
+    "fill": "fill", "填空": "fill", "填空题": "fill", "程序填空": "fill",
+    "code": "code", "编程": "code", "编程题": "code", "改错题": "code", "操作题": "code",
     "qa": "qa", "问答": "qa", "问答题": "qa", "简答": "qa", "简答题": "qa",
 }
 
@@ -281,12 +284,13 @@ def coerce_row(mapping: dict) -> dict:
         # 标明选择题但既没选项也没内联选项：保留题干和答案，按问答导入
         qtype = "qa"
         answer_ids = None
-    if qtype != "qa" and not answer_ids:
+    if qtype in CHOICE_TYPES and not answer_ids:
         # 答案列可能写文本（"传输层"、"正确"）而非 id，统一映射到选项 id
         answer_ids = _answer_to_ids(answer_text, options, qtype)
     row = normalize_question(
         stem=stem,
         answer=answer_text,
+        explanation=_first(mapping, "explanation", "解析") or "",
         type=qtype,
         options=options or None,
         answer_ids=answer_ids or None,
@@ -421,7 +425,7 @@ def import_rows(
         normalized.append(row if "stem_hash" in row else coerce_row(row))
     imported = skipped = 0
     skipped_items: list[dict] = []
-    try:
+    with transaction(conn):
         for index, row in enumerate(normalized, 1):
             qid = insert_question(conn, row, subject_id, term_id, phase_id)
             if qid is None:
@@ -435,10 +439,6 @@ def import_rows(
                 )
             else:
                 imported += 1
-    except sqlite3.IntegrityError:
-        conn.rollback()
-        raise
-    conn.commit()
     return imported, skipped, skipped_items
 
 
@@ -485,7 +485,7 @@ def import_rows_school(
     imported = skipped = created = 0
     skipped_items: list[dict] = []
     scopes: dict[tuple[str, str, str], tuple[int, int, int]] = {}
-    try:
+    with transaction(conn):
         for index, (row, key) in enumerate(normalized, 1):
             if key not in scopes:
                 subject_id, made_subject = _ensure_node(conn, "subjects", "school_id", school_id, key[0])
@@ -506,8 +506,4 @@ def import_rows_school(
                 )
             else:
                 imported += 1
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return imported, skipped, skipped_items, created

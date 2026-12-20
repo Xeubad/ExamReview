@@ -7,10 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ..auth import require_admin, require_user
 from ..config import SEARCH_LIMIT
-from ..db import ensure_default_school, get_db
+from ..db import ensure_default_school, get_db, transaction
 from ..schemas import CopyQuestionsIn, QuestionIn, RenameIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
+    CHOICE_TYPES,
     QUESTION_TYPES,
     QuestionError,
     attach_progress,
@@ -60,38 +61,38 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
         if not name:
             raise HTTPException(status_code=400, detail="名称不能为空")
         table = {"school": "schools", "subject": "subjects", "term": "terms", "phase": "phases"}[body.kind]
-        if body.kind == "school":
-            conn.execute(
-                "INSERT INTO schools(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,)
-            )
-            row = conn.execute("SELECT id FROM schools WHERE name=?", (name,)).fetchone()
-        elif body.kind == "subject":
-            school_id = body.parent_id or ensure_default_school(conn)
-            if body.parent_id and not conn.execute(
-                "SELECT 1 FROM schools WHERE id=?", (body.parent_id,)
-            ).fetchone():
-                raise HTTPException(status_code=404, detail="上级分类不存在")
-            conn.execute(
-                "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
-                " ON CONFLICT(school_id, name) DO NOTHING",
-                (school_id, name),
-            )
-            row = conn.execute(
-                "SELECT id FROM subjects WHERE school_id=? AND name=?", (school_id, name)
-            ).fetchone()
-        else:
-            parent_table, parent_column = {"term": ("subjects", "subject_id"), "phase": ("terms", "term_id")}[body.kind]
-            if not conn.execute(f"SELECT 1 FROM {parent_table} WHERE id=?", (body.parent_id,)).fetchone():
-                raise HTTPException(status_code=404, detail="上级分类不存在")
-            conn.execute(f"INSERT INTO {table}({parent_column},name) VALUES (?,?) ON CONFLICT({parent_column},name) DO NOTHING", (body.parent_id, name))
-            row = conn.execute(f"SELECT id FROM {table} WHERE {parent_column}=? AND name=?", (body.parent_id, name)).fetchone()
-        conn.commit()
+        with transaction(conn):
+            if body.kind == "school":
+                conn.execute(
+                    "INSERT INTO schools(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,)
+                )
+                row = conn.execute("SELECT id FROM schools WHERE name=?", (name,)).fetchone()
+            elif body.kind == "subject":
+                school_id = body.parent_id or ensure_default_school(conn)
+                if body.parent_id and not conn.execute(
+                    "SELECT 1 FROM schools WHERE id=?", (body.parent_id,)
+                ).fetchone():
+                    raise HTTPException(status_code=404, detail="上级分类不存在")
+                conn.execute(
+                    "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
+                    " ON CONFLICT(school_id, name) DO NOTHING",
+                    (school_id, name),
+                )
+                row = conn.execute(
+                    "SELECT id FROM subjects WHERE school_id=? AND name=?", (school_id, name)
+                ).fetchone()
+            else:
+                parent_table, parent_column = {"term": ("subjects", "subject_id"), "phase": ("terms", "term_id")}[body.kind]
+                if not conn.execute(f"SELECT 1 FROM {parent_table} WHERE id=?", (body.parent_id,)).fetchone():
+                    raise HTTPException(status_code=404, detail="上级分类不存在")
+                conn.execute(f"INSERT INTO {table}({parent_column},name) VALUES (?,?) ON CONFLICT({parent_column},name) DO NOTHING", (body.parent_id, name))
+                row = conn.execute(f"SELECT id FROM {table} WHERE {parent_column}=? AND name=?", (body.parent_id, name)).fetchone()
         return {"id": row[0], "kind": body.kind, "name": name}
     school = (body.school or "").strip()
     subject, term, phase = (body.subject.strip(), body.term.strip(), body.phase.strip())
     if not all((subject, term, phase)):
         raise HTTPException(status_code=400, detail="科目、学期和阶段不能为空")
-    try:
+    with transaction(conn):
         if school:
             conn.execute(
                 "INSERT INTO schools(name) VALUES (?) ON CONFLICT(name) DO NOTHING", (school,)
@@ -111,10 +112,6 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
         tid = conn.execute("SELECT id FROM terms WHERE subject_id = ? AND name = ?", (sid, term)).fetchone()[0]
         conn.execute("INSERT INTO phases(term_id, name) VALUES (?, ?) ON CONFLICT(term_id, name) DO NOTHING", (tid, phase))
         pid = conn.execute("SELECT id FROM phases WHERE term_id = ? AND name = ?", (tid, phase)).fetchone()[0]
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return {"subject_id": sid, "term_id": tid, "phase_id": pid}
 
 
@@ -130,8 +127,8 @@ def rename_school(school_id: int, body: RenameIn, conn=Depends(get_db)):
         "SELECT 1 FROM schools WHERE name = ? AND id != ?", (name, school_id)
     ).fetchone():
         raise HTTPException(status_code=409, detail="学校名已存在")
-    conn.execute("UPDATE schools SET name = ? WHERE id = ?", (name, school_id))
-    conn.commit()
+    with transaction(conn):
+        conn.execute("UPDATE schools SET name = ? WHERE id = ?", (name, school_id))
     return {"id": school_id, "name": name}
 
 
@@ -166,8 +163,8 @@ def rename_taxonomy(kind: str, item_id: int, body: RenameIn, conn=Depends(get_db
         ).fetchone()
     if duplicate:
         raise HTTPException(status_code=409, detail="名称已存在")
-    conn.execute(f"UPDATE {table} SET name = ? WHERE id = ?", (name, item_id))
-    conn.commit()
+    with transaction(conn):
+        conn.execute(f"UPDATE {table} SET name = ? WHERE id = ?", (name, item_id))
     return {"id": item_id, "name": name}
 
 
@@ -194,7 +191,7 @@ def delete_taxonomy(kind: str, item_id: int, force: bool = False, conn=Depends(g
             status_code=409,
             detail=f"该分类下还有 {count} 道题目，确认删除请传入 force=true",
         )
-    try:
+    with transaction(conn):
         if kind == "schools":
             conn.execute(
                 "DELETE FROM questions WHERE subject_id IN"
@@ -204,10 +201,6 @@ def delete_taxonomy(kind: str, item_id: int, force: bool = False, conn=Depends(g
         else:
             conn.execute(f"DELETE FROM questions WHERE {column} = ?", (item_id,))
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return {"deleted_questions": count}
 
 
@@ -267,18 +260,17 @@ def add_question(
             type=body.type,
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
+            explanation=body.explanation,
         )
     except QuestionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
-        check_scope(conn, subject_id, term_id, phase_id)
-        qid = insert_question(conn, normalized, subject_id, term_id, phase_id)
-        conn.commit()
+        with transaction(conn):
+            check_scope(conn, subject_id, term_id, phase_id)
+            qid = insert_question(conn, normalized, subject_id, term_id, phase_id)
     except ValueError as exc:
-        conn.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:
-        conn.rollback()
         raise HTTPException(status_code=409, detail="题干已存在（去重命中）") from exc
     if qid is None:
         raise HTTPException(status_code=409, detail="题干已存在（去重命中）")
@@ -305,29 +297,34 @@ def copy_questions(body: CopyQuestionsIn, conn=Depends(get_db)):
     if missing:
         preview = "、".join(str(qid) for qid in missing[:5])
         raise HTTPException(status_code=404, detail=f"题目不存在：{preview}")
+    normalized_rows = []
+    for qid in ids:
+        row = rows[qid]
+        normalized_rows.append(
+            normalize_question(
+                stem=row["stem"],
+                answer=row["answer"],
+                type=row["type"],
+                options=json.loads(row["options"]) if row["options"] else None,
+                explanation=row["explanation"],
+                answer_ids=json.loads(row["answer_ids"]) if row["answer_ids"] else None,
+            )
+        )
     copied = 0
     skipped_items: list[dict] = []
-    for index, qid in enumerate(ids, start=1):
-        row = rows[qid]
-        normalized = normalize_question(
-            stem=row["stem"],
-            answer=row["answer"],
-            type=row["type"],
-            options=json.loads(row["options"]) if row["options"] else None,
-            answer_ids=json.loads(row["answer_ids"]) if row["answer_ids"] else None,
-        )
-        new_id = insert_question(conn, normalized, body.subject_id, body.term_id, body.phase_id)
-        if new_id is None:
-            skipped_items.append(
-                {
-                    "index": index,
-                    "stem": normalized["stem"][:SKIPPED_STEM_PREVIEW],
-                    "reason": DUPLICATE_REASON,
-                }
-            )
-        else:
-            copied += 1
-    conn.commit()
+    with transaction(conn):
+        for index, normalized in enumerate(normalized_rows, start=1):
+            new_id = insert_question(conn, normalized, body.subject_id, body.term_id, body.phase_id)
+            if new_id is None:
+                skipped_items.append(
+                    {
+                        "index": index,
+                        "stem": normalized["stem"][:SKIPPED_STEM_PREVIEW],
+                        "reason": DUPLICATE_REASON,
+                    }
+                )
+            else:
+                copied += 1
     return {
         "copied": copied,
         "skipped": len(ids) - copied,
@@ -347,27 +344,28 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
             type=body.type,
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
+            explanation=body.explanation,
         )
         from ..services.importer import stem_hash
 
-        conn.execute(
-            "UPDATE questions SET stem = ?, answer = ?, type = ?, options = ?,"
-            " answer_ids = ?, stem_hash = ?, revision = lower(hex(randomblob(16))) WHERE id = ?",
-            (
-                normalized["stem"],
-                normalized["answer"],
-                normalized["type"],
-                normalized["options"],
-                normalized["answer_ids"],
-                stem_hash(normalized["stem"]),
-                question_id,
-            ),
-        )
-        conn.commit()
+        with transaction(conn):
+            conn.execute(
+                "UPDATE questions SET stem = ?, answer = ?, type = ?, options = ?,"
+                " answer_ids = ?, explanation = ?, stem_hash = ?, revision = lower(hex(randomblob(16))) WHERE id = ?",
+                (
+                    normalized["stem"],
+                    normalized["answer"],
+                    normalized["type"],
+                    normalized["options"],
+                    normalized["answer_ids"],
+                    normalized["explanation"],
+                    stem_hash(normalized["stem"]),
+                    question_id,
+                ),
+            )
     except QuestionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:
-        conn.rollback()
         raise HTTPException(status_code=409, detail="题干已存在（去重命中）") from exc
     row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
     return serialize_question(row)
@@ -387,7 +385,7 @@ def clear_questions(
         raise HTTPException(status_code=400, detail=str(exc))
     if not force:
         raise HTTPException(status_code=409, detail="清空当前范围需要确认 force=true")
-    with conn:
+    with transaction(conn):
         cursor = conn.execute(
             "DELETE FROM questions WHERE subject_id=? AND term_id=? AND phase_id=?",
             (subject_id, term_id, phase_id),
@@ -397,10 +395,10 @@ def clear_questions(
 
 @router.delete("/questions/{question_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_question(question_id: int, conn=Depends(get_db)):
-    cur = conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
-    conn.commit()
-    if cur.rowcount == 0:
-        raise HTTPException(status_code=404, detail="题目不存在")
+    with transaction(conn):
+        cur = conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="题目不存在")
     return None
 
 
@@ -422,6 +420,7 @@ def quiz(
     phase_id: int = Query(...),
     types: str = Query(",".join(QUESTION_TYPES), description="逗号分隔的题型"),
     count: int = Query(20, ge=1, le=200),
+    all_questions: bool = Query(False),
     mode: str = Query("random", description=" / ".join(QUIZ_MODES)),
     question_ids: str = Query("", max_length=4000, description="指定题目 id，逗号分隔；用于重刷本轮错题"),
     user=Depends(require_user),
@@ -454,7 +453,7 @@ def quiz(
         if mode in _MODE_CONDITIONS:
             sql += " AND " + _MODE_CONDITIONS[mode](user["id"])
         order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
-        limit, limit_params = " LIMIT ?", [count]
+        limit, limit_params = ("", []) if all_questions else (" LIMIT ?", [count])
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
     rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params), user["id"])
     return {
@@ -468,7 +467,9 @@ def quiz(
 def _export_row(row) -> dict:
     data = serialize_question(row)
     item = {"stem": data["stem"], "answer": data["answer"], "type": data["type"]}
-    if data["type"] != "qa":
+    if data["explanation"]:
+        item["explanation"] = data["explanation"]
+    if data["type"] in CHOICE_TYPES:
         item["options"] = data["options"]
         item["answer_ids"] = data["answer_ids"]
     item["school"] = data.get("school_name")

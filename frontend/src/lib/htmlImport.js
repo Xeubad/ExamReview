@@ -1,3 +1,5 @@
+import { CHOICE_TYPES } from './quiz.js'
+
 /** 把纯文本或网页里复制的题目解析成导入行，纯函数，node --test 可直接测试。 */
 
 const ENTITIES = {
@@ -27,7 +29,7 @@ const ANSWER_LINE = /^(?:正确|参考)?答案\s*[:：]?\s*(.+)$/
 const EXPLAIN_LINE = /^(解析|分析)\s*[:：]/
 const MULTIPLE_MARK = /[【\[(（]\s*(多选|多选题|多项选择)\s*[】\])）]/
 const JUDGMENT_MARK = /[【\[(（]\s*判断(题)?\s*[】\])）]/
-const TYPE_MARK = /[【\[(（]\s*(单选|单选题|多选|多选题|多项选择|判断|判断题|问答|简答)\s*[】\])）]/g
+const TYPE_MARK = /[【\[(（]\s*(单选|多选|多项选择|判断|问答|简答|填空|程序填空|编程|操作|程序改错|编程与操作)题?\s*[】\])）]/g
 const FENCE_LINE = /^```/
 
 /** 剥离整段包裹的 Markdown 代码围栏；AI 常把 JSON 放在 ```json 里。 */
@@ -49,6 +51,8 @@ function cleanMarkdownLine(line) {
 }
 
 function detectType(stem, options, answerIds) {
+  if (/[【\[(（]\s*(程序)?填空题?\s*[】\])）]/.test(stem)) return 'fill'
+  if (/[【\[(（]\s*(编程|操作|程序改错|编程与操作)题?\s*[】\])）]/.test(stem)) return 'code'
   const hasChoice = Boolean(options && options.length)
   if (JUDGMENT_MARK.test(stem)) return 'judgment'
   if (MULTIPLE_MARK.test(stem)) return 'multiple'
@@ -117,14 +121,18 @@ export function parseQuizText(input) {
       current.options,
       parseAnswerIds(current.answerText, current.options),
     )
-    const options = type === 'qa' ? [] : type === 'judgment' && !current.options.length ? [{ id: 'A', text: '对' }, { id: 'B', text: '错' }] : current.options
-    const answerIds = type === 'qa' ? [] : parseAnswerIds(current.answerText, options)
+    const isChoice = CHOICE_TYPES.includes(type)
+    const options = type === 'judgment' && !current.options.length
+      ? [{ id: 'A', text: '对' }, { id: 'B', text: '错' }]
+      : current.options
+    const answerIds = isChoice ? parseAnswerIds(current.answerText, options) : []
     const row = { stem: stem.replace(TYPE_MARK, '').trim(), type }
-    if (options.length) {
+    if (isChoice && options.length) {
       row.options = options
       row.answer_ids = answerIds
     }
-    if (type === 'qa') row.answer = (current.answerText || '').trim()
+    if (!isChoice) row.answer = (current.answerText || '').trim()
+    if (current.explanation) row.explanation = current.explanation.trim()
     rows.push(row)
     current = null
   }
@@ -135,14 +143,21 @@ export function parseQuizText(input) {
     if (isFence) inFence = !inFence
     const line = isFence || inFence ? trimmed : cleanMarkdownLine(trimmed)
     if (!line && !inFence) continue
-    if (EXPLAIN_LINE.test(line)) { if (current) current.explaining = true; continue }
-    const question = line.match(QUESTION_LINE)
+    const question = !inFence && line.match(QUESTION_LINE)
     if (question) {
       finish()
       current = { stem: question[2] || '', options: [], answerText: '' }
       continue
     }
-    if (!current || current.explaining) continue
+    if (!current) continue
+    if (!inFence && EXPLAIN_LINE.test(line)) {
+      current.explanation = line.replace(EXPLAIN_LINE, '').trim()
+      continue
+    }
+    if (current.explanation !== undefined) {
+      current.explanation += `\n${line}`
+      continue
+    }
     const answer = line.match(ANSWER_LINE)
     if (answer) {
       current.answerText = answer[1]
@@ -167,7 +182,7 @@ export function parseQuizText(input) {
   finish()
 
   const valid = rows.filter((row) => {
-    if (row.type === 'qa') return Boolean(row.answer)
+    if (!CHOICE_TYPES.includes(row.type)) return Boolean(row.answer)
     return row.options.length >= 2 && row.answer_ids.length > 0
   })
   return { rows: valid, skipped: rows.length - valid.length + skipped.length }

@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-QuestionType = Literal["qa", "single", "multiple", "judgment"]
+QuestionType = Literal["qa", "single", "multiple", "judgment", "fill", "code"]
 
 
 class OptionIn(BaseModel):
@@ -15,9 +15,10 @@ class OptionIn(BaseModel):
 class QuestionIn(BaseModel):
     stem: str = Field(min_length=1, max_length=5000, description="题目原文")
     answer: str = Field(default="", max_length=5000, description="答案原文；选择题可留空由服务端派生")
-    type: QuestionType = Field(default="qa", description="qa / single / multiple / judgment")
+    type: QuestionType = Field(default="qa", description="qa / single / multiple / judgment / fill / code")
     options: list[OptionIn] | None = None
     answer_ids: list[str] | None = None
+    explanation: str = ""
 
 
 class QuestionOut(BaseModel):

@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import Pagination from '../components/Pagination.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
@@ -10,17 +11,26 @@ import { TYPE_LABELS, answerText } from '../lib/quiz.js'
 import { currentPhase, currentSubject, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
+const route = useRoute()
+const router = useRouter()
 const items = ref([])
 const total = ref(0)
 const offset = ref(0)
-const type = ref('')
-const mastered = ref(false)
+const type = ref(TYPE_LABELS[route.query.type] ? String(route.query.type) : '')
+const mastered = ref(route.query.mastered === '1')
 const summary = ref(null)
 const error = ref('')
 const loading = ref(false)
 const busyId = ref(null)
 
 let requestVersion = 0
+
+function saveQuery() {
+  const query = {}
+  if (type.value) query.type = type.value
+  if (mastered.value) query.mastered = '1'
+  router.replace({ query }).catch(() => {})
+}
 
 async function load(reset = true) {
   const version = ++requestVersion
@@ -67,7 +77,10 @@ async function master(id) {
   }
 }
 
-watch([type, mastered], () => load())
+watch([type, mastered], () => {
+  saveQuery()
+  load()
+})
 watch(
   () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
   () => load(),
@@ -99,11 +112,20 @@ onMounted(() => load())
             <option value="">全部题型</option>
             <option v-for="(label, value) in TYPE_LABELS" :key="value" :value="value">{{ label }}</option>
           </select>
-          <router-link class="secondary-button" to="/quiz?mode=wrong">开始错题练习</router-link>
+          <router-link
+            v-if="!mastered"
+            class="secondary-button"
+            :to="{ path: '/quiz', query: { mode: 'wrong', ...(type ? { types: type } : {}) } }"
+          >
+            开始错题练习
+          </router-link>
         </div>
       </div>
 
-      <p v-if="error" class="message error" role="alert">{{ error }}</p>
+      <div v-if="error" class="message error" role="alert">
+        <p>{{ error }}</p>
+        <button class="secondary-button" @click="load(false)">重试</button>
+      </div>
       <p v-else-if="loading" class="state-message">正在加载错题…</p>
       <p v-else-if="!items.length" class="state-message">当前范围没有{{ mastered ? '已掌握的题目' : '待复习的错题' }}。可以前往刷题页开始练习。</p>
 
@@ -128,6 +150,7 @@ onMounted(() => load())
           <div class="answer">
             <span class="answer-label">答案</span>
             <QuestionText :text="item.answer" />
+            <QuestionText v-if="item.explanation" :text="item.explanation" />
           </div>
           <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}；正确答案：{{ answerText(item) }}</p>
         </article>

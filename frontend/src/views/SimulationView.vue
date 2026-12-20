@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { store, scopeReady, notify } from '../store.js'
 import ScopePicker from '../components/ScopePicker.vue'
@@ -10,10 +11,25 @@ import { TYPE_LABELS, formatDuration } from '../lib/quiz.js'
 import { createDraft, restoreDraft, submissionPayload } from '../lib/simulation.js'
 
 const DRAFT_KEY = 'exam-simulation-draft'
+const ALL_TYPES = ['single', 'multiple', 'judgment']
+const COUNTS = [10, 20, 30, 50, 100]
+const MINUTES = [1, 10, 20, 30, 60, 90, 120]
+const route = useRoute()
+const router = useRouter()
+
+function queryTypes() {
+  if (!('types' in route.query)) return [...ALL_TYPES]
+  return String(route.query.types || '').split(',').filter((value) => ALL_TYPES.includes(value))
+}
+function queryNumber(raw, options, fallback) {
+  const value = Number(raw)
+  return options.includes(value) ? value : fallback
+}
+
 const phase = ref('setup')
-const count = ref(20)
-const minutes = ref(20)
-const types = ref(['single', 'multiple', 'judgment'])
+const count = ref(queryNumber(route.query.count, COUNTS, 20))
+const minutes = ref(queryNumber(route.query.minutes, MINUTES, 20))
+const types = ref(queryTypes())
 const draft = ref(null)
 const remaining = ref(0)
 const busy = ref(false)
@@ -22,11 +38,33 @@ const submitted = ref(null)
 const history = ref([])
 const historyTotal = ref(0)
 const historyOffset = ref(0)
+const historyLoading = ref(false)
+const historyError = ref('')
 let timer
 let alive = true
 const current = computed(() => draft.value?.questions[draft.value.index])
 const selected = computed(() => draft.value?.answers[current.value?.id] || [])
 const answered = computed(() => draft.value ? Object.values(draft.value.answers).filter((a) => a.length).length : 0)
+const draftScopeLabel = computed(() => {
+  const scope = draft.value?.scope
+  if (!scope) return ''
+  const school = store.taxonomy.schools.find((item) => item.id === scope.school_id)
+  const subject = store.taxonomy.subjects.find((item) => item.id === scope.subject_id)
+  const term = store.taxonomy.terms.find((item) => item.id === scope.term_id)
+  const phaseItem = store.taxonomy.phases.find((item) => item.id === scope.phase_id)
+  return [school?.name, subject?.name, term?.name, phaseItem?.name].filter(Boolean).join(' · ') || '开考时的题库范围'
+})
+
+function saveQuery() {
+  const query = {}
+  if (count.value !== 20) query.count = String(count.value)
+  if (minutes.value !== 20) query.minutes = String(minutes.value)
+  if (types.value.length !== ALL_TYPES.length) query.types = types.value.join(',')
+  router.replace({ query }).catch(() => {})
+}
+watch([count, minutes, () => types.value.join(',')], () => {
+  if (phase.value === 'setup') saveQuery()
+})
 
 function persist() {
   try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft.value)) }
@@ -89,12 +127,14 @@ function discard() {
   clearInterval(timer); localStorage.removeItem(DRAFT_KEY); draft.value = null; phase.value = 'setup'; error.value = ''
 }
 async function loadHistory() {
+  historyLoading.value = true; historyError.value = ''
   try {
     const response = await api.simulations({ limit: 10, offset: historyOffset.value })
     if (!alive) return
     if (!response.items.length && historyOffset.value) { historyOffset.value = Math.max(0, historyOffset.value - 10); return loadHistory() }
     history.value = response.items; historyTotal.value = response.total
-  } catch (e) { if (alive) notify(`成绩列表加载失败：${e.message}`) }
+  } catch (e) { if (alive) historyError.value = `成绩列表加载失败：${e.message}` }
+  finally { if (alive) historyLoading.value = false }
 }
 async function openHistory(id) {
   if (phase.value === 'running' || busy.value) return
@@ -135,7 +175,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
 <template>
   <section v-if="phase === 'setup'">
     <ScopePicker />
-    <div class="panel setup-panel"><p class="eyebrow">MOCK EXAM</p><h1>模拟测试</h1><p class="muted">随机抽取客观题，交卷后统一查看答案。问答题请在刷题页自评练习。</p>
+    <div class="panel setup-panel"><p class="eyebrow">MOCK EXAM</p><h1>模拟测试</h1><p class="muted">随机抽取客观题，交卷后统一查看答案。填空、问答及编程与操作题可在刷题页自评。</p>
       <div class="setup-grid"><label class="field">题量<select v-model.number="count"><option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label><label class="field">限时<select v-model.number="minutes"><option v-for="n in [1, 10, 20, 30, 60, 90, 120]" :key="n" :value="n">{{ n }} 分钟</option></select></label><fieldset class="field field-wide"><legend>题型</legend><div class="pick-row"><label v-for="type in ['single', 'multiple', 'judgment']" :key="type" class="pick"><input v-model="types" type="checkbox" :value="type">{{ TYPE_LABELS[type] }}</label></div></fieldset></div>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p><button class="btn-primary" :disabled="busy || !scopeReady || !types.length" @click="start">{{ busy ? '正在抽题…' : '开始模拟测试' }}</button>
     </div>
@@ -143,6 +183,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
   <section v-else-if="phase === 'running' && current" class="panel quiz-panel">
     <div class="quiz-head"><span class="eyebrow">第 {{ draft.index + 1 }} / {{ draft.questions.length }} 题</span><strong class="timer" :class="{ urgent: remaining <= 60 }" role="timer">{{ formatDuration(remaining) }}</strong></div>
     <p class="muted">已答 {{ answered }} / {{ draft.questions.length }} · 刷新页面可继续本场考试</p>
+    <p class="muted">本场范围：{{ draftScopeLabel }}（以开考时为准）</p>
     <nav class="answer-sheet" aria-label="考试答题卡"><button v-for="(q, i) in draft.questions" :key="q.id" :disabled="busy" :class="{ current: i === draft.index, answered: draft.answers[q.id]?.length }" :aria-label="`第 ${i + 1} 题，${draft.answers[q.id]?.length ? '已答' : '未答'}`" :aria-current="i === draft.index ? 'step' : undefined" @click="go(i)">{{ i + 1 }}</button></nav>
     <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span><QuestionText class="quiz-stem" :text="current.stem" />
     <QuestionOptions :question="current" :model-value="selected" :disabled="busy || !remaining" @update:model-value="choose" />
@@ -151,9 +192,10 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
   </section>
   <section v-else-if="submitted" class="panel result-panel"><p class="eyebrow">EXAM RESULT</p><h1>模拟测试成绩</h1>
     <div class="score-grid"><div><strong>{{ submitted.score }}</strong><span>得分 / 100</span></div><div><strong>{{ submitted.correct_count }} / {{ submitted.total }}</strong><span>答对题数</span></div><div><strong>{{ submitted.total - submitted.correct_count }}</strong><span>答错（含未答）</span></div><div><strong>{{ formatDuration(submitted.duration_seconds) }}</strong><span>用时</span></div></div>
-    <div class="quiz-actions"><button class="btn-primary" :disabled="busy" @click="phase = 'setup'; error = ''">再考一次</button></div>
+    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+    <div class="quiz-actions"><button class="btn-primary" :disabled="busy" @click="phase = 'setup'; error = ''">再考一次</button><RouterLink class="button-link" to="/wrong">去错题本</RouterLink><RouterLink class="button-link" to="/">去背题</RouterLink></div>
     <div class="review-list"><h2>逐题回顾</h2><article v-for="(q, i) in submitted.items" :key="i" class="review-item"><div class="review-item-head"><span class="type-chip">{{ i + 1 }} · {{ TYPE_LABELS[q.type] }}</span><span :class="q.is_correct ? 'text-correct' : 'text-wrong'">{{ q.is_correct ? '答对' : q.answer_ids_given.length ? '答错' : '未答' }}</span></div><QuestionText :text="q.stem" /><QuestionOptions :question="q" :model-value="q.answer_ids_given" mode="review" /></article></div>
   </section>
-  <section class="panel history-panel"><div class="section-heading"><h2>历史成绩</h2><span class="muted">{{ historyTotal }} 次测试</span></div><p v-if="phase === 'running'" class="muted">交卷或放弃当前考试后，可查看、删除历史成绩。</p><p v-if="!history.length" class="muted">完成首次模拟测试后，这里会保存成绩与逐题快照。</p><ul v-else class="history-list"><li v-for="record in history" :key="record.id"><div><strong>{{ record.score }} 分</strong><span class="muted">{{ record.correct_count }} / {{ record.total }} 题 · {{ formatDuration(record.duration_seconds) }} · {{ record.created_at }}</span></div><div class="row-actions"><button :disabled="busy || phase === 'running'" @click="openHistory(record.id)">查看</button><button class="btn-danger-text" :disabled="busy || phase === 'running'" @click="removeHistory(record.id)">删除</button></div></li></ul><Pagination :total="historyTotal" :limit="10" :offset="historyOffset" :busy="busy || phase === 'running'" unit="次" @change="changeHistory" />
+  <section class="panel history-panel"><div class="section-heading"><h2>历史成绩</h2><span class="muted">{{ historyTotal }} 次测试</span></div><p v-if="phase === 'running'" class="muted">交卷或放弃当前考试后，可查看、删除历史成绩。</p><p v-if="historyError" class="error-text" role="alert">{{ historyError }} <button class="btn-text" @click="loadHistory()">重试</button></p><p v-else-if="!history.length" class="muted">{{ historyLoading ? '正在加载成绩…' : '完成首次模拟测试后，这里会保存成绩与逐题快照。' }}</p><ul v-else class="history-list"><li v-for="record in history" :key="record.id"><div><strong>{{ record.score }} 分</strong><span class="muted">{{ record.correct_count }} / {{ record.total }} 题 · {{ formatDuration(record.duration_seconds) }} · {{ record.created_at }}</span></div><div class="row-actions"><button :disabled="busy || phase === 'running'" @click="openHistory(record.id)">查看</button><button class="btn-danger-text" :disabled="busy || phase === 'running'" @click="removeHistory(record.id)">删除</button></div></li></ul><Pagination :total="historyTotal" :limit="10" :offset="historyOffset" :busy="busy || phase === 'running'" unit="次" @change="changeHistory" />
   </section>
 </template>

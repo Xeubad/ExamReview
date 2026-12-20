@@ -30,8 +30,9 @@ from .auth import (
 )
 from .config import ADMIN_NAME, BASE_DIR
 from .db import get_db, init_db
-from .routers import backup, import_, progress, questions, simulations
+from .routers import backup, import_, progress, questions, simulations, update
 from .schemas import CredentialsIn, RegisterIn
+from .version import APP_VERSION
 
 
 @asynccontextmanager
@@ -40,7 +41,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="ExamReview", version="0.10.0", lifespan=lifespan)
+app = FastAPI(title="ExamReview", version=APP_VERSION, lifespan=lifespan)
 
 
 # 开发期前端跨域（生产同源，不触发）
@@ -57,6 +58,7 @@ app.include_router(import_.router)
 app.include_router(progress.router)
 app.include_router(simulations.router)
 app.include_router(backup.router)
+app.include_router(update.router)
 
 
 @app.post("/api/auth/register", status_code=201)
@@ -129,7 +131,7 @@ def list_users(admin=Depends(require_admin), conn=Depends(get_db)):
 @app.get("/health", include_in_schema=False)
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "version": APP_VERSION}
 
 
 # 前端静态托管：frontend/dist 存在时挂到根路径，并回退到 index.html 支持前端路由

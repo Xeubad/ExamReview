@@ -372,7 +372,7 @@ def test_stats_and_export_round_trip():
         assert r.json()["skipped"] == len(payload["questions"])
         stats = c.get("/api/stats", headers=HEADERS).json()
         assert stats["questions"]["total"] >= 2
-        assert set(stats["questions"]["by_type"]) == {"qa", "single", "multiple", "judgment"}
+        assert set(stats["questions"]["by_type"]) == {"qa", "single", "multiple", "judgment", "fill", "code"}
         assert len(stats["activity"]) == 7
 
 

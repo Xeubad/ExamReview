@@ -1,4 +1,12 @@
 # syntax=docker/dockerfile:1
+FROM node:22-alpine AS frontend
+
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -8,9 +16,9 @@ COPY backend/requirements.txt ./requirements.txt
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir --retries 5 --timeout 60 --index-url "$PIP_INDEX_URL" -r requirements.txt
 
-# 后端代码 + 前端构建产物（需先在仓库根执行 `cd frontend && npm ci && npm run build`）
+# 后端代码 + 前端构建产物
 COPY backend/ ./backend/
-COPY frontend/dist/ ./frontend/dist/
+COPY --from=frontend /src/frontend/dist/ ./frontend/dist/
 
 # 非 root 运行
 RUN useradd -m -u 1000 appuser && mkdir -p /app/data && chown -R appuser:appuser /app

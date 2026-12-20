@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import require_user
-from ..db import get_db
+from ..db import get_db, transaction
 from ..schemas import SimulationIn
 from ..services.questions import check_scope, grade, serialize_question
 
@@ -57,38 +57,36 @@ def _load(conn, simulation_id: int, user_id: int) -> dict | None:
 @router.post("/simulations", status_code=201)
 def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depends(get_db)):
     # 同一张试卷重试（包括网络断开后刷新）只落一次成绩与进度。
-    conn.execute("BEGIN IMMEDIATE")
-    if body.submission_id:
-        previous = conn.execute(
-            "SELECT id FROM simulations WHERE submission_id=? AND user_id=?",
-            (body.submission_id, user["id"]),
-        ).fetchone()
-        if previous:
-            conn.rollback()
-            return _load(conn, previous[0], user["id"])
-    ids = list(dict.fromkeys(body.question_ids))
-    placeholders = ",".join("?" for _ in ids)
-    rows = {
-        row["id"]: row
-        for row in conn.execute(
-            f"SELECT * FROM questions WHERE id IN ({placeholders})", ids
-        )
-    }
-    if len(rows) != len(ids):
-        raise HTTPException(status_code=404, detail="部分题目不存在")
-    try:
-        check_scope(conn, body.subject_id, body.term_id, body.phase_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if any((row["subject_id"], row["term_id"], row["phase_id"]) != (body.subject_id, body.term_id, body.phase_id) for row in rows.values()):
-        raise HTTPException(status_code=400, detail="试卷题目不属于所选范围")
-    # 只收单选/多选/判断；问答不计分，不参与模拟测试
-    selected = [rows[i] for i in ids if rows[i]["type"] in SIMULATION_TYPES]
-    if not selected:
-        raise HTTPException(status_code=400, detail="所选范围没有可用于模拟测试的客观题")
-    if any(body.question_versions.get(str(row["id"])) != row["revision"] for row in selected):
-        raise HTTPException(status_code=409, detail="题库已发生变化，请放弃本场并重新开始考试")
-    try:
+    with transaction(conn, immediate=True):
+        if body.submission_id:
+            previous = conn.execute(
+                "SELECT id FROM simulations WHERE submission_id=? AND user_id=?",
+                (body.submission_id, user["id"]),
+            ).fetchone()
+            if previous:
+                return _load(conn, previous[0], user["id"])
+        ids = list(dict.fromkeys(body.question_ids))
+        placeholders = ",".join("?" for _ in ids)
+        rows = {
+            row["id"]: row
+            for row in conn.execute(
+                f"SELECT * FROM questions WHERE id IN ({placeholders})", ids
+            )
+        }
+        if len(rows) != len(ids):
+            raise HTTPException(status_code=404, detail="部分题目不存在")
+        try:
+            check_scope(conn, body.subject_id, body.term_id, body.phase_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if any((row["subject_id"], row["term_id"], row["phase_id"]) != (body.subject_id, body.term_id, body.phase_id) for row in rows.values()):
+            raise HTTPException(status_code=400, detail="试卷题目不属于所选范围")
+        # 只收单选/多选/判断；问答不计分，不参与模拟测试
+        selected = [rows[i] for i in ids if rows[i]["type"] in SIMULATION_TYPES]
+        if not selected:
+            raise HTTPException(status_code=400, detail="所选范围没有可用于模拟测试的客观题")
+        if any(body.question_versions.get(str(row["id"])) != row["revision"] for row in selected):
+            raise HTTPException(status_code=409, detail="题库已发生变化，请放弃本场并重新开始考试")
         cur = conn.execute(
             "INSERT INTO simulations"
             " (user_id, subject_id, term_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
@@ -144,10 +142,6 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
             " ON CONFLICT(user_id,day) DO UPDATE SET attempts=attempts+excluded.attempts",
             (user["id"], len(selected)),
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return _load(conn, simulation_id, user["id"])
 
 
@@ -189,10 +183,10 @@ def get_simulation(simulation_id: int, user=Depends(require_user), conn=Depends(
 
 @router.delete("/simulations/{simulation_id}", status_code=204)
 def delete_simulation(simulation_id: int, user=Depends(require_user), conn=Depends(get_db)):
-    cur = conn.execute(
-        "DELETE FROM simulations WHERE id = ? AND user_id = ?", (simulation_id, user["id"])
-    )
-    conn.commit()
-    if cur.rowcount == 0:
-        raise HTTPException(status_code=404, detail="成绩不存在")
+    with transaction(conn):
+        cur = conn.execute(
+            "DELETE FROM simulations WHERE id = ? AND user_id = ?", (simulation_id, user["id"])
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="成绩不存在")
     return None

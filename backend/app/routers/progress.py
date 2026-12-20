@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import require_user
-from ..db import get_db
+from ..db import get_db, transaction
 from ..schemas import AnswerIn, FlagIn, MasteredIn, ReviewIn
-from ..services.questions import check_scope, grade, progress_dict, serialize_question
+from ..services.questions import QUESTION_TYPES, check_scope, grade, progress_dict, serialize_question
 
 router = APIRouter(prefix="/api", tags=["progress"], dependencies=[Depends(require_user)])
 
@@ -20,10 +20,10 @@ def record_answer(body: AnswerIn, user=Depends(require_user), conn=Depends(get_d
     result = grade(question, body.answer_ids)
     if result is None:
         if body.is_correct is None:
-            raise HTTPException(status_code=400, detail="问答题需要自评 is_correct")
+            raise HTTPException(status_code=400, detail="主观题需要自评 is_correct")
         result = bool(body.is_correct)
     correct, wrong = (1, 0) if result else (0, 1)
-    try:
+    with transaction(conn):
         conn.execute(
             "INSERT INTO question_progress"
             " (user_id, question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
@@ -42,10 +42,6 @@ def record_answer(body: AnswerIn, user=Depends(require_user), conn=Depends(get_d
             " ON CONFLICT(user_id,day) DO UPDATE SET attempts=attempts+1",
             (user["id"],),
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     row = conn.execute(
         "SELECT * FROM question_progress WHERE user_id = ? AND question_id = ?",
         (user["id"], body.question_id),
@@ -63,7 +59,7 @@ def record_review(body: ReviewIn, user=Depends(require_user), conn=Depends(get_d
     """背题自评：只写 known，不动作答统计。"""
     if not conn.execute("SELECT 1 FROM questions WHERE id = ?", (body.question_id,)).fetchone():
         raise HTTPException(status_code=404, detail="题目不存在")
-    try:
+    with transaction(conn):
         conn.execute(
             "INSERT INTO question_progress (user_id, question_id, known, last_reviewed_at)"
             " VALUES (?, ?, ?, datetime('now'))"
@@ -71,10 +67,6 @@ def record_review(body: ReviewIn, user=Depends(require_user), conn=Depends(get_d
             " known = excluded.known, last_reviewed_at = excluded.last_reviewed_at",
             (user["id"], body.question_id, int(body.known)),
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     row = conn.execute(
         "SELECT * FROM question_progress WHERE user_id = ? AND question_id = ?",
         (user["id"], body.question_id),
@@ -86,16 +78,12 @@ def record_review(body: ReviewIn, user=Depends(require_user), conn=Depends(get_d
 def set_flag(question_id: int, body: FlagIn, user=Depends(require_user), conn=Depends(get_db)):
     if not conn.execute("SELECT 1 FROM questions WHERE id = ?", (question_id,)).fetchone():
         raise HTTPException(status_code=404, detail="题目不存在")
-    try:
+    with transaction(conn):
         conn.execute(
             "INSERT INTO question_progress (user_id, question_id, flagged) VALUES (?, ?, ?)"
             " ON CONFLICT(user_id, question_id) DO UPDATE SET flagged = excluded.flagged",
             (user["id"], question_id, 1 if body.flagged else 0),
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     row = conn.execute(
         "SELECT * FROM question_progress WHERE user_id = ? AND question_id = ?",
         (user["id"], question_id),
@@ -180,7 +168,7 @@ def progress_summary(
         params = [subject_id, term_id, phase_id]
     overall = _summary(conn, user["id"], where, params)
     by_type = []
-    for qtype in ("qa", "single", "multiple", "judgment"):
+    for qtype in QUESTION_TYPES:
         type_where = where + (" AND" if where else " WHERE") + " q.type = ?"
         by_type.append({"type": qtype, **_summary(conn, user["id"], type_where, params + [qtype])})
     return {"overall": overall, "by_type": by_type}
@@ -228,16 +216,12 @@ def wrong_questions(
 def set_mastered(question_id: int, body: MasteredIn, user=Depends(require_user), conn=Depends(get_db)):
     if not conn.execute("SELECT 1 FROM questions WHERE id = ?", (question_id,)).fetchone():
         raise HTTPException(status_code=404, detail="题目不存在")
-    try:
+    with transaction(conn):
         conn.execute(
             "INSERT INTO question_progress (user_id, question_id, mastered) VALUES (?, ?, ?)"
             " ON CONFLICT(user_id, question_id) DO UPDATE SET mastered = excluded.mastered",
             (user["id"], question_id, 1 if body.mastered else 0),
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return {"question_id": question_id, "mastered": body.mastered}
 
 
@@ -247,7 +231,7 @@ def stats(user=Depends(require_user), conn=Depends(get_db)):
         row["type"]: row["count"]
         for row in conn.execute("SELECT type, COUNT(*) AS count FROM questions GROUP BY type")
     }
-    for qtype in ("qa", "single", "multiple", "judgment"):
+    for qtype in QUESTION_TYPES:
         by_type.setdefault(qtype, 0)
     practice = _summary(conn, user["id"], "", [])
     simulations = conn.execute(

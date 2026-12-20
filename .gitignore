@@ -7,6 +7,7 @@
 data/
 backend/data/
 docker/data/
+imports/
 *.db
 *.db-*
 *.sqlite

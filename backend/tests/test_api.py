@@ -21,7 +21,9 @@ def _scope(c: TestClient) -> tuple[int, int, int]:
 def test_health():
     with TestClient(app) as c:
         assert c.get("/api/health").status_code == 200
-        assert c.get("/health").json() == {"ok": True}
+        body = c.get("/health").json()
+        assert body["ok"] is True
+        assert body["version"]
 
 
 def test_requires_token():

@@ -1,12 +1,28 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 import AppNav from './components/AppNav.vue'
 import TokenGate from './components/TokenGate.vue'
 import { api } from './api'
-import { loadTaxonomy, logout, setUser, store } from './store'
+import { checkUpdate, loadTaxonomy, loadVersion, logout, setUser, store } from './store'
 
 const bootError = ref('')
+let updateTimer = null
+
+function refreshUpdate() {
+  if (store.token) checkUpdate()
+}
+
+function startUpdateTimer() {
+  if (!updateTimer) updateTimer = window.setInterval(refreshUpdate, 30 * 60 * 1000)
+}
+
+function stopUpdateTimer() {
+  if (updateTimer) {
+    window.clearInterval(updateTimer)
+    updateTimer = null
+  }
+}
 
 onMounted(async () => {
   if (!store.token) return
@@ -14,15 +30,23 @@ onMounted(async () => {
     const { user } = await api.me()
     setUser(user)
     await loadTaxonomy()
+    loadVersion()
+    refreshUpdate()
+    startUpdateTimer()
   } catch (err) {
     bootError.value = err.message
   }
 })
 
+onBeforeUnmount(stopUpdateTimer)
+
 async function onLogin() {
   bootError.value = ''
   try {
     await loadTaxonomy()
+    loadVersion()
+    refreshUpdate()
+    startUpdateTimer()
   } catch (err) {
     bootError.value = err.message
   }
@@ -33,6 +57,7 @@ async function exit() {
     await api.logout()
   } catch {}
   logout()
+  stopUpdateTimer()
   bootError.value = ''
 }
 </script>

@@ -5,7 +5,7 @@
 中文题库场景下 LIKE 更准、更简单、够快，故不引入 FTS5。
 
 题型（2026-11-17 融合 QuizMaster）：
-- qa        问答，只有题目 + 答案（存量 200 题）
+- qa / fill / code  问答、填空、编程与操作，按参考答案自评
 - single    单选，options 至少 2 个，answer_ids 恰好 1 个
 - multiple  多选，answer_ids ≥1
 - judgment  判断，默认选项 A=对 / B=错，answer_ids 恰好 1 个
@@ -14,6 +14,7 @@ options / answer_ids 存 JSON 文本，校验集中在 services/questions.py。
 """
 
 import sqlite3
+from contextlib import contextmanager
 
 from .config import DATABASE_PATH, SEED_DEFAULT_TAXONOMY
 
@@ -74,6 +75,7 @@ CREATE TABLE IF NOT EXISTS questions (
   type       TEXT NOT NULL DEFAULT 'qa',
   options    TEXT,
   answer_ids TEXT,
+  explanation TEXT NOT NULL DEFAULT '',
   stem_hash  TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
@@ -137,6 +139,7 @@ QUESTION_EXTRA_COLUMNS = (
     ("type", "TEXT NOT NULL DEFAULT 'qa'"),
     ("options", "TEXT"),
     ("answer_ids", "TEXT"),
+    ("explanation", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # 学校维度：旧库 subjects.name 全局唯一，且无 school_id。
@@ -210,6 +213,7 @@ CREATE TABLE questions_new (
   type       TEXT NOT NULL DEFAULT 'qa',
   options    TEXT,
   answer_ids TEXT,
+  explanation TEXT NOT NULL DEFAULT '',
   stem_hash  TEXT,
   created_at TEXT DEFAULT (datetime('now')),
   revision   TEXT
@@ -239,9 +243,9 @@ def _rebuild_questions_for_scoped_unique(conn: sqlite3.Connection) -> None:
         conn.execute(_QUESTIONS_REBUILD)
         conn.execute(
             "INSERT INTO questions_new (id, subject_id, term_id, phase_id, stem, answer,"
-            " type, options, answer_ids, stem_hash, created_at, revision)"
+            " type, options, answer_ids, explanation, stem_hash, created_at, revision)"
             " SELECT id, subject_id, term_id, phase_id, stem, answer,"
-            " type, options, answer_ids, stem_hash, created_at, revision FROM questions"
+            " type, options, answer_ids, explanation, stem_hash, created_at, revision FROM questions"
         )
         conn.execute("DROP TABLE questions")
         conn.execute("ALTER TABLE questions_new RENAME TO questions")
@@ -269,6 +273,25 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection, immediate: bool = False):
+    """显式事务：正常结束才提交，任何异常都完整回滚。
+
+    调用方不能在连接已有事务时嵌套调用；需要嵌套时把逻辑拆成一个
+    顶层事务，所有写入共用一个连接与一个提交点。
+    """
+    if conn.in_transaction:
+        raise RuntimeError("连接已有未结束的事务")
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
 
 
 PROGRESS_EXTRA_COLUMNS = (

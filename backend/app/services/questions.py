@@ -7,7 +7,7 @@
 import json
 import sqlite3
 
-QUESTION_TYPES = ("qa", "single", "multiple", "judgment")
+QUESTION_TYPES = ("qa", "single", "multiple", "judgment", "fill", "code")
 CHOICE_TYPES = ("single", "multiple", "judgment")
 MAX_OPTIONS = 8
 MAX_OPTION_TEXT = 500
@@ -80,6 +80,7 @@ def normalize_question(
     type: str = "qa",
     options: list[dict] | None = None,
     answer_ids: list[str] | None = None,
+    explanation: str = "",
 ) -> dict:
     """校验并返回可直接写库的字段，answer 由服务端派生。"""
     if not isinstance(stem, str) or not stem.strip():
@@ -90,15 +91,18 @@ def normalize_question(
     qtype = (type or "qa").strip().lower()
     if qtype not in QUESTION_TYPES:
         raise QuestionError("未知题型")
-    if qtype == "qa":
+    if not isinstance(explanation, str):
+        raise QuestionError("解析必须是文本")
+    if qtype not in CHOICE_TYPES:
         if options or answer_ids:
-            raise QuestionError("问答题不能带选项")
+            raise QuestionError("主观题不能带选项")
         if not isinstance(answer, str) or not answer.strip():
-            raise QuestionError("问答题必须提供答案")
+            raise QuestionError("主观题必须提供答案")
         return {
             "stem": stem,
             "answer": answer.strip(),
-            "type": "qa",
+            "type": qtype,
+            "explanation": explanation.strip(),
             "options": None,
             "answer_ids": None,
             "stem_hash": None,  # 由调用方填
@@ -116,6 +120,7 @@ def normalize_question(
     return {
         "stem": stem,
         "answer": derived,
+        "explanation": explanation.strip(),
         "type": qtype,
         "options": json.dumps(cleaned_options, ensure_ascii=False),
         "answer_ids": json.dumps(cleaned_answers, ensure_ascii=False),
@@ -147,9 +152,9 @@ def answer_id_set(row) -> set[str]:
 
 
 def grade(row, given) -> bool | None:
-    """选择题按库内答案判分；问答题返回 None 表示需自评。"""
+    """选择题按库内答案判分；主观题返回 None 表示需自评。"""
     data = serialize_question(row)
-    if data["type"] == "qa":
+    if data["type"] not in CHOICE_TYPES:
         return None
     if isinstance(given, str):
         given = [given]
@@ -255,8 +260,8 @@ def insert_question(
 
     cur = conn.execute(
         "INSERT INTO questions"
-        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, stem_hash, revision)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))"
+        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))"
         " ON CONFLICT(stem_hash, subject_id, term_id, phase_id) DO NOTHING",
         (
             subject_id,
@@ -267,6 +272,7 @@ def insert_question(
             normalized["type"],
             normalized["options"],
             normalized["answer_ids"],
+            normalized["explanation"],
             stem_hash(normalized["stem"]),
         ),
     )

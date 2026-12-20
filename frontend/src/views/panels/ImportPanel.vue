@@ -13,6 +13,7 @@ const pasted = ref('')
 const preview = ref(null)
 const restoreInput = ref(null)
 const restoring = ref(false)
+const restoreResult = ref(null)
 
 const schoolLabel = computed(() => currentSchool.value?.name || '未选择学校')
 
@@ -155,11 +156,12 @@ async function restore(event) {
   }
   restoring.value = true
   error.value = ''
+  restoreResult.value = null
   try {
     const result = await api.restore(file)
     await loadTaxonomy()
+    restoreResult.value = { restored: result.restored, removed: result.removed }
     notify(`题库已恢复：${result.restored} 题，删除 ${result.removed} 题`)
-    setTimeout(() => window.location.reload(), 800)
   } catch (err) {
     error.value = err.message
   } finally {
@@ -174,7 +176,7 @@ async function restore(event) {
     <section class="panel">
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
-        导入到学校：{{ schoolLabel }}。带科目/学期/范围的文件（由「导出本校全部题库」生成）会按文件分类导入，
+        导入到学校：{{ schoolLabel }}。带科目/学期/范围的文件（如 imports 中的期中、期末 JSON 题包）会按文件分类导入，
         缺少的分类自动新建；没有分类信息的文件导入到当前范围 {{ scopeLabel }}（需先选好范围）。
         支持 JSON / CSV / XLSX，也支持 QuizMaster 的题目格式（content + options + answerText）。
         同一范围内题干重复会自动跳过，不同范围可重复导入。
@@ -207,6 +209,7 @@ async function restore(event) {
             </li>
           </ul>
         </details>
+        <p><RouterLink class="secondary-button" to="/">去背题</RouterLink></p>
       </div>
     </section>
 
@@ -261,6 +264,10 @@ async function restore(event) {
             @change="restore"
           />
         </label>
+      </div>
+      <div v-if="restoreResult" class="message ok" role="status">
+        <p>题库已恢复：{{ restoreResult.restored }} 题，删除 {{ restoreResult.removed }} 题。</p>
+        <p><RouterLink class="secondary-button" to="/">去背题</RouterLink></p>
       </div>
     </section>
   </div>

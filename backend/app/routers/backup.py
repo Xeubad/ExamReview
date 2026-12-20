@@ -19,7 +19,8 @@ from starlette.background import BackgroundTask
 
 from ..auth import require_admin, require_user
 from ..config import UPLOAD_MAX_MB
-from ..db import DEFAULT_SCHOOL_NAME, connect, get_db
+from ..db import DEFAULT_SCHOOL_NAME, connect, get_db, transaction
+from ..services.backup_store import create_snapshot
 from ..services.importer import stem_hash
 from ..services.questions import normalize_question
 
@@ -39,7 +40,7 @@ BASE_COLUMNS = {
 OPTIONAL_TABLES = {"schools"}
 OPTIONAL_COLUMNS = {
     "subjects": (("school_id", None),),
-    "questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("revision", None)),
+    "questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""), ("revision", None)),
 }
 # 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
 DELETE_ORDER = ("questions", "phases", "terms", "subjects", "schools")
@@ -139,6 +140,7 @@ def _validate(columns: dict, data: dict) -> None:
     for row in data["questions"]:
         question = dict(zip(columns["questions"], row))
         normalize_question(stem=question["stem"], answer=question["answer"], type=question["type"],
+                           explanation=question["explanation"],
                            options=json.loads(question["options"]) if question["options"] is not None else None,
                            answer_ids=json.loads(question["answer_ids"]) if question["answer_ids"] is not None else None)
 
@@ -164,22 +166,23 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
         finally:
             source.close()
         _validate(columns, data)
+        # 恢复会删除备份里没有的题目，先保留一份当前数据库的一致快照。
+        snapshot = create_snapshot("restore")
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            removed = {
-                table: _delete_missing(conn, table, data[table])
-                for table in DELETE_ORDER
-            }
-            for table in INSERT_ORDER:
-                _upsert(conn, table, columns[table], data[table])
-            conn.commit()
+            with transaction(conn, immediate=True):
+                removed = {
+                    table: _delete_missing(conn, table, data[table])
+                    for table in DELETE_ORDER
+                }
+                for table in INSERT_ORDER:
+                    _upsert(conn, table, columns[table], data[table])
         except sqlite3.IntegrityError as exc:
-            conn.rollback()
             raise HTTPException(status_code=400, detail="备份与现有题库冲突") from exc
-        except Exception:
-            conn.rollback()
-            raise
-        return {"restored": len(data["questions"]), "removed": removed["questions"]}
+        return {
+            "restored": len(data["questions"]),
+            "removed": removed["questions"],
+            "snapshot": snapshot.name if snapshot else None,
+        }
     except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail="备份无效或不兼容") from exc
     finally:

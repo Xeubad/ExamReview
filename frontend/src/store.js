@@ -48,6 +48,17 @@ export const store = reactive({
   loading: false,
   error: '',
   toast: '',
+  update: {
+    current: '',
+    latest: null,
+    has_update: false,
+    release_url: null,
+    published_at: null,
+    notes: '',
+    checked_at: null,
+    error: null,
+  },
+  updateLoading: false,
 })
 
 export const isAdmin = computed(() => store.user?.role === 'admin')
@@ -98,6 +109,56 @@ export function logout() {
   store.user = null
   store.ready = false
   store.taxonomy = { schools: [], subjects: [], terms: [], phases: [] }
+  store.update = {
+    current: '',
+    latest: null,
+    has_update: false,
+    release_url: null,
+    published_at: null,
+    notes: '',
+    checked_at: null,
+    error: null,
+  }
+}
+
+let updateRequest = null
+
+/** 读取服务版本；更新检查失败时仍能显示当前版本。 */
+export async function loadVersion() {
+  try {
+    const health = await api.health()
+    if (health?.version && !store.update.current) store.update.current = health.version
+  } catch {}
+}
+
+/** 检查 GitHub 是否有新版本；任何失败都不影响正常使用。 */
+export async function checkUpdate(force = false) {
+  if (!store.token) return null
+  if (updateRequest && !force) return updateRequest
+  store.updateLoading = true
+  updateRequest = (async () => {
+    try {
+      const data = await api.updateCheck(force)
+      store.update = {
+        current: data.current || store.update.current || '',
+        latest: data.latest || null,
+        has_update: Boolean(data.has_update),
+        release_url: data.release_url || null,
+        published_at: data.published_at || null,
+        notes: data.notes || '',
+        checked_at: data.checked_at || null,
+        error: data.error || null,
+      }
+      return data
+    } catch {
+      // 网络错误或超时：保留上次结果，不弹全局错误
+      return null
+    } finally {
+      store.updateLoading = false
+      updateRequest = null
+    }
+  })()
+  return updateRequest
 }
 
 export function saveScope() {
