@@ -1,4 +1,4 @@
-"""平台自更新：主应用与 update_agent 共用的文件控制协议。
+"""平台自更新：主应用与宿主机更新代理共用的文件控制协议。
 
 控制目录位于数据库同目录的 update/：
 - heartbeat  代理存活标记（mtime 即最近心跳）
@@ -124,7 +124,7 @@ def clear_request() -> None:
 def request_update(target_version: str, from_version: str, requested_by: str) -> dict:
     """校验代理与并发状态，写入唯一的更新请求并立刻返回 queued 状态。"""
     if not agent_available():
-        raise UpdateUnavailable("当前部署未启用自动更新（缺少 updater 服务或代理未运行）")
+        raise UpdateUnavailable("当前部署未启用自动更新（宿主机更新服务未运行）")
     current = read_status()
     if _path("request").exists() or (
         isinstance(current, dict) and current.get("phase") in ACTIVE_PHASES

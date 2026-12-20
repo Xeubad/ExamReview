@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.0] - 2026-12-20
+
+### Changed
+- 平台一键更新的执行器从 `updater` 容器迁移到宿主机 systemd 服务 `examreview-updater`：宿主机脚本直接调用 `docker compose`，主应用容器不再需要 Docker CLI，也不再挂载 Docker socket。
+- `docker/compose.yaml` 只保留 `exam` 主应用服务；一键安装脚本会移除旧版 `updater` 容器、安装并启动宿主机更新服务，重复运行仍保留已有 `.env`、数据和账号。
+- 升级迁移：从 v0.12.3 及更早版本升级到 v0.13.0 时，需要重新运行一次一键安装命令（或按 README 手动部署章节安装 systemd 服务），之后页面一键更新即可正常执行。
+
+### Fixed
+- 修复 v0.12.3 仍可能在页面看到 `FileNotFoundError: [Errno 2] No such file or directory: 'docker'` 的问题：旧版更新代理容器无法自更新，且其遗留失败状态会继续显示。新宿主机更新服务启动时会清理旧版容器留下的终态状态。
+- 宿主机更新服务执行更新前会降权到容器内 UID 1000 备份数据库，避免 SQLite 文件权限不一致。
+
 ## [0.12.3] - 2026-12-20
 
 ### Added

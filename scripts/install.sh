@@ -3,11 +3,12 @@
 #
 # 首次运行会在 INSTALL_DIR（默认 /opt/examreview）中：
 #   1. 检测并安装 Docker Engine 与 Docker Compose v2；
-#   2. 下载部署配置与 .env（已有则保留）；
+#   2. 刷新 compose.yaml，下载宿主机更新脚本，创建 .env（已有则保留）；
 #   3. 生成管理员账号与随机密码（已有 data/users.json 则保留）；
-#   4. 拉取 GHCR 镜像并启动 exam、updater 两个服务；
+#   4. 拉取 GHCR 主应用镜像并启动 exam，移除旧版 updater 容器；
 #   5. 如果目标端口被占用，自动改用下一个空闲端口并写回 .env；
-#   6. 等待健康检查通过并打印访问地址与初始账号。
+#   6. 安装并启用宿主机 systemd 服务 examreview-updater；
+#   7. 等待健康检查通过并打印访问地址与初始账号。
 #
 # 用法：
 #   sudo bash scripts/install.sh
@@ -31,6 +32,11 @@ PORT_OVERRIDE="${EXAM_PORT:-}"
 SOURCE_ROOT=""
 ACTIVE_PORT=""
 NEW_PASSWORD=""
+PYTHON_BIN=""
+UPDATER_DIR=""
+UPDATER_SCRIPT=""
+UNIT_DIR="${EXAMREVIEW_SYSTEMD_DIR:-/etc/systemd/system}"
+UNIT_NAME="examreview-updater.service"
 
 log() { printf '\n[ExamReview] %s\n' "$*"; }
 warn() { printf '[ExamReview] 提示：%s\n' "$*" >&2; }
@@ -56,6 +62,8 @@ validate_paths() {
   ENV_FILE="$DEPLOY_DIR/.env"
   COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
   DATA_DIR="$DEPLOY_DIR/data"
+  UPDATER_DIR="$INSTALL_DIR/updater"
+  UPDATER_SCRIPT="$UPDATER_DIR/host_updater.py"
 }
 
 determine_source_root() {
@@ -135,16 +143,53 @@ ensure_docker() {
   docker info >/dev/null 2>&1 || die "Docker daemon 未运行，请检查 systemctl status docker"
 }
 
-download_config() {
-  local url
-  if [ ! -f "$COMPOSE_FILE" ]; then
-    if [ -n "$SOURCE_ROOT" ] && [ -f "$SOURCE_ROOT/docker/compose.yaml" ]; then
-      cp "$SOURCE_ROOT/docker/compose.yaml" "$COMPOSE_FILE"
+ensure_python() {
+  if ! command -v python3 >/dev/null 2>&1 ||
+    ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    log "未检测到 Python 3.8+，先安装 python3..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -y || die "apt-get update 失败"
+      DEBIAN_FRONTEND=noninteractive apt-get install -y python3 ca-certificates || die "安装 python3 失败"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y python3 ca-certificates || die "安装 python3 失败"
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y python3 ca-certificates || die "安装 python3 失败"
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache python3 ca-certificates || die "安装 python3 失败"
     else
-      url="${RAW_BASE%/}/docker/compose.yaml"
-      curl -fsSL "$url" -o "$COMPOSE_FILE" || die "下载 compose.yaml 失败：$url"
+      die "未找到可用的包管理器，请先安装 Python 3.8+"
     fi
   fi
+  command -v python3 >/dev/null 2>&1 || die "python3 安装后仍不可用"
+  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1 ||
+    die "宿主机更新服务需要 Python 3.8+"
+  PYTHON_BIN="$(command -v python3)"
+}
+
+ensure_systemd() {
+  command -v systemctl >/dev/null 2>&1 || die "页面一键更新需要 systemd，请先安装或切换到 systemd 系统"
+  [ -d /run/systemd/system ] || die "当前环境没有运行 systemd，无法启用页面一键更新"
+}
+
+download_config() {
+  local url tmp
+  tmp="${COMPOSE_FILE}.new.$$"
+  if [ -n "$SOURCE_ROOT" ] && [ -f "$SOURCE_ROOT/docker/compose.yaml" ]; then
+    cp "$SOURCE_ROOT/docker/compose.yaml" "$tmp"
+  else
+    url="${RAW_BASE%/}/docker/compose.yaml"
+    curl -fsSL "$url" -o "$tmp" || {
+      rm -f "$tmp"
+      die "下载 compose.yaml 失败：$url"
+    }
+  fi
+  if [ -f "$COMPOSE_FILE" ] && ! cmp -s "$COMPOSE_FILE" "$tmp"; then
+    local backup="${COMPOSE_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp "$COMPOSE_FILE" "$backup"
+    log "compose.yaml 已更新，旧配置备份为 $backup"
+  fi
+  install -m 644 "$tmp" "$COMPOSE_FILE"
+  rm -f "$tmp"
   if [ ! -f "$ENV_FILE" ]; then
     if [ -n "$SOURCE_ROOT" ] && [ -f "$SOURCE_ROOT/docker/.env.example" ]; then
       cp "$SOURCE_ROOT/docker/.env.example" "$ENV_FILE"
@@ -156,6 +201,60 @@ download_config() {
   chmod 600 "$ENV_FILE"
   [ -f "$COMPOSE_FILE" ] || die "缺少 $COMPOSE_FILE"
   [ -f "$ENV_FILE" ] || die "缺少 $ENV_FILE"
+}
+
+download_updater_script() {
+  local url tmp
+  mkdir -p "$UPDATER_DIR"
+  tmp="${UPDATER_SCRIPT}.new.$$"
+  if [ -n "$SOURCE_ROOT" ] && [ -f "$SOURCE_ROOT/scripts/host_updater.py" ]; then
+    cp "$SOURCE_ROOT/scripts/host_updater.py" "$tmp"
+  else
+    url="${RAW_BASE%/}/scripts/host_updater.py"
+    curl -fsSL "$url" -o "$tmp" || {
+      rm -f "$tmp"
+      die "下载宿主机更新脚本失败：$url"
+    }
+  fi
+  "$PYTHON_BIN" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))' "$tmp" ||
+    die "宿主机更新脚本内容无效"
+  install -m 755 "$tmp" "$UPDATER_SCRIPT"
+  rm -f "$tmp"
+  log "已更新宿主机更新脚本：$UPDATER_SCRIPT"
+}
+
+install_host_updater() {
+  local unit_file="$UNIT_DIR/$UNIT_NAME"
+  [ -x "$UPDATER_SCRIPT" ] || die "缺少宿主机更新脚本：$UPDATER_SCRIPT"
+  mkdir -p "$UNIT_DIR" "$DATA_DIR/update" "$DATA_DIR/backups"
+  chown 1000:1000 "$DATA_DIR/update" "$DATA_DIR/backups"
+  chmod 775 "$DATA_DIR/update" "$DATA_DIR/backups"
+  cat > "$unit_file" <<EOF
+[Unit]
+Description=ExamReview host update agent
+Documentation=https://github.com/Xeubad/ExamReview
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Environment=EXAM_DEPLOY_DIR=$INSTALL_DIR
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=$PYTHON_BIN $UPDATER_SCRIPT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$unit_file"
+  systemctl daemon-reload || die "systemctl daemon-reload 失败"
+  systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || die "启用 $UNIT_NAME 失败"
+  systemctl restart "$UNIT_NAME" || die "启动 $UNIT_NAME 失败，请检查 journalctl -u $UNIT_NAME"
+  systemctl is-active --quiet "$UNIT_NAME" || die "$UNIT_NAME 未正常运行，请检查 journalctl -u $UNIT_NAME"
+  log "已启用宿主机更新服务：$UNIT_NAME"
 }
 
 set_env() {
@@ -289,7 +388,9 @@ open_firewall() {
 start_services() {
   local attempts=0 out candidate
   while :; do
-    if out="$(cd "$DEPLOY_DIR" && docker compose up -d 2>&1)"; then
+    if out="$(cd "$DEPLOY_DIR" && docker compose up -d --remove-orphans 2>&1)"; then
+      # 兼容旧版部署：新版 compose 不再定义 updater 服务，清理遗留容器。
+      docker rm -f exam-review-updater >/dev/null 2>&1 || true
       return 0
     fi
     printf '%s\n' "$out" >&2
@@ -348,17 +449,21 @@ print_summary() {
     printf '管理员账号文件：%s（已保留，可自行查看/修改）\n' "$DATA_DIR/users.json"
   fi
   printf '更新方式：页面左上角“检查更新”按钮（自动备份、拉取 GHCR 镜像并重启）。\n'
-  warn "如果云厂商有安全组/防火墙，请确保已放行 TCP ${ACTIVE_PORT}；页面内更新按钮使用 updater 服务自带的 Docker CLI。"
+  printf '自动更新服务：%s（可用 systemctl status %s 查看）\n' "$UNIT_NAME" "$UNIT_NAME"
+  warn "如果云厂商有安全组/防火墙，请确保已放行 TCP ${ACTIVE_PORT}；页面内更新由宿主机 systemd 服务执行。"
 }
 
 main() {
   require_root
   validate_paths
   ensure_curl
+  ensure_python
+  ensure_systemd
   determine_source_root
   log "准备配置目录：$INSTALL_DIR"
   mkdir -p "$DEPLOY_DIR"
   download_config
+  download_updater_script
   ensure_docker
 
   set_env EXAM_DEPLOY_DIR "$INSTALL_DIR" "$ENV_FILE"
@@ -399,6 +504,7 @@ main() {
   start_services
   open_firewall "$ACTIVE_PORT"
   wait_for_health
+  install_host_updater
   print_summary
 }
 

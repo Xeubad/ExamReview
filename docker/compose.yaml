@@ -21,35 +21,7 @@ services:
       - UPDATE_CHECK_TIMEOUT_SECONDS=${UPDATE_CHECK_TIMEOUT_SECONDS:-5}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
 
-  # 平台内一键更新代理：只负责备份、拉镜像、重启 exam、失败回滚。
-  # 需要读写宿主机 Docker（挂载 docker.sock），因此与主应用分容器运行。
-  updater:
-    image: ${EXAM_IMAGE:-ghcr.io/xeubad/examreview}:${EXAM_IMAGE_TAG:-latest}
-    container_name: exam-review-updater
-    restart: unless-stopped
-    user: "0:0"
-    command: ["python", "-m", "backend.app.update_agent"]
-    environment:
-      - DATABASE_PATH=/app/data/exam.db
-      - EXAM_DEPLOY_DIR=${EXAM_DEPLOY_DIR:-/opt/examreview}
-      - UPDATE_TARGET_CONTAINER=exam-review
-      - UPDATE_COMPOSE_SERVICE=exam
-    volumes:
-      - ./data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock
-      # 将部署目录挂到同一个绝对路径，内部再执行 compose 才能找到与宿主机一致的 bind 路径。
-      - ${EXAM_DEPLOY_DIR:-/opt/examreview}:${EXAM_DEPLOY_DIR:-/opt/examreview}
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import pathlib,sys,time; p=pathlib.Path('/app/data/update/heartbeat'); sys.exit(0 if p.exists() and time.time()-p.stat().st_mtime < 15 else 1)",
-        ]
-      interval: 15s
-      timeout: 5s
-      start_period: 5s
-      retries: 3
+  # 平台内一键更新由宿主机 systemd 服务 examreview-updater 执行；
+  # 主应用容器不挂载 docker.sock。安装脚本会创建并启用该服务。
 
   # HTTPS 交给外部反向代理（Nginx / 云 SLB），本 compose 不含 Caddy。

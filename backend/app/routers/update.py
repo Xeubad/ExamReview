@@ -29,7 +29,7 @@ def _status_payload() -> dict:
             **status,
             "phase": "failed",
             "step": "更新已中断",
-            "detail": "更新代理未运行，请检查 updater 容器后重试",
+            "detail": "更新代理未运行，请检查宿主机 examreview-updater 服务后重试",
             "finished_at": datetime.now(timezone.utc).isoformat(),
         }
     return {

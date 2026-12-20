@@ -75,7 +75,7 @@ function handleStatus(data) {
   pollTimer = null
   offline.value = false
   if (nextPhase === 'done' && sawActive && !reloadTimer) {
-    // 更新代理确认新容器已健康，等浏览器拿到新前端资源后再刷新。
+    // 宿主机更新服务确认新容器已健康，等浏览器拿到新前端资源后再刷新。
     reloadTimer = window.setTimeout(() => {
       if (!disposed) window.location.reload()
     }, 1500)
@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
         <p><strong>{{ phaseLabel }}</strong></p>
         <p class="update-step">{{ updateStatus?.step || '正在执行更新' }}</p>
         <p v-if="updateStatus?.detail" class="update-detail">{{ updateStatus.detail }}</p>
-        <p class="muted update-hint">更新代理会备份数据库、拉取镜像并重启服务，期间页面可能短暂断开；完成后会自动刷新。</p>
+        <p class="muted update-hint">宿主机更新服务会备份数据库、拉取镜像并重启服务，期间页面可能短暂断开；完成后会自动刷新。</p>
       </div>
       <div v-else-if="failed" class="update-failure">
         <p class="update-error"><strong>{{ updateStatus?.step || '更新失败' }}</strong></p>
@@ -223,7 +223,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <p v-else-if="isAdmin && statusLoaded && !canSelfUpdate && !running" class="muted update-hint">
-          当前部署未启用自动更新（缺少 updater 服务）。请在服务器执行
+          当前部署未启用自动更新（宿主机更新服务未运行）。请在服务器检查
+          <code>systemctl status examreview-updater</code>，或执行
           <code>./scripts/update.sh</code> 手动更新。
         </p>
         <p v-else-if="!isAdmin && !running" class="muted update-hint">

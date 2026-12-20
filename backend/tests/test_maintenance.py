@@ -1,20 +1,34 @@
 """更新检查与自动快照保留策略。"""
 
 import os
+import importlib.util
 import sqlite3
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import db, update_agent
+from app import db
 from app.main import app
 from app.routers import update as update_router
 from app.services import backup_store, update_control, updater
 from conftest import add_account, admin_headers
 
 HEADERS = admin_headers()
+
+
+def _load_host_updater():
+    script = Path(__file__).resolve().parents[2] / "scripts" / "host_updater.py"
+    spec = importlib.util.spec_from_file_location("host_updater", script)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+host_updater = _load_host_updater()
 
 
 def test_version_helpers():
@@ -146,7 +160,14 @@ def test_update_api_applies_and_rejects_without_agent(tmp_path, monkeypatch):
     update_control.reset_runtime()
 
 
-def _fake_agent_run(calls, *, new_image_id="sha256:new", pull_code=0, up_codes=None):
+def _fake_agent_run(
+    calls,
+    *,
+    new_image_id="sha256:new",
+    pull_code=0,
+    up_codes=None,
+    backup_name="pre-update.db",
+):
     up_codes = list(up_codes or [0])
 
     def run(args, timeout):
@@ -161,6 +182,10 @@ def _fake_agent_run(calls, *, new_image_id="sha256:new", pull_code=0, up_codes=N
             if "{{if .State.Health}}" in fmt:
                 return subprocess.CompletedProcess(args, 0, "healthy\n", "")
         if "exec" in args:
+            if "create_snapshot('update')" in joined:
+                return subprocess.CompletedProcess(
+                    args, 0, f"/app/data/backups/{backup_name}\n", ""
+                )
             return subprocess.CompletedProcess(args, 0, "9.0.0\n", "")
         if "logs" in args:
             return subprocess.CompletedProcess(args, 0, "log line\n", "")
@@ -175,13 +200,13 @@ def _fake_agent_run(calls, *, new_image_id="sha256:new", pull_code=0, up_codes=N
 
 
 def _agent_request(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DATABASE_PATH", tmp_path / "exam.db")
-    update_control.reset_runtime()
     deploy = tmp_path / "deploy"
     (deploy / "docker").mkdir(parents=True)
     (deploy / "docker" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
     (deploy / "docker" / ".env").write_text("EXAM_IMAGE_TAG=latest\n", encoding="utf-8")
-    monkeypatch.setattr(backup_store, "create_snapshot", lambda reason="manual": tmp_path / "snap.db")
+    (deploy / "docker" / "data").mkdir()
+    monkeypatch.setattr(db, "DATABASE_PATH", deploy / "docker" / "data" / "exam.db")
+    update_control.reset_runtime()
     return deploy, {
         "request_id": "req-1",
         "target_version": "9.0.0",
@@ -191,28 +216,34 @@ def _agent_request(tmp_path, monkeypatch):
     }
 
 
-def test_update_agent_success(tmp_path, monkeypatch):
+def test_host_updater_success(tmp_path, monkeypatch):
     deploy, request = _agent_request(tmp_path, monkeypatch)
     calls = []
-    monkeypatch.setattr(update_agent, "_run", _fake_agent_run(calls))
-    update_agent.process_request(request, deploy=deploy)
+    monkeypatch.setattr(host_updater, "_run", _fake_agent_run(calls))
+    host_updater.process_request(request, deploy=deploy)
     status = update_control.read_status()
     assert status["phase"] == "done"
     assert status["changed"] is True
     assert status["running_version"] == "9.0.0"
-    assert status["backup"] == "snap.db"
+    assert status["backup"] == "pre-update.db"
+    assert status["executor"] == "host-systemd"
     assert any("--env-file" in call for call in calls if "compose" in call)
+    backup_call = next(
+        call for call in calls if "create_snapshot('update')" in " ".join(call)
+    )
+    assert "exec" in backup_call and "-T" in backup_call
+    assert "exam" in backup_call
 
 
-def test_update_agent_same_image_does_not_restart(tmp_path, monkeypatch):
+def test_host_updater_same_image_does_not_restart(tmp_path, monkeypatch):
     deploy, request = _agent_request(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(
-        update_agent,
+        host_updater,
         "_run",
         _fake_agent_run(calls, new_image_id="sha256:old"),
     )
-    update_agent.process_request(request, deploy=deploy)
+    host_updater.process_request(request, deploy=deploy)
     status = update_control.read_status()
     assert status["phase"] == "done"
     assert status["changed"] is False
@@ -220,15 +251,15 @@ def test_update_agent_same_image_does_not_restart(tmp_path, monkeypatch):
     update_control.reset_runtime()
 
 
-def test_update_agent_rolls_back_when_restart_fails(tmp_path, monkeypatch):
+def test_host_updater_rolls_back_when_restart_fails(tmp_path, monkeypatch):
     deploy, request = _agent_request(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(
-        update_agent,
+        host_updater,
         "_run",
         _fake_agent_run(calls, up_codes=[1, 0]),
     )
-    update_agent.process_request(request, deploy=deploy)
+    host_updater.process_request(request, deploy=deploy)
     status = update_control.read_status()
     assert status["phase"] == "failed"
     assert "已回滚" in status["detail"]
@@ -238,15 +269,15 @@ def test_update_agent_rolls_back_when_restart_fails(tmp_path, monkeypatch):
     update_control.reset_runtime()
 
 
-def test_update_agent_pull_failure_keeps_service(tmp_path, monkeypatch):
+def test_host_updater_pull_failure_keeps_service(tmp_path, monkeypatch):
     deploy, request = _agent_request(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(
-        update_agent,
+        host_updater,
         "_run",
         _fake_agent_run(calls, pull_code=1),
     )
-    update_agent.process_request(request, deploy=deploy)
+    host_updater.process_request(request, deploy=deploy)
     status = update_control.read_status()
     assert status["phase"] == "failed"
     assert "拉取最新镜像失败" in status["detail"]
@@ -254,21 +285,35 @@ def test_update_agent_pull_failure_keeps_service(tmp_path, monkeypatch):
     update_control.reset_runtime()
 
 
-def test_update_backup_runs_as_app_uid_when_agent_is_root(tmp_path, monkeypatch):
-    target = tmp_path / "pre-update.db"
-    calls = {}
+def test_backup_runs_inside_exam_container(tmp_path, monkeypatch):
+    deploy = tmp_path / "deploy"
+    (deploy / "docker").mkdir(parents=True)
+    (deploy / "docker" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    calls = []
 
-    def fake_run(args, **kwargs):
-        calls["args"] = args
-        calls["kwargs"] = kwargs
-        return subprocess.CompletedProcess(args, 0, f"{target}\n", "")
+    def fake_run(args, timeout):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "/app/data/backups/pre-update.db\n", "")
 
-    monkeypatch.setattr(update_agent.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(update_agent.subprocess, "run", fake_run)
-    assert update_agent._create_backup() == target
-    assert calls["kwargs"]["user"] == update_agent.APP_UID
-    assert calls["kwargs"]["group"] == update_agent.APP_GID
-    assert "create_snapshot('update')" in calls["args"][-1]
+    monkeypatch.setattr(host_updater, "_run", fake_run)
+    assert host_updater._create_backup(deploy) == "pre-update.db"
+    args = calls[0]
+    assert args[:2] == ["docker", "compose"]
+    assert "exec" in args and "-T" in args and "exam" in args
+    assert "create_snapshot('update')" in args[-1]
+    assert "user=" not in args
+
+
+def test_host_updater_clears_legacy_failed_status(tmp_path):
+    deploy = tmp_path / "deploy"
+    update = deploy / "docker" / "data" / "update"
+    update.mkdir(parents=True)
+    (update / "status").write_text(
+        '{"phase": "failed", "step": "应用新镜像", "detail": "旧的 docker 错误"}\n',
+        encoding="utf-8",
+    )
+    host_updater._initial_status(deploy)
+    assert host_updater.read_status(deploy) is None
 
 
 def test_snapshot_directory_and_retention(tmp_path):

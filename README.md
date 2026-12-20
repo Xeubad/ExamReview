@@ -1,6 +1,6 @@
 # ExamReview · 复习与刷题
 
-个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，多人账号登录（名字 + 密码，管理员与成员分权），Docker Compose 部署（主应用 + 更新代理）。
+个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，多人账号登录（名字 + 密码，管理员与成员分权），Docker Compose 部署（主应用容器 + 宿主机更新服务）。
 
 ## 功能与页面
 
@@ -160,8 +160,8 @@ backend/.venv/bin/python scripts/import_bank.py --school-id 1 imports/*.json
 | `GET/POST /api/simulations`、`GET/DELETE /api/simulations/{id}` | 交卷、历史、详情、删除 |
 | `POST /api/import`、`GET /api/export` | 导入、JSON 导出（仅管理员）；导出支持按当前学校 `school_id`、按范围三参数或全库，按学校导出带每题分类 |
 | `GET /api/backup`、`POST /api/restore` | SQLite 完整备份；恢复只替换题库与分类（仅管理员） |
-| `GET /api/update/check`、`GET /api/update/status` | 检查 GitHub 标签是否有新版本、查看更新代理与更新进度（需登录） |
-| `POST /api/update/apply` | 提交一键更新请求（仅管理员，需要更新代理在线） |
+| `GET /api/update/check`、`GET /api/update/status` | 检查 GitHub 标签是否有新版本、查看更新服务与更新进度（需登录） |
+| `POST /api/update/apply` | 提交一键更新请求（仅管理员，需要宿主机更新服务在线） |
 | `GET /api/stats`、`GET /api/health` | 学习统计、健康检查 |
 
 ## Docker 部署
@@ -172,7 +172,7 @@ backend/.venv/bin/python scripts/import_bank.py --school-id 1 imports/*.json
 
 ### 一键安装（推荐）
 
-在一台全新的 Linux VPS 上执行下面的命令即可，无需预先安装 Docker、Node，也不需要克隆仓库：
+在一台全新的 Linux VPS 上执行下面的命令即可，无需预先安装 Docker、Node 或 Python，也不需要克隆仓库；系统需要运行 systemd（主流 Linux VPS 默认提供）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/scripts/install.sh -o /tmp/examreview-install.sh
@@ -181,12 +181,13 @@ sudo bash /tmp/examreview-install.sh
 
 脚本会依次完成：
 
-1. 检测系统；如果缺少 Docker 或 Docker Compose v2，使用 Docker 官方安装脚本安装并启动 Docker；
-2. 创建 `/opt/examreview/docker`，下载 `compose.yaml` 和 `.env`；
+1. 检测系统；缺少 Docker 或 Docker Compose v2 时使用 Docker 官方安装脚本安装并启动 Docker；缺少 Python 3.8+ 时自动安装，供宿主机更新服务使用；
+2. 创建 `/opt/examreview` 目录，刷新 `docker/compose.yaml`，下载宿主机更新脚本 `updater/host_updater.py`，并在缺失时创建 `.env`；
 3. 首次安装时生成 `admin` 账号和随机管理员密码，设置 `data/` 权限；重复运行脚本会保留已有账号、数据和 `.env`，不会重置密码；
 4. 如果 `EXAM_PORT`（默认 `8080`）被占用，自动寻找下一个空闲端口并写回 `.env`；启动过程中若端口再次冲突也会自动重试；
-5. 从 GHCR 拉取镜像，启动 `exam` 和 `updater`，等待健康检查通过；
-6. 在已启用的 `ufw` / `firewalld` 中自动放行端口（云厂商安全组仍需自行放行）。
+5. 从 GHCR 拉取主应用镜像，启动 `exam` 服务，并清理旧版遗留的 `exam-review-updater` 容器；
+6. 安装、启用并启动宿主机 systemd 服务 `examreview-updater`，等待主应用健康检查通过；
+7. 在已启用的 `ufw` / `firewalld` 中自动放行端口（云厂商安全组仍需自行放行）。
 
 安装完成后脚本会打印访问地址以及 `admin` 的初始密码。**初始密码只显示一次，请立即保存**；如果已有 `data/users.json`，脚本会保留现有账号。
 
@@ -200,7 +201,7 @@ sudo INSTALL_DIR=/opt/examreview EXAM_PORT=8080 EXAM_IMAGE_TAG=latest bash /tmp/
 
 ### 手动部署（可选）
 
-如果不使用安装脚本，服务器只需安装 Docker 和 Docker Compose v2。从空目录开始，在 VPS 上执行：
+如果不使用安装脚本，服务器需要 Docker、Docker Compose v2、systemd 和 Python 3.8+。从空目录开始，在 VPS 上执行：
 
 ```bash
 # 1. 创建部署目录，并进入目录
@@ -215,7 +216,7 @@ sudo curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/docker/
 sudo nano .env
 
 # 4. 创建数据目录和账号文件（现场生成随机管理员密码）
-sudo mkdir -p data
+sudo mkdir -p data/update data/backups
 ADMIN_PASSWORD="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-32)"
 sudo tee data/users.json >/dev/null <<EOF
 {
@@ -232,18 +233,47 @@ unset ADMIN_PASSWORD
 sudo chown -R 1000:1000 data
 sudo chmod 700 data
 sudo chmod 600 data/users.json
+sudo chown 1000:1000 data/update data/backups
+sudo chmod 775 data/update data/backups
 
-# 6. 拉取 GHCR 镜像并启动主应用 + 更新代理
+# 6. 拉取 GHCR 镜像并启动主应用（compose 只包含 exam 服务）
 sudo docker compose pull
 sudo docker compose up -d
+
+# 7. 注册宿主机更新服务（页面一键更新需要；服务以 root 运行，不进入主应用容器）
+sudo mkdir -p /opt/examreview/updater
+sudo curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/scripts/host_updater.py -o /opt/examreview/updater/host_updater.py
+sudo chmod 755 /opt/examreview/updater/host_updater.py
+sudo tee /etc/systemd/system/examreview-updater.service >/dev/null <<'EOF'
+[Unit]
+Description=ExamReview host update agent
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Environment=EXAM_DEPLOY_DIR=/opt/examreview
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/examreview/updater/host_updater.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now examreview-updater
 ```
 
-访问 `http://<host>:8080`（默认 `EXAM_PORT=8080`）。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。如果服务器已安装 docker 组权限，可以去掉上面的 `sudo`。
+如果 `python3` 不在 `/usr/bin/python3`，或部署目录不是 `/opt/examreview`，请同步修改 unit 里的 `ExecStart` 和 `EXAM_DEPLOY_DIR`；也可以直接重跑一键安装脚本自动生成。访问 `http://<host>:8080`（默认 `EXAM_PORT=8080`）。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。如果服务器已安装 docker 组权限，可以去掉上面的 `sudo`。
 
-compose 会启动两个服务：
+compose 只启动一个服务：
 
-- `exam`：主应用，以 UID 1000 的非 root 用户运行，只挂载数据卷，不接触 Docker。
-- `updater`：更新代理，以 root 运行并挂载 `/var/run/docker.sock`，只负责备份、拉取镜像、重启主应用和失败回滚。compose 会把 `${EXAM_DEPLOY_DIR}` 以相同的绝对路径挂载进代理，这样代理内部执行的 `docker compose` 才能找到 compose 文件和 `.env`。如果部署目录不是 `/opt/examreview`，请先把 `.env` 里的 `EXAM_DEPLOY_DIR` 改成实际绝对路径。
+- `exam`：主应用，以 UID 1000 的非 root 用户运行，只挂载数据卷，不接触 Docker，也不挂载 Docker socket。
+
+平台内一键更新由宿主机 systemd 服务 `examreview-updater`（`/opt/examreview/updater/host_updater.py`）执行，它读取 `docker/data/update/` 下的共享控制文件，直接调用宿主机上的 `docker compose`。`docker/.env` 里的 `EXAM_DEPLOY_DIR` 必须与实际部署目录一致。可以用 `systemctl status examreview-updater` 查看状态、用 `journalctl -u examreview-updater -f` 查看日志。
 
 数据卷为 `docker/data/`，与本地开发的 `data/` 独立。卷里要有 `users.json`（与 `exam.db` 同目录），否则主应用启动即报错；Linux 宿主目录必须可由容器 UID 1000 写入，上面的 `chown -R 1000:1000 data` 已处理。迁移已有数据时直接替换挂载的 SQLite 文件；`/api/restore` 只导入题库与分类，不会带来账号和学习数据。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
 
@@ -252,18 +282,18 @@ compose 会启动两个服务：
 页面左上角的版本标签会定期检查 GitHub 标签（对应 GHCR 软件包）。发现新版本后，管理员打开面板点击「立即更新到 vX.Y.Z」，平台会：
 
 1. 写入更新请求，页面显示排队、备份、拉取和重启进度；
-2. 更新代理用 SQLite 在线备份 API 生成 `data/backups/pre-update-<时间>.db`；
-3. 在部署目录执行 `docker compose pull exam` 拉取 GHCR 镜像；
+2. 宿主机更新服务在 `exam` 容器内以 UID 1000 执行 SQLite 在线备份 API，生成 `data/backups/pre-update-<时间>.db`；
+3. 在宿主机部署目录执行 `docker compose pull exam` 拉取 GHCR 镜像；
 4. 记录旧镜像后执行 `docker compose up -d --remove-orphans exam`，重新读取 `.env` 并重建主应用容器；
 5. 等待健康检查；任一步失败时把旧镜像重新打回当前 tag 并强制重建回滚；
 6. 成功后页面自动刷新，并显示实际运行版本。
 
-- 按钮只在管理员且 `updater` 代理心跳正常时出现；更新期间服务会短暂重启，页面会继续轮询，恢复后自动刷新。
-- 一键更新只重建 `exam` 主应用，`updater` 代理容器不会自行重建。因此更新代理本身的修复（例如 v0.12.2 补充 Docker CLI）首次需要手动执行一次 `cd /opt/examreview/docker && sudo docker compose pull && sudo docker compose up -d`，让两个服务都切换到新镜像。
-- 自动更新要求 `.env` 保持 `EXAM_IMAGE_TAG=latest`（默认）。`v*` 标签构建时会同时更新 `latest`；如果固定为某个旧版本号，代理仍会按旧 tag 拉取，无法升级，需要改 `.env` 后手动执行 `cd /opt/examreview/docker && sudo docker compose pull exam && sudo docker compose up -d exam`。
-- GHCR 镜像若为私有，先在服务器 `docker login ghcr.io`，凭据需对更新代理容器内的 root 用户可用；公开仓库的公开包可匿名拉取。
-- 不需要平台内更新时，可以只启动主应用（`sudo docker compose up -d exam`），或停止代理（`sudo docker compose stop updater`）；页面会提示未启用自动更新。也可以使用仓库里的 `scripts/update.sh`（需要 git 克隆，非本文推荐方式）。
-- 更新代理挂载 Docker socket，权限等同于宿主机 root，请只在可信的 VPS 上启用，并限制平台管理员账号。
+- 按钮只在管理员且宿主机 `examreview-updater` 心跳正常时出现；更新期间服务会短暂重启，页面会继续轮询，恢复后自动刷新。
+- 从 v0.12.3 及更早版本迁移时，旧版更新代理运行在 `updater` 容器中且缺少 Docker CLI。升级到 v0.13.0 后需要重新执行一次一键安装命令（会保留已有 `.env`、数据和账号）：脚本会刷新 `compose.yaml`、移除旧 `updater` 容器并安装宿主机 systemd 服务。只拉取主应用镜像（只重建 `exam`）不会完成这次迁移。
+- 自动更新要求 `.env` 保持 `EXAM_IMAGE_TAG=latest`（默认）。`v*` 标签构建时会同时更新 `latest`；如果固定为某个旧版本号，更新服务仍会按旧 tag 拉取，无法升级，需要改 `.env` 后手动执行 `cd /opt/examreview/docker && sudo docker compose pull exam && sudo docker compose up -d exam`。
+- GHCR 镜像若为私有，先在宿主机以 root 执行 `docker login ghcr.io`（例如 `sudo docker login ghcr.io`），凭据需对 `examreview-updater` 服务可见；公开仓库的公开包可匿名拉取。
+- 不需要平台内更新时，可以停止宿主机服务：`sudo systemctl disable --now examreview-updater`；页面会提示未启用自动更新。也可以使用仓库里的 `scripts/update.sh`（需要 git 克隆，非本文推荐方式）。
+- 宿主机 `examreview-updater` 服务以 root 运行，可直接操作 Docker 和部署目录，请只在可信的 VPS 上启用，并限制平台管理员账号。
 
 更新或恢复前自动生成的数据库快照位于 `docker/data/backups/`，默认最多保留最近 10 份且不超过 30 天，但始终保留最新一份；可通过 `BACKUP_KEEP_COUNT`、`BACKUP_MAX_AGE_DAYS` 调整。页面左上角的版本标签会显示当前版本，并检查 GitHub 标签是否有新版本；`GITHUB_REPO` 可改检查目标，置空可关闭检查。检查不阻塞页面，GitHub 不可达时只在提示中显示失败，不影响刷题。
 
@@ -307,7 +337,7 @@ Linux 版在 Debian 11（glibc 2.31）上构建，目标系统需 glibc ≥ 2.31
 | `PIP_INDEX_URL` | Docker 构建默认 `https://pypi.org/simple` |
 | `EXAM_IMAGE` / `EXAM_IMAGE_TAG` | Docker 使用的镜像与标签，默认 `ghcr.io/xeubad/examreview:latest` |
 | `EXAM_PORT` | Docker 对外端口，默认 `8080` |
-| `EXAM_DEPLOY_DIR` | 部署目录绝对路径，默认 `/opt/examreview`；平台一键更新在更新代理中重新执行 compose 时使用 |
+| `EXAM_DEPLOY_DIR` | 部署目录绝对路径，默认 `/opt/examreview`；宿主机 `examreview-updater` 服务据此定位 `docker/compose.yaml` 和 `.env` |
 | `BACKUP_KEEP_COUNT` | `10`；自动快照最多保留份数（最新一份始终保留） |
 | `BACKUP_MAX_AGE_DAYS` | `30`；自动快照最长保留天数 |
 | `GITHUB_REPO` | `Xeubad/ExamReview`；页面更新检查查询的仓库，置空关闭 |
