@@ -678,3 +678,128 @@ select {
   .heading-actions select, .heading-actions .secondary-button { width: 100%; }
   .heading-actions .secondary-button { grid-column: 1 / -1; }
 }
+
+/* ---- v0.14：手机端背题/刷题体验：题型折叠、紧凑题卡与单屏优先 ---- */
+.type-picker { position: relative; min-width: 0; }
+.type-picker-toggle { display: none; }
+.type-picker-panel { min-width: 0; }
+.type-picker-done { display: none; }
+.quiz-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sim-meta { display: flex; flex-direction: column; gap: 8px; }
+
+@media (max-width: 700px) {
+  /* 顶栏与页面起始位置收紧，避免题卡上方大片留白 */
+  .topbar { min-height: 0; padding: 4px 12px 0; gap: 0 8px; }
+  .brand-group { gap: 8px; }
+  .brand-mark { width: 28px; height: 28px; font-size: 13px; }
+  .brand h1 { font-size: 17px; }
+  .nav-side { gap: 4px; }
+  .quiet-button { min-height: 36px; padding: 4px 2px; font-size: 13px; }
+  .nav-links { padding-bottom: 2px; margin-top: -2px; }
+  .nav-links a { padding: 6px 10px; font-size: 13px; }
+  .workspace { padding: 0 10px 22px; }
+  .view { gap: 8px; padding-top: 0; }
+  .scope-panel { padding: 0 0 2px; }
+  .scope-summary { min-height: 34px; gap: 8px; }
+  .scope-current { font-size: 13px; }
+  .scope-toggle { min-height: 34px; padding: 2px; font-size: 13px; }
+  .scope-panel:not(.collapsed) .scope-rows { margin-top: 6px; }
+  .tab-button { min-height: 36px; padding: 4px 8px; font-size: 14px; }
+  .panel { padding: 12px 10px; }
+  .overview-panel { padding: 8px 10px; }
+  .setup-panel { margin-top: 10px; }
+  .quiz-panel { margin-top: 0; padding: 10px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .result-panel, .history-panel { margin-top: 8px; }
+  .setup-panel, .quiz-panel, .result-panel, .history-panel { gap: 10px; }
+
+  /* 手机端题型：收起为一行，右侧箭头展开选项面板；单选立即收起，点空白/完成收起 */
+  .type-picker-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 40px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    text-align: left;
+  }
+  .type-picker-toggle .pick-label { flex-shrink: 0; }
+  .type-picker-value {
+    flex: 1;
+    min-width: 0;
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .type-picker-chevron { flex: none; color: var(--muted); font-size: 12px; transition: transform .16s ease; }
+  .type-picker.open .type-picker-chevron { transform: rotate(180deg); }
+  .type-picker.open .type-picker-toggle { border-color: #9bbba7; background: var(--accent-soft); }
+  .type-picker-panel {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 40;
+    width: min(280px, calc(100vw - 20px));
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    box-shadow: 0 10px 28px rgba(24, 43, 37, .16);
+  }
+  .type-picker.open .type-picker-panel { display: block; }
+  .type-picker-panel .pick-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .type-picker-panel .pick { width: 100%; min-height: 40px; padding: 4px 8px; font-size: 14px; }
+  .type-picker-desktop-label { display: none; }
+  .type-picker-done { display: flex; justify-content: center; width: 100%; min-height: 40px; margin-top: 6px; }
+
+  /* 刷题/模拟进行时：头部、答题卡、选项和操作区压缩，短题尽量一屏放下 */
+  .quiz-panel .quiz-head { gap: 6px; align-items: baseline; }
+  .quiz-panel .quiz-head .muted { max-width: 100%; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quiz-panel .progress-bar { height: 4px; }
+  .quiz-panel .answer-sheet {
+    flex-wrap: nowrap;
+    gap: 4px;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 2px 0;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .quiz-panel .answer-sheet::-webkit-scrollbar { display: none; }
+  .quiz-panel .answer-sheet button { flex: 0 0 34px; min-width: 34px; min-height: 34px; padding: 2px; font-size: 12px; }
+  .quiz-panel .quiz-tags { gap: 4px 6px; }
+  .quiz-panel .state-badges { gap: 4px; }
+  .quiz-panel .quiz-stem { font-size: 17px; line-height: 1.55; }
+  .quiz-panel .option-list { gap: 6px; }
+  .quiz-panel .option-button { min-height: 42px; padding: 8px 10px; font-size: 15px; line-height: 1.5; }
+  .quiz-panel .option-hint { margin: 0; font-size: 12px; }
+  .quiz-panel .answer-box { padding: 10px 12px; }
+  .quiz-panel .feedback { padding: 10px 12px; font-size: 14px; }
+  .quiz-panel .quiz-actions { gap: 6px; }
+  .quiz-panel .quiz-actions button, .quiz-panel .quiz-actions .button-link { min-height: 40px; padding: 6px 9px; font-size: 14px; }
+  .quiz-panel .pick.setting { min-height: 32px; padding: 2px 0; font-size: 12px; white-space: normal; }
+  .quiz-panel .keyboard-hint { display: none; }
+  .sim-meta { gap: 2px; }
+  .sim-meta .muted { font-size: 12px; line-height: 1.45; }
+  .quiz-panel .timer { font-size: 20px; }
+
+  /* 背题卡片：同样压缩上下间距和按钮高度 */
+  .study-deck { gap: 8px; }
+  .study-card { padding: 12px; gap: 8px; border-radius: 8px; }
+  .study-card .option-list { gap: 6px; }
+  .study-card .option-button { padding: 8px 10px; }
+  .study-stem { font-size: 17px; line-height: 1.55; }
+  .study-answer { padding: 10px 12px; gap: 8px; }
+  .study-nav { min-height: 36px; }
+  .study-nav .btn-text { min-height: 36px; padding: 4px 2px; }
+  .study-reveal .secondary-button { min-height: 40px; }
+  .study-actions button { min-height: 44px; font-size: 15px; }
+  .deck-done { padding: 14px 12px; gap: 10px; }
+}

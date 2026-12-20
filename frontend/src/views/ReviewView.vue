@@ -7,6 +7,7 @@ import QuestionList from '../components/QuestionList.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
 import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
+import TypePicker from '../components/TypePicker.vue'
 import { api, getToken } from '../api.js'
 import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
@@ -247,12 +248,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     </div>
 
     <section v-if="tab === 'cards'" class="study-deck" aria-label="背题卡片">
-      <div class="pick-row" role="group" aria-label="背题题型">
-        <span class="pick-label">题型</span>
-        <label v-for="type in types" :key="type.value" class="pick">
-          <input v-model="cardType" type="radio" name="card-type" :value="type.value">{{ type.label }}
-        </label>
-      </div>
+      <TypePicker v-model="cardType" :types="types" />
 
       <p v-if="cardError" class="message error" role="alert">{{ cardError }}</p>
       <p v-else-if="cardLoading" class="state-message">正在抽题…</p>

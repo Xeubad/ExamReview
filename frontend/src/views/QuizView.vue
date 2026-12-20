@@ -6,11 +6,13 @@ import { store, scopeReady, notify } from '../store.js'
 import ScopePicker from '../components/ScopePicker.vue'
 import QuestionText from '../components/QuestionText.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
+import TypePicker from '../components/TypePicker.vue'
 import { TYPE_LABELS, hasOptions, formatDuration, accuracy, stateBadges } from '../lib/quiz.js'
 
 const route = useRoute()
 const router = useRouter()
 const TYPE_KEYS = Object.keys(TYPE_LABELS)
+const typeOptions = Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label }))
 const COUNTS = [0, 10, 20, 50, 100]
 const phase = ref('setup')
 const types = ref([])
@@ -205,6 +207,10 @@ watch(index, () => {
   const bottom = top + button.offsetHeight
   if (top < 4) sheet.value.scrollTop += top - 4
   else if (bottom > sheet.value.clientHeight - 4) sheet.value.scrollTop += bottom - sheet.value.clientHeight + 4
+  const left = button.offsetLeft - sheet.value.scrollLeft
+  const right = left + button.offsetWidth
+  if (left < 4) sheet.value.scrollLeft += left - 4
+  else if (right > sheet.value.clientWidth - 4) sheet.value.scrollLeft += right - sheet.value.clientWidth + 4
 }, { flush: 'post' })
 watch(
   () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
@@ -230,7 +236,7 @@ const singleTypeQuery = computed(() =>
       <p class="eyebrow">PRACTICE</p><h1>自己挑题练</h1>
       <p class="muted">单选、多选和判断由系统判分。填空、问答及编程与操作题可先写下答案，再对照参考答案自评。</p>
       <div class="setup-grid">
-        <fieldset class="field field-wide"><legend>题型</legend><div class="pick-row"><label v-for="(label, type) in TYPE_LABELS" :key="type" class="pick"><input v-model="types" type="checkbox" :value="type">{{ label }}</label></div></fieldset>
+        <TypePicker v-model="types" :types="typeOptions" multiple class="field-wide" />
         <label class="field">抽题方式<select v-model="mode"><option v-for="item in MODES" :key="item.value" :value="item.value">{{ modeLabel(item) }}</option></select></label>
         <label class="field">本轮题量<select v-model.number="count"><option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }} 题</option><option :value="0">全部</option></select></label>
       </div>
@@ -242,10 +248,12 @@ const singleTypeQuery = computed(() =>
     <div class="quiz-head"><span class="eyebrow">第 {{ index + 1 }} / {{ questions.length }} 题</span><span class="muted">{{ formatDuration(elapsed) }} · 已答 {{ answered }} · 正确 {{ correct }}</span></div>
     <div class="progress-bar"><span :style="{ width: answered / questions.length * 100 + '%' }" /></div>
     <nav ref="sheet" class="answer-sheet" aria-label="练习答题卡"><button v-for="(q, i) in questions" :key="q.id" :class="{ current: i === index, correct: results[q.id]?.correct === true, wrong: results[q.id]?.correct === false }" :aria-label="`第 ${i + 1} 题，${results[q.id] ? results[q.id].correct ? '答对' : '答错' : '未答'}`" :aria-current="i === index ? 'step' : undefined" :disabled="busy" @click="go(i)">{{ i + 1 }}</button></nav>
-    <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span>
-    <span class="state-badges">
-      <span v-for="badge in stateBadges(current.state)" :key="badge.key" class="state-badge" :class="badge.key">{{ badge.label }}</span>
-    </span>
+    <div class="quiz-tags">
+      <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span>
+      <span class="state-badges">
+        <span v-for="badge in stateBadges(current.state)" :key="badge.key" class="state-badge" :class="badge.key">{{ badge.label }}</span>
+      </span>
+    </div>
     <QuestionText :text="current.stem" class="quiz-stem" />
     <QuestionOptions v-if="isChoice" :question="current" :model-value="selected" :mode="result ? 'review' : 'select'" :disabled="busy" @update:model-value="choose" />
     <label v-else class="field">

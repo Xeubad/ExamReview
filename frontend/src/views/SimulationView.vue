@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { store, scopeReady, notify } from '../store.js'
@@ -7,11 +7,13 @@ import ScopePicker from '../components/ScopePicker.vue'
 import QuestionText from '../components/QuestionText.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
 import Pagination from '../components/Pagination.vue'
+import TypePicker from '../components/TypePicker.vue'
 import { TYPE_LABELS, formatDuration } from '../lib/quiz.js'
 import { createDraft, restoreDraft, submissionPayload } from '../lib/simulation.js'
 
 const DRAFT_KEY = 'exam-simulation-draft'
 const ALL_TYPES = ['single', 'multiple', 'judgment']
+const typeOptions = ALL_TYPES.map((value) => ({ value, label: TYPE_LABELS[value] }))
 const COUNTS = [10, 20, 30, 50, 100]
 const MINUTES = [1, 10, 20, 30, 60, 90, 120]
 const route = useRoute()
@@ -31,6 +33,7 @@ const count = ref(queryNumber(route.query.count, COUNTS, 20))
 const minutes = ref(queryNumber(route.query.minutes, MINUTES, 20))
 const types = ref(queryTypes())
 const draft = ref(null)
+const sheet = ref(null)
 const remaining = ref(0)
 const busy = ref(false)
 const error = ref('')
@@ -65,6 +68,16 @@ function saveQuery() {
 watch([count, minutes, () => types.value.join(',')], () => {
   if (phase.value === 'setup') saveQuery()
 })
+
+watch(() => draft.value?.index, async () => {
+  await nextTick()
+  const button = sheet.value?.children[draft.value?.index]
+  if (!button) return
+  const left = button.offsetLeft - sheet.value.scrollLeft
+  const right = left + button.offsetWidth
+  if (left < 4) sheet.value.scrollLeft += left - 4
+  else if (right > sheet.value.clientWidth - 4) sheet.value.scrollLeft += right - sheet.value.clientWidth + 4
+}, { flush: 'post' })
 
 function persist() {
   try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft.value)) }
@@ -176,15 +189,17 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
   <section v-if="phase === 'setup'">
     <ScopePicker />
     <div class="panel setup-panel"><p class="eyebrow">MOCK EXAM</p><h1>模拟测试</h1><p class="muted">随机抽取客观题，交卷后统一查看答案。填空、问答及编程与操作题可在刷题页自评。</p>
-      <div class="setup-grid"><label class="field">题量<select v-model.number="count"><option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label><label class="field">限时<select v-model.number="minutes"><option v-for="n in [1, 10, 20, 30, 60, 90, 120]" :key="n" :value="n">{{ n }} 分钟</option></select></label><fieldset class="field field-wide"><legend>题型</legend><div class="pick-row"><label v-for="type in ['single', 'multiple', 'judgment']" :key="type" class="pick"><input v-model="types" type="checkbox" :value="type">{{ TYPE_LABELS[type] }}</label></div></fieldset></div>
+      <div class="setup-grid"><label class="field">题量<select v-model.number="count"><option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ n }} 题</option></select></label><label class="field">限时<select v-model.number="minutes"><option v-for="n in [1, 10, 20, 30, 60, 90, 120]" :key="n" :value="n">{{ n }} 分钟</option></select></label><TypePicker v-model="types" :types="typeOptions" multiple class="field-wide" /></div>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p><button class="btn-primary" :disabled="busy || !scopeReady || !types.length" @click="start">{{ busy ? '正在抽题…' : '开始模拟测试' }}</button>
     </div>
   </section>
   <section v-else-if="phase === 'running' && current" class="panel quiz-panel">
     <div class="quiz-head"><span class="eyebrow">第 {{ draft.index + 1 }} / {{ draft.questions.length }} 题</span><strong class="timer" :class="{ urgent: remaining <= 60 }" role="timer">{{ formatDuration(remaining) }}</strong></div>
-    <p class="muted">已答 {{ answered }} / {{ draft.questions.length }} · 刷新页面可继续本场考试</p>
-    <p class="muted">本场范围：{{ draftScopeLabel }}（以开考时为准）</p>
-    <nav class="answer-sheet" aria-label="考试答题卡"><button v-for="(q, i) in draft.questions" :key="q.id" :disabled="busy" :class="{ current: i === draft.index, answered: draft.answers[q.id]?.length }" :aria-label="`第 ${i + 1} 题，${draft.answers[q.id]?.length ? '已答' : '未答'}`" :aria-current="i === draft.index ? 'step' : undefined" @click="go(i)">{{ i + 1 }}</button></nav>
+    <div class="sim-meta">
+      <p class="muted">已答 {{ answered }} / {{ draft.questions.length }} · 刷新页面可继续本场考试</p>
+      <p class="muted">本场范围：{{ draftScopeLabel }}（以开考时为准）</p>
+    </div>
+    <nav ref="sheet" class="answer-sheet" aria-label="考试答题卡"><button v-for="(q, i) in draft.questions" :key="q.id" :disabled="busy" :class="{ current: i === draft.index, answered: draft.answers[q.id]?.length }" :aria-label="`第 ${i + 1} 题，${draft.answers[q.id]?.length ? '已答' : '未答'}`" :aria-current="i === draft.index ? 'step' : undefined" @click="go(i)">{{ i + 1 }}</button></nav>
     <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span><QuestionText class="quiz-stem" :text="current.stem" />
     <QuestionOptions :question="current" :model-value="selected" :disabled="busy || !remaining" @update:model-value="choose" />
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
@@ -196,6 +211,6 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
     <div class="quiz-actions"><button class="btn-primary" :disabled="busy" @click="phase = 'setup'; error = ''">再考一次</button><RouterLink class="button-link" to="/wrong">去错题本</RouterLink><RouterLink class="button-link" to="/">去背题</RouterLink></div>
     <div class="review-list"><h2>逐题回顾</h2><article v-for="(q, i) in submitted.items" :key="i" class="review-item"><div class="review-item-head"><span class="type-chip">{{ i + 1 }} · {{ TYPE_LABELS[q.type] }}</span><span :class="q.is_correct ? 'text-correct' : 'text-wrong'">{{ q.is_correct ? '答对' : q.answer_ids_given.length ? '答错' : '未答' }}</span></div><QuestionText :text="q.stem" /><QuestionOptions :question="q" :model-value="q.answer_ids_given" mode="review" /></article></div>
   </section>
-  <section class="panel history-panel"><div class="section-heading"><h2>历史成绩</h2><span class="muted">{{ historyTotal }} 次测试</span></div><p v-if="phase === 'running'" class="muted">交卷或放弃当前考试后，可查看、删除历史成绩。</p><p v-if="historyError" class="error-text" role="alert">{{ historyError }} <button class="btn-text" @click="loadHistory()">重试</button></p><p v-else-if="!history.length" class="muted">{{ historyLoading ? '正在加载成绩…' : '完成首次模拟测试后，这里会保存成绩与逐题快照。' }}</p><ul v-else class="history-list"><li v-for="record in history" :key="record.id"><div><strong>{{ record.score }} 分</strong><span class="muted">{{ record.correct_count }} / {{ record.total }} 题 · {{ formatDuration(record.duration_seconds) }} · {{ record.created_at }}</span></div><div class="row-actions"><button :disabled="busy || phase === 'running'" @click="openHistory(record.id)">查看</button><button class="btn-danger-text" :disabled="busy || phase === 'running'" @click="removeHistory(record.id)">删除</button></div></li></ul><Pagination :total="historyTotal" :limit="10" :offset="historyOffset" :busy="busy || phase === 'running'" unit="次" @change="changeHistory" />
+  <section v-if="phase !== 'running'" class="panel history-panel"><div class="section-heading"><h2>历史成绩</h2><span class="muted">{{ historyTotal }} 次测试</span></div><p v-if="historyError" class="error-text" role="alert">{{ historyError }} <button class="btn-text" @click="loadHistory()">重试</button></p><p v-else-if="!history.length" class="muted">{{ historyLoading ? '正在加载成绩…' : '完成首次模拟测试后，这里会保存成绩与逐题快照。' }}</p><ul v-else class="history-list"><li v-for="record in history" :key="record.id"><div><strong>{{ record.score }} 分</strong><span class="muted">{{ record.correct_count }} / {{ record.total }} 题 · {{ formatDuration(record.duration_seconds) }} · {{ record.created_at }}</span></div><div class="row-actions"><button :disabled="busy || phase === 'running'" @click="openHistory(record.id)">查看</button><button class="btn-danger-text" :disabled="busy || phase === 'running'" @click="removeHistory(record.id)">删除</button></div></li></ul><Pagination :total="historyTotal" :limit="10" :offset="historyOffset" :busy="busy || phase === 'running'" unit="次" @change="changeHistory" />
   </section>
 </template>
