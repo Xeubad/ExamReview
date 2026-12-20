@@ -7,6 +7,8 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
+FROM docker:29-cli AS dockercli
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -19,6 +21,11 @@ RUN pip install --no-cache-dir --retries 5 --timeout 60 --index-url "$PIP_INDEX_
 # 后端代码 + 前端构建产物
 COPY backend/ ./backend/
 COPY --from=frontend /src/frontend/dist/ ./frontend/dist/
+
+# updater 服务在容器内调用 docker compose；主应用没有挂载 docker.sock。
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+RUN docker --version && docker compose version
 
 # 非 root 运行
 RUN useradd -m -u 1000 appuser && mkdir -p /app/data && chown -R appuser:appuser /app

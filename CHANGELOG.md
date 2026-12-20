@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.12.2] - 2026-12-20
+
+### Fixed
+- 修复平台内一键更新报 `FileNotFoundError: [Errno 2] No such file or directory: 'docker'`：运行镜像此前没有 Docker CLI，更新代理无法执行 `docker compose`。镜像现在从 `docker:29-cli` 复制 Docker CLI 与 Compose 插件，并在构建时执行 `docker --version && docker compose version` 校验。
+
 ## [0.12.1] - 2026-12-20
 
 ### Security

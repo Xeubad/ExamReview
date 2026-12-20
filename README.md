@@ -231,6 +231,7 @@ compose 会启动两个服务：
 6. 成功后页面自动刷新，并显示实际运行版本。
 
 - 按钮只在管理员且 `updater` 代理心跳正常时出现；更新期间服务会短暂重启，页面会继续轮询，恢复后自动刷新。
+- 一键更新只重建 `exam` 主应用，`updater` 代理容器不会自行重建。因此更新代理本身的修复（例如 v0.12.2 补充 Docker CLI）首次需要手动执行一次 `cd /opt/examreview/docker && sudo docker compose pull && sudo docker compose up -d`，让两个服务都切换到新镜像。
 - 自动更新要求 `.env` 保持 `EXAM_IMAGE_TAG=latest`（默认）。`v*` 标签构建时会同时更新 `latest`；如果固定为某个旧版本号，代理仍会按旧 tag 拉取，无法升级，需要改 `.env` 后手动执行 `cd /opt/examreview/docker && sudo docker compose pull exam && sudo docker compose up -d exam`。
 - GHCR 镜像若为私有，先在服务器 `docker login ghcr.io`，凭据需对更新代理容器内的 root 用户可用；公开仓库的公开包可匿名拉取。
 - 不需要平台内更新时，可以只启动主应用（`sudo docker compose up -d exam`），或停止代理（`sudo docker compose stop updater`）；页面会提示未启用自动更新。也可以使用仓库里的 `scripts/update.sh`（需要 git 克隆，非本文推荐方式）。
