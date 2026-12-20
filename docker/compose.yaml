@@ -22,5 +22,6 @@ services:
       - GITHUB_REPO=${GITHUB_REPO:-Xeubad/ExamReview}
       - UPDATE_CHECK_TTL_SECONDS=${UPDATE_CHECK_TTL_SECONDS:-600}
       - UPDATE_CHECK_TIMEOUT_SECONDS=${UPDATE_CHECK_TIMEOUT_SECONDS:-5}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
 
   # HTTPS 交给外部反向代理（Nginx / 云 SLB），本 compose 不含 Caddy。

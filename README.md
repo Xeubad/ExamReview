@@ -247,6 +247,7 @@ Linux 版在 Debian 11（glibc 2.31）上构建，目标系统需 glibc ≥ 2.31
 | `GITHUB_REPO` | `Xeubad/ExamReview`；页面更新检查查询的仓库，置空关闭 |
 | `UPDATE_CHECK_TTL_SECONDS` | `600`；更新检查成功结果缓存秒数 |
 | `UPDATE_CHECK_TIMEOUT_SECONDS` | `5`；更新检查请求 GitHub 的超时秒数 |
+| `GITHUB_TOKEN` | 可选；GitHub API 匿名限流时配置只读 token，不要授予额外权限 |
 
 ```bash
 cd backend && .venv/bin/python -m pytest -q
