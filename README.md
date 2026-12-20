@@ -1,6 +1,6 @@
 # ExamReview · 复习与刷题
 
-个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，多人账号登录（名字 + 密码，管理员与成员分权），Docker 单容器部署。
+个人考试复习平台，融合 QuizMaster 的刷题、模拟测试和题库管理功能。Vue 3 + Vue Router、FastAPI + SQLite，多人账号登录（名字 + 密码，管理员与成员分权），Docker Compose 部署（主应用 + 更新代理）。
 
 ## 功能与页面
 
@@ -160,48 +160,77 @@ backend/.venv/bin/python scripts/import_bank.py --school-id 1 imports/*.json
 | `GET/POST /api/simulations`、`GET/DELETE /api/simulations/{id}` | 交卷、历史、详情、删除 |
 | `POST /api/import`、`GET /api/export` | 导入、JSON 导出（仅管理员）；导出支持按当前学校 `school_id`、按范围三参数或全库，按学校导出带每题分类 |
 | `GET /api/backup`、`POST /api/restore` | SQLite 完整备份；恢复只替换题库与分类（仅管理员） |
+| `GET /api/update/check`、`GET /api/update/status` | 检查 GitHub 标签是否有新版本、查看更新代理与更新进度（需登录） |
+| `POST /api/update/apply` | 提交一键更新请求（仅管理员，需要更新代理在线） |
 | `GET /api/stats`、`GET /api/health` | 学习统计、健康检查 |
 
 ## Docker 部署
 
 镜像由 GitHub Actions 在测试通过后自动构建并推送到 GHCR：
 `ghcr.io/xeubad/examreview`（`main` 打 `latest`，`v*` 标签打版本号，另带 commit 标签）。
-前端已在 Docker 多阶段构建中编译，VPS 不需要安装 Node 或提前执行 `npm run build`。
+项目只使用 GitHub 软件包（GHCR），不创建 GitHub Release。前端已在 Docker 多阶段构建中编译，VPS 不需要安装 Node 或提前执行 `npm run build`，也不需要克隆仓库。
 
 ### 首次部署
 
-```bash
-git clone https://github.com/Xeubad/ExamReview.git && cd ExamReview
-cd docker
-cp .env.example .env   # 按需调整端口、上传上限、镜像标签等
-# 首次部署先放账号文件（已有则跳过，改里面的账号密码即可）
-mkdir -p data && printf '{\n  "users": [\n    { "name": "admin", "password": "改成强密码" }\n  ]\n}\n' > data/users.json
-docker compose pull && docker compose up -d
-```
-
-访问 `http://<host>:8080`。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。
-
-数据卷为 `docker/data/`，与本地开发的 `data/` 独立；Linux 宿主目录须可由容器 UID 1000 写入。卷里要有 `users.json`（与 `exam.db` 同目录），否则容器启动即报错。迁移已有数据时直接替换挂载的 SQLite 文件；`/api/restore` 只导入题库与分类，不会带来账号和学习数据。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
-
-依赖默认从 PyPI 下载；可在 `docker/.env` 设置可信 HTTPS `PIP_INDEX_URL`，再执行 `docker compose --progress=plain build`。
-
-### VPS 一键更新与回滚
-
-服务器只需安装 `git` 和 Docker Compose v2。把仓库拉到 VPS 后，后续修改只要推送到 `main`，等 Actions 测试并推送新镜像完成，然后在服务器执行：
+服务器只需安装 Docker 和 Docker Compose v2。从空目录开始，在 VPS 上执行：
 
 ```bash
-scripts/update.sh
+# 1. 创建部署目录，并进入目录
+sudo mkdir -p /opt/examreview/docker
+cd /opt/examreview/docker
+
+# 2. 下载部署配置（使用 GHCR 镜像，不需要 git clone）
+sudo curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/docker/compose.yaml -o compose.yaml
+sudo curl -fsSL https://raw.githubusercontent.com/Xeubad/ExamReview/main/docker/.env.example -o .env
+
+# 3. 按需编辑端口、EXAM_DEPLOY_DIR、上传上限等
+sudo nano .env
+
+# 4. 创建数据目录和账号文件
+sudo mkdir -p data
+sudo tee data/users.json >/dev/null <<'EOF'
+{
+  "users": [
+    { "name": "admin", "password": "改成强密码" }
+  ]
+}
+EOF
+
+# 5. 数据目录需要让容器内 UID 1000 可写
+sudo chown -R 1000:1000 data
+
+# 6. 拉取 GHCR 镜像并启动主应用 + 更新代理
+sudo docker compose pull
+sudo docker compose up -d
 ```
 
-脚本依次执行：检查工作区没有已跟踪改动 → 用 SQLite 在线备份 API 生成恢复/更新前快照 → `git pull --ff-only` → 拉取 `EXAM_IMAGE:EXAM_IMAGE_TAG` → `docker compose up -d` → 等待容器健康检查。任一步失败会打印日志，并自动把上一镜像重新打回当前 tag、重启回滚。
+访问 `http://<host>:8080`（默认 `EXAM_PORT=8080`）。前端路由由 FastAPI 回退到 `index.html`，直接访问或刷新 `/quiz` 等路径可用。如果服务器已安装 docker 组权限，可以去掉上面的 `sudo`。
 
-- `scripts/update.sh --build`：不拉 GHCR，在当前服务器本地构建镜像（离线或改了代码但未走 CI 时使用）。
-- `scripts/update.sh --no-git`：跳过 `git pull`，只重新拉镜像/重建并重启。
-- 没有推送新镜像前执行脚本，会重新部署当前 tag；需要更新版本时先确认 Actions 已成功或手动提升 `EXAM_IMAGE_TAG`。
-- GHCR 镜像若被设为私有，先在服务器 `docker login ghcr.io`；公开仓库的公开包可匿名拉取。
-- 回滚也可手动执行：`docker tag <旧镜像ID> ghcr.io/xeubad/examreview:latest && docker compose up -d`（在 `docker/` 目录内）。
+compose 会启动两个服务：
 
-更新或恢复前自动生成的数据库快照位于 `docker/data/backups/`，默认最多保留最近 10 份且不超过 30 天，但始终保留最新一份；可通过 `BACKUP_KEEP_COUNT`、`BACKUP_MAX_AGE_DAYS` 调整。页面左上角的版本标签会显示当前版本，并定期检查 GitHub Release/Tag 是否有新版本；`GITHUB_REPO` 可改检查目标，置空可关闭检查。检查不阻塞页面，GitHub 不可达时只在提示中显示失败，不影响刷题。
+- `exam`：主应用，以 UID 1000 的非 root 用户运行，只挂载数据卷，不接触 Docker。
+- `updater`：更新代理，以 root 运行并挂载 `/var/run/docker.sock`，只负责备份、拉取镜像、重启主应用和失败回滚。compose 会把 `${EXAM_DEPLOY_DIR}` 以相同的绝对路径挂载进代理，这样代理内部执行的 `docker compose` 才能找到 compose 文件和 `.env`。如果部署目录不是 `/opt/examreview`，请先把 `.env` 里的 `EXAM_DEPLOY_DIR` 改成实际绝对路径。
+
+数据卷为 `docker/data/`，与本地开发的 `data/` 独立。卷里要有 `users.json`（与 `exam.db` 同目录），否则主应用启动即报错；Linux 宿主目录必须可由容器 UID 1000 写入，上面的 `chown -R 1000:1000 data` 已处理。迁移已有数据时直接替换挂载的 SQLite 文件；`/api/restore` 只导入题库与分类，不会带来账号和学习数据。镜像不含 TLS，可通过现有 Nginx / SLB 提供 HTTPS；局域网 HTTP 仅用于可信网络。认证失败按直接连接地址限流，反代处可按真实客户端地址补充限流。
+
+### 平台内一键更新
+
+页面左上角的版本标签会定期检查 GitHub 标签（对应 GHCR 软件包）。发现新版本后，管理员打开面板点击「立即更新到 vX.Y.Z」，平台会：
+
+1. 写入更新请求，页面显示排队、备份、拉取和重启进度；
+2. 更新代理用 SQLite 在线备份 API 生成 `data/backups/pre-update-<时间>.db`；
+3. 在部署目录执行 `docker compose pull exam` 拉取 GHCR 镜像；
+4. 记录旧镜像后执行 `docker compose up -d --remove-orphans exam`，重新读取 `.env` 并重建主应用容器；
+5. 等待健康检查；任一步失败时把旧镜像重新打回当前 tag 并强制重建回滚；
+6. 成功后页面自动刷新，并显示实际运行版本。
+
+- 按钮只在管理员且 `updater` 代理心跳正常时出现；更新期间服务会短暂重启，页面会继续轮询，恢复后自动刷新。
+- 自动更新要求 `.env` 保持 `EXAM_IMAGE_TAG=latest`（默认）。`v*` 标签构建时会同时更新 `latest`；如果固定为某个旧版本号，代理仍会按旧 tag 拉取，无法升级，需要改 `.env` 后手动执行 `cd /opt/examreview/docker && sudo docker compose pull exam && sudo docker compose up -d exam`。
+- GHCR 镜像若为私有，先在服务器 `docker login ghcr.io`，凭据需对更新代理容器内的 root 用户可用；公开仓库的公开包可匿名拉取。
+- 不需要平台内更新时，可以只启动主应用（`sudo docker compose up -d exam`），或停止代理（`sudo docker compose stop updater`）；页面会提示未启用自动更新。也可以使用仓库里的 `scripts/update.sh`（需要 git 克隆，非本文推荐方式）。
+- 更新代理挂载 Docker socket，权限等同于宿主机 root，请只在可信的 VPS 上启用，并限制平台管理员账号。
+
+更新或恢复前自动生成的数据库快照位于 `docker/data/backups/`，默认最多保留最近 10 份且不超过 30 天，但始终保留最新一份；可通过 `BACKUP_KEEP_COUNT`、`BACKUP_MAX_AGE_DAYS` 调整。页面左上角的版本标签会显示当前版本，并检查 GitHub 标签是否有新版本；`GITHUB_REPO` 可改检查目标，置空可关闭检查。检查不阻塞页面，GitHub 不可达时只在提示中显示失败，不影响刷题。
 
 **安全提示：** 不要把 `docker/data/`、`data/`、题库 JSON（`imports/`）和 `.env`/`docker/.env` 提交到仓库；公开仓库只包含代码与部署配置。
 
@@ -242,6 +271,8 @@ Linux 版在 Debian 11（glibc 2.31）上构建，目标系统需 glibc ≥ 2.31
 | `PORT` | `8000`；独立可执行文件端口，命令行 `--port` 优先 |
 | `PIP_INDEX_URL` | Docker 构建默认 `https://pypi.org/simple` |
 | `EXAM_IMAGE` / `EXAM_IMAGE_TAG` | Docker 使用的镜像与标签，默认 `ghcr.io/xeubad/examreview:latest` |
+| `EXAM_PORT` | Docker 对外端口，默认 `8080` |
+| `EXAM_DEPLOY_DIR` | 部署目录绝对路径，默认 `/opt/examreview`；平台一键更新在更新代理中重新执行 compose 时使用 |
 | `BACKUP_KEEP_COUNT` | `10`；自动快照最多保留份数（最新一份始终保留） |
 | `BACKUP_MAX_AGE_DAYS` | `30`；自动快照最长保留天数 |
 | `GITHUB_REPO` | `Xeubad/ExamReview`；页面更新检查查询的仓库，置空关闭 |

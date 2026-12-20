@@ -88,6 +88,8 @@ const scopeQuery = ({ subject_id, term_id, phase_id }) =>
 export const api = {
   health: () => req('/api/health'),
   updateCheck: (force = false) => req('/api/update/check' + (force ? '?force=true' : '')),
+  updateStatus: () => req('/api/update/status'),
+  applyUpdate: () => req('/api/update/apply', { method: 'POST' }),
   login: (name, password) => authReq('/api/auth/login', { name, password }),
   register: (name, password) => authReq('/api/auth/register', { name, password }),
   me: () => req('/api/auth/me'),

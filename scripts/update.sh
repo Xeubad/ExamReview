@@ -170,7 +170,9 @@ fi
 
 if [[ "$USE_BUILD" -eq 1 ]]; then
   info "本地构建镜像 $image"
-  compose build --pull || rollback
+  docker build --pull -t "$image" -f "$ROOT/docker/Dockerfile" \
+    --build-arg "PIP_INDEX_URL=$(env_value PIP_INDEX_URL https://pypi.org/simple)" \
+    "$ROOT" || rollback
 else
   info "拉取镜像 $image"
   if ! compose pull; then

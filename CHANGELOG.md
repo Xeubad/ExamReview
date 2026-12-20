@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.12.0] - 2026-12-20
+
+### Added
+- 平台内一键更新：左上角版本面板显示更新进度，管理员点击后由独立的 `updater` 代理完成 SQLite 在线备份、拉取 GHCR 镜像、`docker compose up -d --remove-orphans exam` 应用最新配置并重启；健康检查或启动失败自动回滚到旧镜像，页面轮询进度并在服务恢复后自动刷新。
+- 更新代理通过共享数据卷的控制文件与主应用通信：心跳判断代理是否在线，主应用不接触 Docker socket；更新前备份降权到 UID 1000 执行，避免以 root 打开 SQLite 产生权限不一致的 WAL/SHM 文件。
+- README 的 Docker 部署改为从 `sudo mkdir -p /opt/examreview/docker` 开始的 GHCR 镜像部署，不再要求 `git clone` 或在 VPS 构建前端。
+
+### Changed
+- 版本检查只把 GitHub 标签作为版本来源，镜像统一由 GitHub Actions 推送到 GHCR 软件包，不创建 GitHub Release。
+
 ## [0.11.0] - 2026-12-20
 
 ### Added

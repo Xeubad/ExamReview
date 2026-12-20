@@ -1,4 +1,7 @@
-"""查询 GitHub Releases/Tags，判断是否有比当前版本更新的发布。"""
+"""查询 GitHub 标签与 GHCR 软件包，判断是否有比当前版本更新的发布。
+
+本项目只通过 GitHub Actions 把镜像发布到 GHCR 软件包，不创建 GitHub Release。
+"""
 
 from __future__ import annotations
 
@@ -54,21 +57,13 @@ def _github_get(url: str):
     return json.loads(raw.decode("utf-8"))
 
 
+def package_url(repo: str) -> str:
+    name = repo.rstrip("/").split("/")[-1].lower()
+    return f"https://github.com/{repo}/pkgs/container/{name}"
+
+
 def _fetch_latest(repo: str) -> dict:
     base = f"https://api.github.com/repos/{repo}"
-    release = None
-    try:
-        release = _github_get(f"{base}/releases/latest")
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise UpdateCheckError(f"GitHub 返回 {exc.code}") from exc
-    if isinstance(release, dict) and release.get("tag_name"):
-        return {
-            "latest": str(release["tag_name"]),
-            "release_url": release.get("html_url"),
-            "published_at": release.get("published_at"),
-            "notes": (release.get("body") or "")[:2000],
-        }
     tags = _github_get(f"{base}/tags?per_page=30")
     if not isinstance(tags, list):
         raise UpdateCheckError("GitHub 标签格式不正确")
@@ -78,26 +73,18 @@ def _fetch_latest(repo: str) -> dict:
         if isinstance(item, dict) and parse_version(item.get("name"))
     ]
     if not candidates:
-        return {"latest": None, "release_url": f"https://github.com/{repo}/releases",
-                "published_at": None, "notes": ""}
+        return {"latest": None, "package_url": package_url(repo)}
     latest = max(candidates, key=lambda item: parse_version(item))
-    return {
-        "latest": latest,
-        "release_url": f"https://github.com/{repo}/releases/tag/{latest}",
-        "published_at": None,
-        "notes": "",
-    }
+    return {"latest": latest, "package_url": package_url(repo)}
 
 
-def _payload(release: dict) -> dict:
-    latest = release.get("latest")
+def _payload(info: dict) -> dict:
+    latest = info.get("latest")
     return {
         "current": APP_VERSION,
         "latest": latest,
         "has_update": is_newer(latest, APP_VERSION),
-        "release_url": release.get("release_url"),
-        "published_at": release.get("published_at"),
-        "notes": release.get("notes") or "",
+        "package_url": info.get("package_url") or package_url(GITHUB_REPO),
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "error": None,
     }
@@ -114,9 +101,7 @@ def check_for_update(force: bool = False) -> dict:
                 "current": APP_VERSION,
                 "latest": None,
                 "has_update": False,
-                "release_url": None,
-                "published_at": None,
-                "notes": "",
+                "package_url": package_url(GITHUB_REPO) if GITHUB_REPO else None,
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "error": "未配置 GITHUB_REPO，已关闭更新检查",
             }
@@ -133,9 +118,7 @@ def check_for_update(force: bool = False) -> dict:
                     "current": APP_VERSION,
                     "latest": None,
                     "has_update": False,
-                    "release_url": None,
-                    "published_at": None,
-                    "notes": "",
+                    "package_url": package_url(GITHUB_REPO) if GITHUB_REPO else None,
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                     "error": error,
                 }

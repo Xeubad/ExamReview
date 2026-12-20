@@ -36,7 +36,7 @@ SEED_DEFAULT_TAXONOMY = os.getenv("SEED_DEFAULT_TAXONOMY", "0").strip().lower() 
 BACKUP_KEEP_COUNT = max(1, int(os.getenv("BACKUP_KEEP_COUNT", "10")))
 BACKUP_MAX_AGE_DAYS = max(1, int(os.getenv("BACKUP_MAX_AGE_DAYS", "30")))
 
-# 更新检查：默认查询公开仓库的 GitHub Releases/Tags，可关闭或换成自己的仓库。
+# 更新检查：默认查询公开仓库的 GitHub 标签（对应 GHCR 软件包），可关闭或换成自己的仓库。
 GITHUB_REPO = os.getenv("GITHUB_REPO", "Xeubad/ExamReview").strip()
 UPDATE_CHECK_TTL_SECONDS = max(30, int(os.getenv("UPDATE_CHECK_TTL_SECONDS", "600")))
 UPDATE_CHECK_TIMEOUT_SECONDS = max(1, int(os.getenv("UPDATE_CHECK_TIMEOUT_SECONDS", "5")))

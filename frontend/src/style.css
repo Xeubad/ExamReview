@@ -284,16 +284,49 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
 .update-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .update-head strong { font-size: 15px; }
 .update-refresh { min-height: 32px; padding: 4px 2px; font-size: 13px; }
-.update-notes {
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid #b9d9c6;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+.update-progress > p:first-child { color: var(--accent); }
+.update-step { font-size: 13px; }
+.update-detail {
   max-height: 132px;
   overflow-y: auto;
   padding: 8px 10px;
   border-radius: 6px;
   background: var(--paper);
-  font-size: 13px;
+  font: 12px/1.6 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.update-failure {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid #eab8b2;
+  border-radius: 6px;
+  background: #fff1ef;
+}
+.update-actions { display: flex; }
+.update-apply {
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+}
+.update-apply:hover:not(:disabled) { background: #104c35; }
 .update-hint { font-size: 13px; }
 .update-hint code { font-family: var(--mono); color: var(--accent); }
 .update-error { color: #9c2d24; font-size: 13px; }
