@@ -1,11 +1,14 @@
 <script setup>
 import { computed, ref } from 'vue'
 import {
+  classesOfSchool,
+  currentClass,
   currentPhase,
   currentSchool,
   currentSubject,
   currentTerm,
   phasesOfTerm,
+  setClass,
   setPhase,
   setSchool,
   setSubject,
@@ -16,9 +19,9 @@ import {
 } from '../store'
 
 const expanded = ref(!window.matchMedia('(max-width: 700px)').matches)
+const publicCount = computed(() => (currentSchool.value?.question_count || 0) - classesOfSchool.value.reduce((sum, group) => sum + group.question_count, 0))
 const scopeLabel = computed(() =>
-  [currentSchool.value, currentSubject.value, currentTerm.value, currentPhase.value]
-    .map((node) => node?.name)
+  [currentSchool.value?.name, currentSchool.value && (currentClass.value?.name || '公共题库'), currentSubject.value?.name, currentTerm.value?.name, currentPhase.value?.name]
     .filter(Boolean)
     .join(' · '),
 )
@@ -46,6 +49,18 @@ const scopeLabel = computed(() =>
           @click="setSchool(school.id)"
         >
           {{ school.name }} <span class="scope-count">{{ school.question_count }}</span>
+        </button>
+      </div>
+    </div>
+    <div v-if="classesOfSchool.length" class="scope-row">
+      <span id="class-label" class="scope-label">班级</span>
+      <div class="scope-options" role="group" aria-labelledby="class-label">
+        <button class="scope-button" :aria-pressed="store.scope.class_id === null" @click="setClass(null)">
+          公共题库 <span class="scope-count">{{ publicCount }}</span>
+        </button>
+        <button v-for="group in classesOfSchool" :key="group.id" class="scope-button"
+          :class="{ empty: !group.question_count }" :aria-pressed="store.scope.class_id === group.id" @click="setClass(group.id)">
+          {{ group.name }} <span class="scope-count">{{ group.question_count }}</span>
         </button>
       </div>
     </div>
@@ -80,7 +95,7 @@ const scopeLabel = computed(() =>
         >
           {{ subject.name }} <span class="scope-count">{{ subject.question_count }}</span>
         </button>
-        <span v-if="!subjectsOfScope.length" class="scope-note">所选学期下暂无科目</span>
+        <span v-if="!subjectsOfScope.length" class="scope-note">{{ store.termFilter.length ? '所选学期下暂无科目' : '当前题库暂无科目' }}</span>
       </div>
     </div>
     <div v-if="phasesOfTerm.length" class="scope-row secondary-scope">

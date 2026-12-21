@@ -1,9 +1,9 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
-import { currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, store } from '../../store'
+import { currentClass, currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, setClass, setSchool, store } from '../../store'
 
 const fileInput = ref(null)
 const uploading = ref(false)
@@ -15,36 +15,54 @@ const restoreInput = ref(null)
 const restoring = ref(false)
 const restoreResult = ref(null)
 
-const schoolLabel = computed(() => currentSchool.value?.name || '未选择学校')
+const mode = ref('package')
+const schoolId = ref(currentSchool.value?.id ?? null)
+const classId = ref(currentClass.value?.id ?? null)
+const importClasses = computed(() => (store.taxonomy.classes || []).filter((item) => item.school_id === schoolId.value))
+const targetSchool = computed(() => store.taxonomy.schools.find((item) => item.id === schoolId.value))
+const targetClass = computed(() => importClasses.value.find((item) => item.id === classId.value))
+const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boolean(targetSchool.value && (classId.value === null || targetClass.value)))
+const resultTarget = ref('')
+const importedBranch = ref(null)
+
+watch(schoolId, () => { classId.value = null }, { flush: 'sync' })
 
 const scopeLabel = computed(() =>
   scopeReady.value
-    ? `${currentSchool.value?.name} / ${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}`
+    ? `${currentSchool.value?.name} / ${currentClass.value?.name || '公共题库'} / ${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}`
     : '未选择范围',
 )
 
 function importParams() {
-  const params = {}
-  if (currentSchool.value) params.school_id = currentSchool.value.id
-  if (scopeReady.value) {
-    params.subject_id = store.scope.subject_id
-    params.term_id = store.scope.term_id
-    params.phase_id = store.scope.phase_id
+  if (mode.value === 'scope') {
+    const { subject_id, term_id, phase_id } = store.scope
+    return { subject_id, term_id, phase_id }
   }
-  return params
+  return classId.value === null ? { school_id: schoolId.value } : { school_id: schoolId.value, class_id: classId.value }
+}
+
+function openImportedBranch() {
+  if (!importedBranch.value) return
+  setSchool(importedBranch.value.school_id)
+  setClass(importedBranch.value.class_id ?? null)
 }
 
 async function upload(file) {
   if (!file) return
-  if (!currentSchool.value) {
-    error.value = '请先选择学校'
+  if (!canImport.value) {
+    error.value = '请先选择有效的导入目标'
     return
   }
   uploading.value = true
   error.value = ''
   result.value = null
+  const params = importParams()
+  const branch = mode.value === 'package' ? params : null
+  const label = branch ? `${targetSchool.value.name} / ${targetClass.value?.name || '公共题库'}` : scopeLabel.value
   try {
-    result.value = await api.importFile(file, importParams())
+    result.value = await api.importFile(file, params)
+    importedBranch.value = branch
+    resultTarget.value = label
     await loadTaxonomy()
     const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
     notify(`已导入 ${result.value.imported} 题${made}`)
@@ -122,12 +140,15 @@ async function importPasted() {
 }
 
 async function downloadSchoolExport() {
-  if (!currentSchool.value) return
-  const safeName = currentSchool.value.name.replace(/[\\/:*?"<>|]/g, '_')
+  const school = mode.value === 'package' ? targetSchool.value : currentSchool.value
+  const group = mode.value === 'package' ? targetClass.value : currentClass.value
+  if (!school) return
+  const safeName = `${school.name}-${group?.name || '公共题库'}`.replace(/[\\/:*?"<>|]/g, '_')
   try {
     await api.downloadExportSchool(
-      currentSchool.value.id,
+      school.id,
       `exam-questions-${safeName}.json`,
+      group?.id ?? null,
     )
   } catch (err) {
     error.value = err.message
@@ -176,21 +197,43 @@ async function restore(event) {
     <section class="panel">
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
-        导入到学校：{{ schoolLabel }}。带科目/学期/范围的文件（如 imports 中的期中、期末 JSON 题包）会按文件分类导入，
-        缺少的分类自动新建；没有分类信息的文件导入到当前范围 {{ scopeLabel }}（需先选好范围）。
+        带科目、学期和范围的题包可按班级或公共题库导入，缺少的下级分类自动新建；不带分类的题目请选择「导入当前范围」。
         支持 JSON / CSV / XLSX，也支持 QuizMaster 的题目格式（content + options + answerText）。
         同一范围内题干重复会自动跳过，不同范围可重复导入。
       </p>
+      <div class="form-actions">
+        <label>导入方式
+          <select v-model="mode" :disabled="uploading">
+            <option value="package">按文件分类导入</option>
+            <option value="scope">导入当前范围</option>
+          </select>
+        </label>
+        <template v-if="mode === 'package'">
+          <label>目标学校
+            <select v-model="schoolId" :disabled="uploading">
+              <option :value="null" disabled>请选择学校</option>
+              <option v-for="school in store.taxonomy.schools" :key="school.id" :value="school.id">{{ school.name }}</option>
+            </select>
+          </label>
+          <label>目标班级
+            <select v-model="classId" :disabled="uploading || !targetSchool">
+              <option :value="null">公共题库</option>
+              <option v-for="group in importClasses" :key="group.id" :value="group.id">{{ group.name }}</option>
+            </select>
+          </label>
+        </template>
+        <span v-else>{{ scopeLabel }}</span>
+      </div>
       <div class="form-actions">
         <input
           ref="fileInput"
           type="file"
           accept=".json,.csv,.xlsx,.html,.htm"
-          :disabled="uploading"
+          :disabled="uploading || !canImport"
           @change="onFile"
         />
-        <button class="secondary-button" :disabled="!currentSchool" @click="downloadSchoolExport">
-          导出本校全部题库
+        <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !currentSchool" @click="downloadSchoolExport">
+           导出当前题库分支
         </button>
       </div>
       <p v-if="uploading" class="state-message">正在导入…</p>
@@ -199,7 +242,7 @@ async function restore(event) {
         <p>
           共 {{ result.total }} 条：导入 {{ result.imported }}，跳过 {{ result.skipped }}（同一范围已存在相同题干）。
           <template v-if="result.created">新建 {{ result.created }} 个分类。</template>
-          <template v-else-if="result.mode === 'school'">已按文件分类导入本校。</template>
+          目标：{{ resultTarget }}。
         </p>
         <details v-if="result.skipped_items?.length">
           <summary>查看跳过的题目（{{ result.skipped_items.length }}）</summary>
@@ -209,7 +252,7 @@ async function restore(event) {
             </li>
           </ul>
         </details>
-        <p><RouterLink class="secondary-button" to="/">去背题</RouterLink></p>
+        <p><RouterLink class="secondary-button" to="/" @click="openImportedBranch">去背题</RouterLink></p>
       </div>
     </section>
 
@@ -227,7 +270,7 @@ async function restore(event) {
       />
       <div class="form-actions">
         <button class="secondary-button" :disabled="!pasted.trim()" @click="parsePasted">解析预览</button>
-        <button class="search-button" :disabled="!preview || uploading" @click="importPasted">导入解析结果</button>
+        <button class="search-button" :disabled="!preview || uploading || !canImport" @click="importPasted">导入解析结果</button>
       </div>
       <div v-if="preview" class="preview">
         <p class="search-help">

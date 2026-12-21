@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { defaultScope, normalizeScope, richest, scopeOfSubject, subjectsInTerms, subjectsOfSchool, termNames } from './scope.js'
+import { defaultScope, normalizeScope, richest, scopeOfBranch, scopeOfSubject, subjectsInTerms, subjectsOfSchool, termNames } from './scope.js'
 
 const taxonomy = {
   schools: [
@@ -25,6 +25,22 @@ const taxonomy = {
   ],
 }
 
+test('班级和公共题库的同名学期与科目不混在一起', () => {
+  const bank = {
+    ...taxonomy,
+    classes: [{ id: 50, school_id: 2 }, { id: 51, school_id: 2 }],
+    subjects: [...taxonomy.subjects, { id: 52, school_id: 2, class_id: 50, name: '操作系统' }],
+    terms: [...taxonomy.terms, { id: 53, subject_id: 52, name: '2026-2027-1', question_count: 100 }],
+  }
+  assert.deepEqual(termNames(bank, 2), [{ name: '2026-2027-1', question_count: 0 }])
+  assert.deepEqual(termNames(bank, 2, 50), [{ name: '2026-2027-1', question_count: 100 }])
+  assert.deepEqual(subjectsInTerms(bank, 2, ['2026-2027-1'], 50).map((s) => s.id), [52])
+  const empty = { school_id: 2, class_id: 51, subject_id: null, term_id: null, phase_id: null }
+  assert.deepEqual(scopeOfBranch(bank, 2, 51), empty)
+  assert.deepEqual(normalizeScope(bank, empty), empty)
+  assert.equal(normalizeScope(bank, { school_id: 2, class_id: 50, subject_id: 20, term_id: 22, phase_id: 24 }), null)
+})
+
 test('subjectsOfSchool 只返回该校科目', () => {
   assert.deepEqual(subjectsOfSchool(taxonomy, 2).map((s) => s.id), [20, 21])
   assert.deepEqual(subjectsOfSchool(taxonomy, 3), [])
@@ -32,7 +48,7 @@ test('subjectsOfSchool 只返回该校科目', () => {
 
 test('旧 scope 无 school_id 时由科目推导', () => {
   const scope = normalizeScope(taxonomy, { subject_id: 20, term_id: 22, phase_id: 24 })
-  assert.deepEqual(scope, { school_id: 2, subject_id: 20, term_id: 22, phase_id: 24 })
+  assert.deepEqual(scope, { school_id: 2, class_id: null, subject_id: 20, term_id: 22, phase_id: 24 })
 })
 
 test('跨校、链断裂的 scope 被拒绝', () => {
@@ -50,12 +66,14 @@ test('跨校、链断裂的 scope 被拒绝', () => {
 test('defaultScope 跳过无学期/无阶段的科目与空学校', () => {
   assert.deepEqual(defaultScope(taxonomy), {
     school_id: 1,
+    class_id: null,
     subject_id: 10,
     term_id: 11,
     phase_id: 12,
   })
   assert.deepEqual(defaultScope({ schools: [], subjects: [], terms: [], phases: [] }), {
     school_id: null,
+    class_id: null,
     subject_id: null,
     term_id: null,
     phase_id: null,
@@ -88,18 +106,21 @@ test('默认范围与切换科目都落在有题目的学期和阶段上', () =>
   }
   assert.deepEqual(defaultScope(bank), {
     school_id: 1,
+    class_id: null,
     subject_id: 2,
     term_id: 3,
     phase_id: 3,
   })
   assert.deepEqual(scopeOfSubject(bank, bank.subjects[1]), {
     school_id: 1,
+    class_id: null,
     subject_id: 2,
     term_id: 3,
     phase_id: 3,
   })
   assert.deepEqual(scopeOfSubject(bank, bank.subjects[0]), {
     school_id: 1,
+    class_id: null,
     subject_id: 1,
     term_id: 1,
     phase_id: 1,
@@ -145,12 +166,14 @@ test('选科目时学期跟着勾选项走', () => {
   const os = termBank.subjects[0]
   assert.deepEqual(scopeOfSubject(termBank, os, ['下学期']), {
     school_id: 1,
+    class_id: null,
     subject_id: 1,
     term_id: 2,
     phase_id: 2,
   })
   assert.deepEqual(scopeOfSubject(termBank, os, ['上学期', '下学期']), {
     school_id: 1,
+    class_id: null,
     subject_id: 1,
     term_id: 1,
     phase_id: 1,
@@ -158,6 +181,7 @@ test('选科目时学期跟着勾选项走', () => {
   // 勾的学期这门课没有：退回它自己题量最多的学期
   assert.deepEqual(scopeOfSubject(termBank, termBank.subjects[1], ['上学期']), {
     school_id: 1,
+    class_id: null,
     subject_id: 2,
     term_id: 3,
     phase_id: 3,

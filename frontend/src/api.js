@@ -108,7 +108,10 @@ export const api = {
   deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
   copyQuestions: (body) => req('/api/questions/copy', json('POST', body)),
   clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
-  exportSchoolUrl: (schoolId) => '/api/export?school_id=' + schoolId,
+  exportSchoolUrl: (schoolId, classId) => '/api/export?' + new URLSearchParams({
+    school_id: schoolId,
+    ...(classId === undefined ? {} : classId === null ? { public_only: true } : { class_id: classId }),
+  }),
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
@@ -136,7 +139,7 @@ export const api = {
     return res.blob()
   },
   restore: (file) => upload('/api/restore', file),
-  downloadExportSchool: async (schoolId, filename) =>
-    saveBlob(await (await fetchWithAuth(api.exportSchoolUrl(schoolId))).blob(), filename),
+  downloadExportSchool: async (schoolId, filename, classId) =>
+    saveBlob(await (await fetchWithAuth(api.exportSchoolUrl(schoolId, classId))).blob(), filename),
   downloadBackup: async () => saveBlob(await api.backup(), 'exam-backup.db'),
 }

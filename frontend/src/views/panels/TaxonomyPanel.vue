@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 
 import { api } from '../../api.js'
+import { subjectsOfSchool } from '../../lib/scope.js'
 import { loadTaxonomy, notify, store } from '../../store'
 
 const busy = ref(false)
@@ -14,13 +15,17 @@ const editingId = ref(0)
 const editingName = ref('')
 
 const schools = computed(() => store.taxonomy?.schools || [])
-const subjects = computed(() => store.taxonomy?.subjects || [])
-
 const groups = computed(() =>
   schools.value.map((school) => ({
     ...school,
-    subjects: subjects.value
-      .filter((subject) => subject.school_id === school.id)
+    branches: [
+      { id: null, name: '公共题库' },
+      ...(store.taxonomy?.classes || []).filter((group) => group.school_id === school.id),
+    ].map((group) => ({
+      ...group,
+      key: `branch:${school.id}:${group.id ?? 'public'}`,
+      question_count: group.question_count ?? subjectsOfSchool(store.taxonomy, school.id).reduce((sum, subject) => sum + subject.question_count, 0),
+      subjects: subjectsOfSchool(store.taxonomy, school.id, group.id)
       .map((subject) => ({
         ...subject,
         terms: (store.taxonomy?.terms || [])
@@ -30,6 +35,7 @@ const groups = computed(() =>
             phases: (store.taxonomy?.phases || []).filter((phase) => phase.term_id === term.id),
           })),
       })),
+    })),
   })),
 )
 
@@ -50,14 +56,14 @@ function expand(key) {
   collapsed.value = next
 }
 
-function isAdding(kind, parentId) {
-  return adding.value?.kind === kind && adding.value?.parentId === parentId
+function isAdding(kind, parentId, classId = null) {
+  return adding.value?.kind === kind && adding.value?.parentId === parentId && adding.value?.classId === classId
 }
 
-function startAdd(kind, parentId, parentKey) {
+function startAdd(kind, parentId, parentKey, classId = null) {
   error.value = ''
   cancelRename()
-  adding.value = { kind, parentId }
+  adding.value = { kind, parentId, classId }
   addingName.value = ''
   if (parentKey) expand(parentKey)
 }
@@ -76,6 +82,7 @@ async function submitAdd() {
   }
   const body = { kind: adding.value.kind, name }
   if (adding.value.kind !== 'school') body.parent_id = adding.value.parentId
+  if (adding.value.classId !== null) body.class_id = adding.value.classId
   busy.value = true
   error.value = ''
   try {
@@ -151,7 +158,7 @@ async function remove(node, label) {
     : `删除分类「${label}」？`
   if (!window.confirm(message)) return
   try {
-    await api.deleteTaxonomy(`${node.kind}s`, node.id, count > 0)
+    await api.deleteTaxonomy(node.kind === 'class' ? 'classes' : `${node.kind}s`, node.id, count > 0)
     await loadTaxonomy()
     notify('分类已删除')
   } catch (err) {
@@ -213,22 +220,49 @@ async function remove(node, label) {
               <strong class="tax-name">{{ school.name }}</strong>
               <span class="tax-count">{{ school.question_count }} 题</span>
               <div class="tax-actions">
-                <button class="text-button" @click="startAdd('subject', school.id, `school:${school.id}`)">＋科目</button>
+                 <button class="text-button" @click="startAdd('class', school.id, `school:${school.id}`)">＋班级</button>
                 <button class="text-button" @click="startRename('schools', school)">改名</button>
                 <button class="text-button danger" @click="remove({ ...school, kind: 'school' }, school.name)">删除</button>
               </div>
             </template>
           </header>
 
-          <form v-if="isAdding('subject', school.id)" class="tax-add tax-add-child" @submit.prevent="submitAdd">
-            <input v-model="addingName" maxlength="100" placeholder="科目名称" :aria-label="`在「${school.name}」下新增科目`" />
+           <form v-if="isAdding('class', school.id)" class="tax-add tax-add-child" @submit.prevent="submitAdd">
+             <input v-model="addingName" maxlength="100" placeholder="班级名称" :aria-label="`在「${school.name}」下新增班级`" />
             <button class="search-button" :disabled="busy">创建</button>
             <button type="button" class="text-button" @click="cancelAdd">取消</button>
           </form>
 
-          <div v-if="!isCollapsed(`school:${school.id}`)" class="tax-school-body">
-            <p v-if="!school.subjects.length" class="tax-empty">还没有科目，点上方「＋科目」添加。</p>
-            <article v-for="subject in school.subjects" :key="subject.id" class="tax-subject">
+           <div v-if="!isCollapsed(`school:${school.id}`)" class="tax-school-body">
+           <section v-for="branch in school.branches" :key="branch.key" class="tax-subject">
+             <div class="tax-row tax-subject-row">
+               <button class="tax-toggle" :aria-expanded="!isCollapsed(branch.key)" :aria-label="`切换「${branch.name}」`" @click="toggle(branch.key)">{{ isCollapsed(branch.key) ? '▸' : '▾' }}</button>
+               <span v-if="branch.id" class="tax-level">班级</span>
+               <form v-if="branch.id && isEditing('classes', branch.id)" class="tax-add" @submit.prevent="saveRename('classes', branch)">
+                 <input v-model="editingName" class="rename-input" maxlength="100" :aria-label="`把班级「${branch.name}」改成`" @keyup.esc="cancelRename" />
+                 <button class="text-button" :disabled="busy">保存</button>
+                 <button type="button" class="text-button" @click="cancelRename">取消</button>
+               </form>
+               <template v-else>
+                 <strong class="tax-name">{{ branch.name }}</strong>
+                 <span class="tax-count">{{ branch.question_count }} 题</span>
+                 <div class="tax-actions">
+                   <button class="text-button" @click="startAdd('subject', school.id, branch.key, branch.id)">＋科目</button>
+                   <template v-if="branch.id">
+                     <button class="text-button" @click="startRename('classes', branch)">改名</button>
+                     <button class="text-button danger" @click="remove({ ...branch, kind: 'class' }, branch.name)">删除</button>
+                   </template>
+                 </div>
+               </template>
+             </div>
+             <div v-if="!isCollapsed(branch.key)" class="tax-terms">
+             <form v-if="isAdding('subject', school.id, branch.id)" class="tax-add tax-add-child" @submit.prevent="submitAdd">
+               <input v-model="addingName" maxlength="100" placeholder="科目名称" :aria-label="`在「${branch.name}」下新增科目`" />
+               <button class="search-button" :disabled="busy">创建</button>
+               <button type="button" class="text-button" @click="cancelAdd">取消</button>
+             </form>
+             <p v-if="!branch.subjects.length" class="tax-empty">还没有科目，点上方「＋科目」添加。</p>
+             <article v-for="subject in branch.subjects" :key="subject.id" class="tax-subject">
               <div class="tax-row tax-subject-row">
                 <button
                   class="tax-toggle"
@@ -336,8 +370,10 @@ async function remove(node, label) {
                   </div>
                 </div>
               </div>
-            </article>
-          </div>
+             </article>
+             </div>
+           </section>
+           </div>
         </article>
       </div>
     </section>

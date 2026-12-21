@@ -477,12 +477,18 @@ def _export_row(row) -> dict:
 @router.get("/export", dependencies=[Depends(require_admin)])
 def export_questions(
     school_id: int | None = Query(None, ge=1),
+    class_id: int | None = Query(None, ge=1),
+    public_only: bool = False,
     subject_id: int | None = Query(None),
     term_id: int | None = Query(None),
     phase_id: int | None = Query(None),
     conn=Depends(get_db),
 ):
     provided = [v for v in (subject_id, term_id, phase_id) if v is not None]
+    if (class_id is not None or public_only) and school_id is None:
+        raise HTTPException(status_code=400, detail="按分支导出时必须指定学校")
+    if class_id is not None and public_only:
+        raise HTTPException(status_code=400, detail="只能选择一个导出分支")
     if school_id is not None and provided:
         raise HTTPException(status_code=400, detail="按学校导出时不能再指定科目、学期和阶段")
     if provided and len(provided) != 3:
@@ -503,9 +509,16 @@ def export_questions(
         row = conn.execute("SELECT name FROM schools WHERE id = ?", (school_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="学校不存在")
+        if class_id is not None and not conn.execute(
+            "SELECT 1 FROM classes WHERE school_id=? AND id=?", (school_id, class_id)
+        ).fetchone():
+            raise HTTPException(status_code=404, detail="该学校下不存在此班级")
         school_name = row[0]
         sql += " WHERE sc.id = ?"
         params.append(school_id)
+        if class_id is not None or public_only:
+            sql += " AND s.class_id IS ?"
+            params.append(class_id)
     elif provided:
         sql += " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
         params = [subject_id, term_id, phase_id]

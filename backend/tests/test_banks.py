@@ -32,6 +32,13 @@ def test_class_import_targets_only_selected_branch():
         assert scopes == {None: 1, group: 1}
         assert not any(item['school_id'] == other for item in tax['subjects'])
 
+        class_export = c.get('/api/export', params=branch)
+        assert class_export.status_code == 200, class_export.text
+        assert len(class_export.json()['questions']) == 1
+        assert len(c.get('/api/export', params={'school_id': school, 'public_only': True}).json()['questions']) == 1
+        assert len(c.get('/api/export', params={'school_id': school}).json()['questions']) == 2
+        assert c.get('/api/export', params={'school_id': other, 'class_id': group}).status_code == 404
+
 
 def test_practice_entire_bank(tmp_path, monkeypatch):
     names = [

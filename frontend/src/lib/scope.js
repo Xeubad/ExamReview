@@ -1,10 +1,10 @@
-export function subjectsOfSchool(taxonomy, schoolId) {
-  return (taxonomy?.subjects || []).filter((subject) => subject.school_id === schoolId)
+export function subjectsOfSchool(taxonomy, schoolId, classId = null) {
+  return (taxonomy?.subjects || []).filter((subject) => subject.school_id === schoolId && (subject.class_id ?? null) === classId)
 }
 
 /** 学期复选框的选项：同一学校下按学期名去重，题量累加。 */
-export function termNames(taxonomy, schoolId) {
-  const subjectIds = new Set(subjectsOfSchool(taxonomy, schoolId).map((subject) => subject.id))
+export function termNames(taxonomy, schoolId, classId = null) {
+  const subjectIds = new Set(subjectsOfSchool(taxonomy, schoolId, classId).map((subject) => subject.id))
   const byName = new Map()
   for (const term of taxonomy?.terms || []) {
     if (!subjectIds.has(term.subject_id)) continue
@@ -16,8 +16,8 @@ export function termNames(taxonomy, schoolId) {
 }
 
 /** 勾了学期就只留有这些学期的科目；一个都没勾就是全部。 */
-export function subjectsInTerms(taxonomy, schoolId, names = []) {
-  const subjects = subjectsOfSchool(taxonomy, schoolId)
+export function subjectsInTerms(taxonomy, schoolId, names = [], classId = null) {
+  const subjects = subjectsOfSchool(taxonomy, schoolId, classId)
   if (!names.length) return subjects
   const wanted = new Set(names)
   const subjectIds = new Set(
@@ -43,12 +43,18 @@ export function normalizeScope(taxonomy, saved) {
   const subject = subjects.find((item) => item.id === saved.subject_id)
   const term = terms.find((item) => item.id === saved.term_id)
   const phase = phases.find((item) => item.id === saved.phase_id)
-  if (!subject || !term || !phase) return null
-  if (term.subject_id !== subject.id || phase.term_id !== term.id) return null
-  const schoolId = subject.school_id ?? null
+  const schoolId = subject?.school_id ?? saved.school_id ?? null
   if (!schoolId) return null
   if (saved.school_id != null && saved.school_id !== schoolId) return null
-  return { school_id: schoolId, subject_id: subject.id, term_id: term.id, phase_id: phase.id }
+  const classId = subject ? subject.class_id ?? null : saved.class_id ?? null
+  if ('class_id' in saved && saved.class_id !== classId) return null
+  if (!(taxonomy?.schools || []).some((item) => item.id === schoolId)) return null
+  if (classId !== null && !(taxonomy?.classes || []).some((item) => item.id === classId && item.school_id === schoolId)) return null
+  if (!saved.subject_id) return scopeOfBranch(taxonomy, schoolId, classId)
+  if (!subject) return null
+  if (!saved.term_id || !saved.phase_id) return scopeOfSubject(taxonomy, subject)
+  if (!term || !phase || term.subject_id !== subject.id || phase.term_id !== term.id) return null
+  return { school_id: schoolId, class_id: classId, subject_id: subject.id, term_id: term.id, phase_id: phase.id }
 }
 
 /** 科目下的学期与阶段各取题量最多的那一个，避免切科目后落在空范围上。 */
@@ -61,9 +67,17 @@ export function scopeOfSubject(taxonomy, subject, names = []) {
   const phase = term ? richest(phases.filter((item) => item.term_id === term.id)) : null
   return {
     school_id: subject.school_id ?? null,
+    class_id: subject.class_id ?? null,
     subject_id: subject.id,
     term_id: term ? term.id : null,
     phase_id: phase ? phase.id : null,
+  }
+}
+
+export function scopeOfBranch(taxonomy, schoolId, classId = null) {
+  const subject = richest(subjectsOfSchool(taxonomy, schoolId, classId))
+  return subject ? scopeOfSubject(taxonomy, subject) : {
+    school_id: schoolId, class_id: classId, subject_id: null, term_id: null, phase_id: null,
   }
 }
 
@@ -79,5 +93,5 @@ export function defaultScope(taxonomy) {
     const scope = scopeOfSubject(taxonomy, subject)
     if (scope.term_id && scope.phase_id) return scope
   }
-  return { school_id: null, subject_id: null, term_id: null, phase_id: null }
+  return scopeOfBranch(taxonomy, schools[0]?.id ?? null)
 }

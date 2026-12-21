@@ -5,6 +5,7 @@ import {
   defaultScope,
   normalizeScope,
   richest,
+  scopeOfBranch,
   scopeOfSubject,
   subjectsInTerms,
   termNames,
@@ -17,9 +18,9 @@ const FILTER_KEY = 'exam-term-filter'
 function readSavedScope() {
   try {
     const saved = JSON.parse(localStorage.getItem(SCOPE_KEY) || 'null')
-    if (saved && saved.subject_id && saved.term_id && saved.phase_id) return saved
+    if (saved && (saved.subject_id || saved.school_id)) return saved
   } catch {}
-  return { school_id: null, subject_id: null, term_id: null, phase_id: null }
+  return { school_id: null, class_id: null, subject_id: null, term_id: null, phase_id: null }
 }
 
 function readSavedTermFilter() {
@@ -41,7 +42,7 @@ function readSavedUser() {
 export const store = reactive({
   token: getToken(),
   user: readSavedUser(),
-  taxonomy: { schools: [], subjects: [], terms: [], phases: [] },
+  taxonomy: { schools: [], classes: [], subjects: [], terms: [], phases: [] },
   scope: readSavedScope(),
   termFilter: readSavedTermFilter(),
   ready: false,
@@ -61,10 +62,10 @@ export const store = reactive({
 
 export const isAdmin = computed(() => store.user?.role === 'admin')
 
-export const termOptions = computed(() => termNames(store.taxonomy, store.scope.school_id))
+export const termOptions = computed(() => termNames(store.taxonomy, store.scope.school_id, store.scope.class_id))
 
 export const subjectsOfScope = computed(() =>
-  subjectsInTerms(store.taxonomy, store.scope.school_id, store.termFilter),
+  subjectsInTerms(store.taxonomy, store.scope.school_id, store.termFilter, store.scope.class_id),
 )
 
 export const phasesOfTerm = computed(() => {
@@ -75,6 +76,8 @@ export const phasesOfTerm = computed(() => {
 export const currentSchool = computed(
   () => store.taxonomy.schools.find((s) => s.id === store.scope.school_id) || null,
 )
+export const classesOfSchool = computed(() => (store.taxonomy.classes || []).filter((item) => item.school_id === store.scope.school_id))
+export const currentClass = computed(() => classesOfSchool.value.find((item) => item.id === store.scope.class_id) || null)
 export const currentSubject = computed(
   () => store.taxonomy.subjects.find((s) => s.id === store.scope.subject_id) || null,
 )
@@ -106,7 +109,7 @@ export function logout() {
   store.token = ''
   store.user = null
   store.ready = false
-  store.taxonomy = { schools: [], subjects: [], terms: [], phases: [] }
+  store.taxonomy = { schools: [], classes: [], subjects: [], terms: [], phases: [] }
   store.update = {
     current: '',
     latest: null,
@@ -169,10 +172,12 @@ export async function loadTaxonomy() {
   try {
     store.taxonomy = await api.taxonomy()
     store.token = getToken()
-    const known = new Set(store.taxonomy.terms.map((term) => term.name))
+    const saved = store.scope
+    const fallback = normalizeScope(store.taxonomy, { school_id: saved.school_id, class_id: saved.class_id ?? null })
+    store.scope = normalizeScope(store.taxonomy, saved) || fallback || defaultScope(store.taxonomy)
+    const known = new Set(termOptions.value.map((term) => term.name))
     store.termFilter = store.termFilter.filter((name) => known.has(name))
     saveTermFilter()
-    store.scope = normalizeScope(store.taxonomy, store.scope) || defaultScope(store.taxonomy)
     reconcileScope()
     saveScope()
     store.ready = true
@@ -240,14 +245,18 @@ export function toggleTermName(name) {
 }
 
 export function setSchool(id) {
-  store.scope.school_id = id
-  const first = richest(subjectsOfScope.value)
-  if (first) applySubject(first.id)
-  else {
-    store.scope.subject_id = null
-    store.scope.term_id = null
-    store.scope.phase_id = null
-  }
+  if (id !== store.scope.school_id) selectBranch(id, null)
+}
+
+export function setClass(id) {
+  if (id === store.scope.class_id || (id !== null && !classesOfSchool.value.some((item) => item.id === id))) return
+  selectBranch(store.scope.school_id, id)
+}
+
+function selectBranch(schoolId, classId) {
+  store.termFilter = []
+  store.scope = scopeOfBranch(store.taxonomy, schoolId, classId)
+  saveTermFilter()
   saveScope()
 }
 
