@@ -7,6 +7,7 @@ defineEmits(['logout'])
 
 const links = computed(() => [
   { to: '/', label: '背题' },
+  { to: '/code-review', label: '代码背题' },
   { to: '/quiz', label: '刷题' },
   { to: '/simulation', label: '模拟' },
   { to: '/wrong', label: '错题本' },
