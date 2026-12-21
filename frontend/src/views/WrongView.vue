@@ -7,7 +7,7 @@ import QuestionOptions from '../components/QuestionOptions.vue'
 import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import { api } from '../api.js'
-import { TYPE_LABELS, answerText } from '../lib/quiz.js'
+import { TYPE_LABELS } from '../lib/quiz.js'
 import { currentPhase, currentSubject, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -147,12 +147,14 @@ onMounted(() => load())
             :question="item"
             :model-value="[]"
           />
-          <div class="answer">
+          <div v-if="!item.options.length || item.explanation" class="answer">
             <span class="answer-label">答案</span>
-            <QuestionText :text="item.answer" />
-            <QuestionText v-if="item.explanation" :text="item.explanation" />
+            <div>
+              <QuestionText v-if="!item.options.length" :text="item.answer" />
+              <QuestionText v-if="item.explanation" :text="item.explanation" />
+            </div>
           </div>
-          <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}；正确答案：{{ answerText(item) }}</p>
+          <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}</p>
         </article>
       </div>
 
