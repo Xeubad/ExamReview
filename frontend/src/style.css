@@ -528,6 +528,11 @@ input[type='file'] { max-width: 100%; }
 .study-stem { font-size: 19px; }
 .study-answer { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--paper); border-radius: 8px; }
 .study-answer > strong { font-size: 14px; color: var(--muted); }
+.study-fill { display: flex; flex-direction: column; gap: 6px; }
+.study-fill-label { font-size: 13px; font-weight: 600; color: var(--muted); }
+.study-fill input { width: 100%; }
+.study-your-answer { padding: 8px 10px; background: var(--surface); border-radius: 6px; line-height: 1.6; }
+.study-your-answer span { margin-right: 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .study-verdict { font-size: 15px; font-weight: 600; }
 .study-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
 .study-actions button { min-height: 50px; font-size: 16px; font-weight: 600; }

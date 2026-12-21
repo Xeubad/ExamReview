@@ -25,6 +25,7 @@ const cards = ref([])
 const available = ref(0)
 const cardIndex = ref(0)
 const chosen = ref([])
+const typedAnswer = ref('')
 const revealed = ref(false)
 const cardLoading = ref(false)
 const cardError = ref('')
@@ -48,6 +49,7 @@ async function loadCards() {
   available.value = 0
   cardIndex.value = 0
   chosen.value = []
+  typedAnswer.value = ''
   revealed.value = false
   finished.value = false
   cardError.value = ''
@@ -82,6 +84,7 @@ function go(delta) {
   }
   cardIndex.value = next
   chosen.value = []
+  typedAnswer.value = ''
   revealed.value = false
 }
 
@@ -288,6 +291,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
 
           <QuestionText class="study-stem" :text="card.stem" />
+          <label v-if="!revealed && card.type === 'fill'" class="study-fill">
+            <span class="study-fill-label">填写答案</span>
+            <input
+              v-model="typedAnswer"
+              type="text"
+              placeholder="输入你的答案后再看答案"
+              enterkeyhint="done"
+              autocomplete="off"
+              @keyup.enter="reveal"
+            />
+          </label>
           <QuestionOptions
             v-if="card.options.length && !revealed"
             :question="card"
@@ -300,6 +314,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <strong>{{ !card.options.length ? '答案' : '结果' }}</strong>
             <p v-if="verdict !== null" class="study-verdict" :class="verdict ? 'text-correct' : 'text-wrong'">
               {{ verdict ? '答对了' : '答错了' }}
+            </p>
+            <p v-if="card.type === 'fill' && typedAnswer.trim()" class="study-your-answer">
+              <span>你的答案</span>{{ typedAnswer }}
             </p>
             <QuestionOptions
               v-if="card.options.length"
@@ -319,7 +336,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
           <div class="study-nav">
             <button class="btn-text" :disabled="cardIndex === 0" @click="go(-1)">← 上一题</button>
-            <span class="study-hint">{{ !card.options.length ? '空格看答案' : '点选项看结果' }} · ← → 翻题</span>
+            <span class="study-hint">{{ card.type === 'fill' ? '输入后点「看答案」' : (!card.options.length ? '空格看答案' : '点选项看结果') }} · ← → 翻题</span>
             <button class="btn-text" @click="go(1)">{{ cardIndex + 1 >= cards.length ? '过完这一批' : '下一题 →' }}</button>
           </div>
           <div v-if="!revealed" class="study-reveal">
