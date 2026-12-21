@@ -4,6 +4,7 @@ import { store } from './store'
 
 const routes = [
   { path: '/', name: 'review', component: () => import('./views/ReviewView.vue'), meta: { title: '背题' } },
+  { path: '/code-review', name: 'code-review', component: () => import('./views/CodeReviewView.vue'), meta: { title: '代码背题' } },
   { path: '/quiz', name: 'quiz', component: () => import('./views/QuizView.vue'), meta: { title: '刷题' } },
   {
     path: '/simulation',
