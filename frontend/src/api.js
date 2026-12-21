@@ -123,6 +123,8 @@ export const api = {
   simulations: (params = {}) =>
     req('/api/simulations' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
   simulation: (id) => req(`/api/simulations/${id}`),
+  selfGradeSimulation: (id, body) =>
+    req(`/api/simulations/${id}/self-grade`, json('POST', body)),
   deleteSimulation: (id) => req(`/api/simulations/${id}`, { method: 'DELETE' }),
 
   stats: () => req('/api/stats'),

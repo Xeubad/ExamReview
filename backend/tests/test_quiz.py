@@ -56,6 +56,8 @@ def test_schema_migration_is_idempotent():
         unique = _unique_index_columns(conn)
     assert {"type", "options", "answer_ids"} <= columns
     assert {"question_progress", "simulations", "simulation_items"} <= tables
+    sim_item_columns = {r[1] for r in conn.execute("PRAGMA table_info(simulation_items)")}
+    assert {"answer", "given_text", "self_graded"} <= sim_item_columns
     assert unique == {("stem_hash", "subject_id", "term_id", "phase_id")}
 
 
@@ -255,8 +257,11 @@ def test_simulation_flow_and_snapshot():
                 "answer_ids": ["A", "C"],
             },
         )
-        qa = _create(c, scope, "模拟：问答题不参与计分", {"answer": "答案"})
-        ids = [single.json()["id"], multi.json()["id"], qa.json()["id"]]
+        qa = _create(c, scope, "模拟：问答交卷后自评", {"type": "qa", "answer": "参考答案"})
+        fill = _create(c, scope, "模拟：填空交卷后自评", {"type": "fill", "answer": "氢"})
+        code = _create(c, scope, "模拟：编程题不参与模拟", {"type": "code", "answer": "print(1)"})
+        pickable = [single.json(), multi.json(), qa.json(), fill.json()]
+        ids = [q["id"] for q in pickable]
         answers = {str(ids[0]): ["A"], str(ids[1]): ["C", "A"]}
         r = c.post(
             "/api/simulations",
@@ -265,18 +270,70 @@ def test_simulation_flow_and_snapshot():
                 "subject_id": sid,
                 "term_id": tid,
                 "phase_id": pid,
-                "question_ids": ids,
-                "question_versions": {str(q["id"]): q["revision"] for q in [single.json(), multi.json()]},
+                "question_ids": ids + [code.json()["id"]],
+                "question_versions": {str(q["id"]): q["revision"] for q in pickable},
                 "answers": answers,
+                "text_answers": {str(ids[2]): "我的回答", str(ids[3]): "氢"},
                 "duration_seconds": 300,
             },
         )
         assert r.status_code == 201, r.text
         sim = r.json()
-        assert sim["total"] == 2  # 问答不计分
+        assert sim["total"] == 4  # 编程与操作题被剔除，填空/问答计入试卷
         assert sim["correct_count"] == 2
-        assert sim["score"] == 100.0
-        assert len(sim["items"]) == 2
+        assert sim["pending_count"] == 2
+        assert sim["score"] == 50.0
+        assert len(sim["items"]) == 4
+        subjective = [item for item in sim["items"] if not item["self_graded"]]
+        assert {item["given_text"] for item in subjective} == {"我的回答", "氢"}
+        assert {item["answer"] for item in subjective} == {"参考答案", "氢"}
+        with connect() as conn:
+            recorded = {
+                row[0] for row in conn.execute("SELECT question_id FROM question_progress")
+            }
+        assert ids[0] in recorded and ids[1] in recorded
+        assert ids[2] not in recorded and ids[3] not in recorded
+
+        graded = c.post(
+            f"/api/simulations/{sim['id']}/self-grade",
+            headers=HEADERS,
+            json={"question_id": ids[2], "is_correct": True},
+        )
+        assert graded.status_code == 200, graded.text
+        assert graded.json()["correct_count"] == 3
+        assert graded.json()["pending_count"] == 1
+        assert graded.json()["score"] == 75.0
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT attempts, correct, wrong FROM question_progress WHERE question_id=?",
+                (ids[2],),
+            ).fetchone()
+        assert tuple(row) == (1, 1, 0)
+        # 改判只调整差量，不重复计次
+        regraded = c.post(
+            f"/api/simulations/{sim['id']}/self-grade",
+            headers=HEADERS,
+            json={"question_id": ids[2], "is_correct": False},
+        )
+        assert regraded.json()["correct_count"] == 2
+        assert regraded.json()["score"] == 50.0
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT attempts, correct, wrong FROM question_progress WHERE question_id=?",
+                (ids[2],),
+            ).fetchone()
+        assert tuple(row) == (1, 0, 1)
+        # 客观题不能自评；不存在的题目 404
+        assert c.post(
+            f"/api/simulations/{sim['id']}/self-grade",
+            headers=HEADERS,
+            json={"question_id": ids[0], "is_correct": True},
+        ).status_code == 400
+        assert c.post(
+            f"/api/simulations/{sim['id']}/self-grade",
+            headers=HEADERS,
+            json={"question_id": 999999, "is_correct": True},
+        ).status_code == 404
         # 历史与详情
         listing = c.get("/api/simulations", params={"subject_id": sid}, headers=HEADERS).json()
         assert any(item["id"] == sim["id"] for item in listing["items"])
@@ -289,13 +346,20 @@ def test_simulation_flow_and_snapshot():
         assert all(item["question_id"] != ids[0] for item in detail["items"])
         assert c.delete(f"/api/simulations/{sim['id']}", headers=HEADERS).status_code == 204
         assert c.get(f"/api/simulations/{sim['id']}", headers=HEADERS).status_code == 404
-        # 全部为问答 → 400
+        # 只有编程题 → 400，一张全是主观题的试卷是允许的
+        only_code = c.post(
+            "/api/simulations",
+            headers=HEADERS,
+            json={"subject_id": sid, "term_id": tid, "phase_id": pid, "question_ids": [code.json()["id"]], "answers": {}},
+        )
+        assert only_code.status_code == 400
         only_qa = c.post(
             "/api/simulations",
             headers=HEADERS,
-            json={"subject_id": sid, "term_id": tid, "phase_id": pid, "question_ids": [qa.json()["id"]], "answers": {}},
+            json={"subject_id": sid, "term_id": tid, "phase_id": pid, "question_ids": [qa.json()["id"]], "answers": {}, "question_versions": {str(qa.json()["id"]): qa.json()["revision"]}, "text_answers": {str(qa.json()["id"]): "答"}},
         )
-        assert only_qa.status_code == 400
+        assert only_qa.status_code == 201
+        assert only_qa.json()["total"] == 1 and only_qa.json()["pending_count"] == 1
         missing = c.post(
             "/api/simulations",
             headers=HEADERS,

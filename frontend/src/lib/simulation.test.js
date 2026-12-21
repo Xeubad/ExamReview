@@ -10,7 +10,7 @@ test('30分钟考试刷新后保持原范围、答案和实际用时', () => {
   draft.answers[201] = ['B']
   const restored = restoreDraft(JSON.stringify(draft))
   const payload = submissionPayload(restored, 1060000)
-  assert.deepEqual(payload, { ...scope, question_ids: [201], answers: { 201: ['B'] }, duration_seconds: 60, submission_id: 'once', question_versions: { 201: 'revision-on-start' } })
+  assert.deepEqual(payload, { ...scope, question_ids: [201], answers: { 201: ['B'] }, text_answers: {}, duration_seconds: 60, submission_id: 'once', question_versions: { 201: 'revision-on-start' } })
   assert.equal(restored.deadline, 2800000)
 })
 
@@ -38,4 +38,29 @@ test('局域网HTTP没有randomUUID时也能生成不同的提交ID', () => {
     if (descriptor) Object.defineProperty(globalThis.crypto, 'randomUUID', descriptor)
     else delete globalThis.crypto.randomUUID
   }
+})
+
+test('填空与问答随试卷保存作答文本，空白作答不进交卷包', () => {
+  const paper = [
+    ...questions,
+    { id: 202, revision: 'r-qa', type: 'qa', stem: '问答', options: [], answer: '参考答案' },
+    { id: 203, revision: 'r-fill', type: 'fill', stem: '填空', options: [], answer: '氢' },
+  ]
+  const draft = createDraft(scope, paper, 30, 1000, 'subjective')
+  draft.textAnswers[202] = '我的回答'
+  draft.textAnswers[203] = '   '
+  const restored = restoreDraft(JSON.stringify(draft))
+  const payload = submissionPayload(restored, 2000)
+  assert.deepEqual(payload.text_answers, { 202: '我的回答' })
+  assert.deepEqual(Object.keys(restored.textAnswers).sort(), ['201', '202', '203'])
+  assert.equal(restored.questions[1].type, 'qa')
+})
+
+test('旧草稿缺少作答文本时不崩，也接受编程题以外的所有题型', () => {
+  const draft = createDraft(scope, questions, 20, 1000, 'legacy')
+  delete draft.textAnswers
+  const restored = restoreDraft(JSON.stringify(draft))
+  assert.deepEqual(restored.textAnswers, { 201: '' })
+  const legacy = { ...draft, questions: [{ ...questions[0], type: 'code' }] }
+  assert.equal(restoreDraft(JSON.stringify(legacy)), null)
 })

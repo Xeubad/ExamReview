@@ -6,12 +6,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import require_user
 from ..db import get_db, transaction
-from ..schemas import SimulationIn
+from ..schemas import SimulationGradeIn, SimulationIn
 from ..services.questions import check_scope, grade, serialize_question
 
 router = APIRouter(prefix="/api", tags=["simulations"], dependencies=[Depends(require_user)])
 
-SIMULATION_TYPES = ("single", "multiple", "judgment")
+# 模拟测试收录客观题与主观题；编程与操作题暂不参与（需要人工看代码，不适合限时自评）。
+SIMULATION_TYPES = ("single", "multiple", "judgment", "fill", "qa")
+SUBJECTIVE_TYPES = ("fill", "qa")
+MAX_GIVEN_TEXT = 2000
 
 
 def _load_items(conn, simulation_id: int) -> list[dict]:
@@ -20,6 +23,7 @@ def _load_items(conn, simulation_id: int) -> list[dict]:
     )
     items = []
     for row in rows:
+        graded = row["self_graded"]
         item = {
             "question_id": row["question_id"],
             "stem": row["stem"],
@@ -27,6 +31,10 @@ def _load_items(conn, simulation_id: int) -> list[dict]:
             "options": json.loads(row["options"] or "[]"),
             "answer_ids": json.loads(row["answer_ids"] or "[]"),
             "answer_ids_given": json.loads(row["answer_ids_given"] or "[]"),
+            "answer": row["answer"] or "",
+            "given_text": row["given_text"] or "",
+            # 旧成绩没有 self_graded 列，按题型推断：客观题早已判分
+            "self_graded": bool(graded) if graded is not None else row["type"] not in SUBJECTIVE_TYPES,
             "is_correct": bool(row["is_correct"]),
         }
         items.append(item)
@@ -39,6 +47,7 @@ def _load(conn, simulation_id: int, user_id: int) -> dict | None:
     ).fetchone()
     if not row:
         return None
+    items = _load_items(conn, simulation_id)
     return {
         "id": row["id"],
         "subject_id": row["subject_id"],
@@ -50,7 +59,8 @@ def _load(conn, simulation_id: int, user_id: int) -> dict | None:
         "score": row["score"],
         "duration_seconds": row["duration_seconds"],
         "created_at": row["created_at"],
-        "items": _load_items(conn, simulation_id),
+        "pending_count": sum(1 for item in items if not item["self_graded"]),
+        "items": items,
     }
 
 
@@ -81,10 +91,10 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if any((row["subject_id"], row["term_id"], row["phase_id"]) != (body.subject_id, body.term_id, body.phase_id) for row in rows.values()):
             raise HTTPException(status_code=400, detail="试卷题目不属于所选范围")
-        # 只收单选/多选/判断；问答不计分，不参与模拟测试
+        # 客观题自动判分；填空题、问答题收文本作答，交卷后在成绩页自评
         selected = [rows[i] for i in ids if rows[i]["type"] in SIMULATION_TYPES]
         if not selected:
-            raise HTTPException(status_code=400, detail="所选范围没有可用于模拟测试的客观题")
+            raise HTTPException(status_code=400, detail="所选范围没有可用于模拟测试的题目")
         if any(body.question_versions.get(str(row["id"])) != row["revision"] for row in selected):
             raise HTTPException(status_code=409, detail="题库已发生变化，请放弃本场并重新开始考试")
         cur = conn.execute(
@@ -99,13 +109,15 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
         for row in selected:
             data = serialize_question(row)
             given = body.answers.get(str(row["id"]), [])
-            is_correct = bool(grade(row, given))
+            subjective = data["type"] in SUBJECTIVE_TYPES
+            given_text = str(body.text_answers.get(str(row["id"]), ""))[:MAX_GIVEN_TEXT].strip()
+            is_correct = False if subjective else bool(grade(row, given))
             correct += int(is_correct)
             conn.execute(
                 "INSERT INTO simulation_items"
                 " (simulation_id, question_id, stem, type, options, answer_ids,"
-                "  answer_ids_given, is_correct)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "  answer_ids_given, answer, given_text, self_graded, is_correct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     simulation_id,
                     row["id"],
@@ -114,10 +126,15 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
                     json.dumps(data["options"], ensure_ascii=False),
                     json.dumps(data["answer_ids"], ensure_ascii=False),
                     json.dumps(given, ensure_ascii=False),
+                    data["answer"],
+                    given_text if subjective else "",
+                    0 if subjective else 1,
                     int(is_correct),
                 ),
             )
-            progress_hits[row["id"]] = (int(is_correct), 0 if is_correct else 1)
+            # 主观题等自评时再记进度，否则会把「还没看答案」算成答错
+            if not subjective:
+                progress_hits[row["id"]] = (int(is_correct), 0 if is_correct else 1)
         score = round(correct * 100 / len(selected), 1)
         conn.execute(
             "UPDATE simulations SET correct_count = ?, score = ? WHERE id = ?",
@@ -179,6 +196,82 @@ def get_simulation(simulation_id: int, user=Depends(require_user), conn=Depends(
     if not data:
         raise HTTPException(status_code=404, detail="成绩不存在")
     return data
+
+
+@router.post("/simulations/{simulation_id}/self-grade")
+def self_grade_simulation(
+    simulation_id: int,
+    body: SimulationGradeIn,
+    user=Depends(require_user),
+    conn=Depends(get_db),
+):
+    """主观题自评：交卷后逐题标记对错，重算成绩并补记学习进度。"""
+    with transaction(conn, immediate=True):
+        sim = conn.execute(
+            "SELECT id, total FROM simulations WHERE id = ? AND user_id = ?",
+            (simulation_id, user["id"]),
+        ).fetchone()
+        if not sim:
+            raise HTTPException(status_code=404, detail="成绩不存在")
+        item = conn.execute(
+            "SELECT * FROM simulation_items WHERE simulation_id = ? AND question_id = ?",
+            (simulation_id, body.question_id),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="这场考试没有这道题")
+        if item["type"] not in SUBJECTIVE_TYPES:
+            raise HTTPException(status_code=400, detail="只有填空题和问答题需要自评")
+        was_graded = bool(item["self_graded"])
+        was_correct = bool(item["is_correct"])
+        conn.execute(
+            "UPDATE simulation_items SET is_correct = ?, self_graded = 1 WHERE id = ?",
+            (int(body.is_correct), item["id"]),
+        )
+        correct = conn.execute(
+            "SELECT COUNT(*) FROM simulation_items"
+            " WHERE simulation_id = ? AND self_graded = 1 AND is_correct = 1",
+            (simulation_id,),
+        ).fetchone()[0]
+        score = round(correct * 100 / sim["total"], 1) if sim["total"] else 0.0
+        conn.execute(
+            "UPDATE simulations SET correct_count = ?, score = ? WHERE id = ?",
+            (correct, score, simulation_id),
+        )
+        if item["question_id"] is not None and (not was_graded or was_correct != body.is_correct):
+            if not was_graded:
+                conn.execute(
+                    "INSERT INTO question_progress"
+                    " (user_id, question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
+                    " VALUES (?, ?, 1, ?, ?, ?, 0, datetime('now'))"
+                    " ON CONFLICT(user_id, question_id) DO UPDATE SET"
+                    " attempts = attempts + 1,"
+                    " correct = correct + excluded.correct,"
+                    " wrong = wrong + excluded.wrong,"
+                    " last_correct = excluded.last_correct,"
+                    " mastered = CASE WHEN excluded.last_correct = 0 THEN 0 ELSE mastered END,"
+                    " last_answered_at = excluded.last_answered_at",
+                    (
+                        user["id"],
+                        item["question_id"],
+                        int(body.is_correct),
+                        0 if body.is_correct else 1,
+                        int(body.is_correct),
+                    ),
+                )
+            else:
+                # 改判只调整差量，不重复计入作答次数
+                delta = int(body.is_correct) - int(was_correct)
+                conn.execute(
+                    "UPDATE question_progress SET"
+                    " correct = MAX(0, correct + ?),"
+                    " wrong = MAX(0, wrong - ?),"
+                    " last_correct = ?,"
+                    " mastered = CASE WHEN ? = 0 THEN 0 ELSE mastered END,"
+                    " last_answered_at = datetime('now')"
+                    " WHERE user_id = ? AND question_id = ?",
+                    (delta, delta, int(body.is_correct), int(body.is_correct), user["id"], item["question_id"]),
+                )
+    return _load(conn, simulation_id, user["id"])
 
 
 @router.delete("/simulations/{simulation_id}", status_code=204)

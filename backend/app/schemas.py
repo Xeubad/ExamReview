@@ -101,4 +101,10 @@ class SimulationIn(BaseModel):
     question_ids: list[int] = Field(min_length=1, max_length=200)
     question_versions: dict[str, str] = Field(default_factory=dict)
     answers: dict[str, list[str]] = Field(default_factory=dict)
+    text_answers: dict[str, str] = Field(default_factory=dict, description="填空题/问答题的作答文本")
     duration_seconds: int = Field(default=0, ge=0, le=86400)
+
+
+class SimulationGradeIn(BaseModel):
+    question_id: int
+    is_correct: bool = Field(description="主观题自评：True=答对")

@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS simulation_items (
   options         TEXT,
   answer_ids      TEXT,
   answer_ids_given TEXT,
+  answer          TEXT,
+  given_text      TEXT,
+  self_graded     INTEGER,
   is_correct      INTEGER NOT NULL
 );
 
@@ -140,6 +143,13 @@ QUESTION_EXTRA_COLUMNS = (
     ("options", "TEXT"),
     ("answer_ids", "TEXT"),
     ("explanation", "TEXT NOT NULL DEFAULT ''"),
+)
+
+# 模拟测试加入填空/问答自评：主观题需要快照参考答案与用户作答文本。
+SIMULATION_ITEM_EXTRA_COLUMNS = (
+    ("answer", "TEXT"),
+    ("given_text", "TEXT"),
+    ("self_graded", "INTEGER"),
 )
 
 # 学校维度：旧库 subjects.name 全局唯一，且无 school_id。
@@ -419,6 +429,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sim_submission ON simulations(user_id, submission_id)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(user_id)")
+    sim_item_columns = {row[1] for row in conn.execute("PRAGMA table_info(simulation_items)")}
+    for name, ddl in SIMULATION_ITEM_EXTRA_COLUMNS:
+        if name not in sim_item_columns:
+            conn.execute(f"ALTER TABLE simulation_items ADD COLUMN {name} {ddl}")
     # 依赖新列的索引必须等 ALTER 之后再建，否则旧库启动即报 no such column: type
     conn.execute("CREATE INDEX IF NOT EXISTS idx_question_type ON questions(type)")
     conn.execute(
