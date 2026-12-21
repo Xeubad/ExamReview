@@ -6,6 +6,7 @@ import QuestionEditor from './QuestionEditor.vue'
 import QuestionOptions from './QuestionOptions.vue'
 import { api } from '../api.js'
 import { TYPE_LABELS, shorten } from '../lib/quiz.js'
+import { subjectsOfSchool } from '../lib/scope.js'
 import { loadTaxonomy, notify, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -23,14 +24,13 @@ const saving = ref(false)
 const selected = reactive(new Set())
 const copyOpen = ref(false)
 const copying = ref(false)
-const copyTarget = reactive({ school_id: null, subject_id: null, term_id: null, phase_id: null })
+const copyTarget = reactive({ school_id: null, class_id: null, subject_id: null, term_id: null, phase_id: null })
 
 const allSelected = computed(
   () => items.value.length > 0 && items.value.every((q) => selected.has(q.id)),
 )
-const copySubjects = computed(() =>
-  store.taxonomy.subjects.filter((s) => s.school_id === copyTarget.school_id),
-)
+const copyClasses = computed(() => (store.taxonomy.classes || []).filter((group) => group.school_id === copyTarget.school_id))
+const copySubjects = computed(() => subjectsOfSchool(store.taxonomy, copyTarget.school_id, copyTarget.class_id))
 const copyTerms = computed(() =>
   store.taxonomy.terms.filter((t) => t.subject_id === copyTarget.subject_id),
 )
@@ -57,6 +57,7 @@ function clearSelection() {
   selected.clear()
   copyOpen.value = false
   copyTarget.school_id = null
+  copyTarget.class_id = null
   copyTarget.subject_id = null
   copyTarget.term_id = null
   copyTarget.phase_id = null
@@ -74,9 +75,13 @@ function toggleAll() {
 }
 
 function onTargetSchool() {
+  copyTarget.class_id = null
+  onTargetClass()
+}
+
+function onTargetClass() {
   copyTarget.subject_id = null
-  copyTarget.term_id = null
-  copyTarget.phase_id = null
+  onTargetSubject()
 }
 
 function onTargetSubject() {
@@ -93,7 +98,8 @@ async function copySelected() {
   copying.value = true
   error.value = ''
   try {
-    const result = await api.copyQuestions({ question_ids: [...selected], ...copyTarget })
+    const { school_id, subject_id, term_id, phase_id } = copyTarget
+    const result = await api.copyQuestions({ question_ids: [...selected], school_id, subject_id, term_id, phase_id })
     notify(
       result.skipped
         ? `复制 ${result.copied} 题，跳过 ${result.skipped} 题（目标范围已存在）`
@@ -242,6 +248,10 @@ defineExpose({ reload: load })
         <option v-for="school in store.taxonomy.schools" :key="school.id" :value="school.id">
           {{ school.name }}
         </option>
+      </select>
+      <select v-if="copyClasses.length" v-model.number="copyTarget.class_id" aria-label="目标班级" @change="onTargetClass">
+        <option :value="null">公共题库</option>
+        <option v-for="group in copyClasses" :key="group.id" :value="group.id">{{ group.name }}</option>
       </select>
       <select
         v-model.number="copyTarget.subject_id"
