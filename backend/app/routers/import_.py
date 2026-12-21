@@ -2,7 +2,7 @@
 
 import io
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
 from ..auth import require_admin, require_user
 from ..config import UPLOAD_MAX_MB
@@ -26,8 +26,16 @@ async def import_file(
     term_id: int = 0,
     phase_id: int = 0,
     school_id: int = 0,
+    class_id: int | None = Query(default=None, gt=0),
     conn=Depends(get_db),
 ):
+    if class_id is not None:
+        if not school_id or any((subject_id, term_id, phase_id)):
+            raise HTTPException(status_code=400, detail="按班级导入必须仅指定学校与班级")
+        if not conn.execute(
+            "SELECT 1 FROM classes WHERE school_id=? AND id=?", (school_id, class_id)
+        ).fetchone():
+            raise HTTPException(status_code=404, detail="该学校下不存在此班级")
     raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
     if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
@@ -56,7 +64,7 @@ async def import_file(
         if not conn.execute("SELECT 1 FROM schools WHERE id = ?", (school_id,)).fetchone():
             raise HTTPException(status_code=404, detail="学校不存在")
         try:
-            imported, skipped, skipped_items, created = import_rows_school(conn, rows, school_id)
+            imported, skipped, skipped_items, created = import_rows_school(conn, rows, school_id, class_id=class_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         mode = "school"

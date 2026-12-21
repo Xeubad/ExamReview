@@ -24,7 +24,7 @@ import zipfile
 
 from openpyxl import load_workbook
 
-from ..db import transaction
+from ..db import ensure_subject, transaction
 from .questions import CHOICE_TYPES, QuestionError, check_scope, insert_question, normalize_question
 
 MAX_IMPORT_ROWS = 20000
@@ -462,7 +462,7 @@ def _ensure_node(conn: sqlite3.Connection, table: str, parent_column: str, paren
 
 
 def import_rows_school(
-    conn: sqlite3.Connection, rows: list[dict], school_id: int
+    conn: sqlite3.Connection, rows: list[dict], school_id: int, *, class_id: int | None = None
 ) -> tuple[int, int, list[dict], int]:
     """按学校导入：每道题用自带的科目/学期/范围，缺失的分类自动新建。
 
@@ -485,10 +485,14 @@ def import_rows_school(
     imported = skipped = created = 0
     skipped_items: list[dict] = []
     scopes: dict[tuple[str, str, str], tuple[int, int, int]] = {}
-    with transaction(conn):
+    with transaction(conn, immediate=True):
+        if class_id is not None and not conn.execute(
+            "SELECT 1 FROM classes WHERE school_id=? AND id=?", (school_id, class_id)
+        ).fetchone():
+            raise ValueError("该学校下不存在此班级")
         for index, (row, key) in enumerate(normalized, 1):
             if key not in scopes:
-                subject_id, made_subject = _ensure_node(conn, "subjects", "school_id", school_id, key[0])
+                subject_id, made_subject = ensure_subject(conn, school_id, key[0], class_id)
                 term_id, made_term = _ensure_node(conn, "terms", "subject_id", subject_id, key[1])
                 phase_id, made_phase = _ensure_node(conn, "phases", "term_id", term_id, key[2])
                 scopes[key] = (subject_id, term_id, phase_id)

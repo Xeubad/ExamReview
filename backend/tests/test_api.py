@@ -12,7 +12,8 @@ HEADERS = admin_headers()
 
 def _scope(c: TestClient) -> tuple[int, int, int]:
     tax = c.get("/api/taxonomy", headers=HEADERS).json()
-    subj = tax["subjects"][0]
+    default_school = next(item for item in tax["schools"] if item["name"] == "默认学校")
+    subj = next(item for item in tax["subjects"] if item["school_id"] == default_school["id"] and item["class_id"] is None)
     term = next(t for t in tax["terms"] if t["subject_id"] == subj["id"])
     phase = next(p for p in tax["phases"] if p["term_id"] == term["id"])
     return subj["id"], term["id"], phase["id"]
@@ -43,6 +44,72 @@ def test_taxonomy_seeded():
         assert len(data["subjects"]) >= 1
         assert len(data["terms"]) >= 1
         assert len(data["phases"]) >= 1
+
+
+def test_class_taxonomy_keeps_same_subject_names_in_separate_branches():
+    with TestClient(app) as c:
+        def create(kind, name, **fields):
+            return c.post('/api/taxonomy', headers=HEADERS, json={'kind': kind, 'name': name, **fields})
+
+        school = create('school', '班级测试学校').json()['id']
+        other = create('school', '班级测试另一学校').json()['id']
+        first = create('class', '5班', parent_id=school)
+        assert first.status_code == 201, first.text
+        fifth = first.json()['id']
+        sixth = create('class', '6班', parent_id=school).json()['id']
+        ids = []
+        for class_id in (None, fifth, sixth):
+            result = create('subject', 'web', parent_id=school, class_id=class_id)
+            assert result.status_code == 201, result.text
+            ids.append(result.json()['id'])
+        assert len(set(ids)) == 3
+        assert create('subject', 'web', parent_id=other, class_id=fifth).status_code == 404
+        assert c.patch(f'/api/taxonomy/classes/{fifth}', headers=HEADERS, json={'name': '软件5班'}).status_code == 200
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        assert {s['id']: s['class_id'] for s in tax['subjects'] if s['school_id'] == school} == dict(zip(ids, (None, fifth, sixth)))
+        assert next(item for item in tax['classes'] if item['id'] == fifth)['name'] == '软件5班'
+
+
+def test_class_delete_requires_confirmation_and_preserves_public_questions():
+    with TestClient(app) as c:
+        def create(kind, name, **fields):
+            result = c.post('/api/taxonomy', headers=HEADERS, json={'kind': kind, 'name': name, **fields})
+            assert result.status_code == 201, result.text
+            return result.json()['id']
+
+        school = create('school', '班级删除测试学校')
+        group = create('class', '5班', parent_id=school)
+        scopes = []
+        for class_id in (None, group):
+            subject = create('subject', 'web', parent_id=school, class_id=class_id)
+            term = create('term', '2026-2027-1', parent_id=subject)
+            phase = create('phase', '期末', parent_id=term)
+            scope = dict(subject_id=subject, term_id=term, phase_id=phase)
+            scopes.append(scope)
+            assert c.post('/api/questions', params=scope, headers=HEADERS, json={'stem': '同一题', 'answer': '答案'}).status_code == 201
+        endpoint = f'/api/taxonomy/classes/{group}'
+        assert c.delete(endpoint, headers=HEADERS).status_code == 409
+        assert c.delete(endpoint, params={'force': True}, headers=HEADERS).json()['deleted_questions'] == 1
+        assert c.get('/api/questions', params=scopes[0], headers=HEADERS).json()['total'] == 1
+        assert c.get('/api/questions', params=scopes[1], headers=HEADERS).json()['total'] == 0
+
+
+def test_class_backup_roundtrip_keeps_class_and_public_subjects(tmp_path, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'class-backup.db')
+    with TestClient(app, headers=admin_headers()) as c:
+        school = c.get('/api/taxonomy').json()['schools'][0]['id']
+        group = c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': school}).json()['id']
+        for class_id in (None, group):
+            assert c.post('/api/taxonomy', json={'kind': 'subject', 'name': 'web', 'parent_id': school, 'class_id': class_id}).status_code == 201
+        snapshot = c.get('/api/backup').content
+        assert c.delete(f'/api/taxonomy/classes/{group}').status_code == 200
+        restored = c.post('/api/restore', files={'file': ('class.db', snapshot, 'application/octet-stream')})
+        assert restored.status_code == 200, restored.text
+        tax = c.get('/api/taxonomy').json()
+        assert [item['id'] for item in tax['classes']] == [group]
+        assert {item['class_id'] for item in tax['subjects'] if item['name'] == 'web'} == {None, group}
 
 
 def test_import_dedup_search():

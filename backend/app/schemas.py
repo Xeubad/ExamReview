@@ -56,9 +56,10 @@ class TaxonomyIn(BaseModel):
 
 
 class TaxonomyNodeIn(BaseModel):
-    kind: Literal["school", "subject", "term", "phase"]
+    kind: Literal["school", "class", "subject", "term", "phase"]
     name: str = Field(min_length=1, max_length=100)
     parent_id: int | None = None
+    class_id: int | None = Field(default=None, gt=0)
 
 
 class RenameIn(BaseModel):

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ..auth import require_admin, require_user
 from ..config import SEARCH_LIMIT
-from ..db import ensure_default_school, get_db, transaction
+from ..db import ensure_default_school, ensure_subject, get_db, transaction
 from ..schemas import CopyQuestionsIn, QuestionIn, RenameIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
@@ -30,6 +30,7 @@ router = APIRouter(prefix="/api", tags=["questions"], dependencies=[Depends(requ
 
 _TAXONOMY = {
     "schools": ("schools", None),
+    "classes": ("classes", None),
     "subjects": ("subjects", "subject_id"),
     "terms": ("terms", "term_id"),
     "phases": ("phases", "phase_id"),
@@ -43,15 +44,19 @@ def _like_escape(s: str) -> str:
 
 @router.get("/taxonomy")
 def taxonomy(conn=Depends(get_db)):
-    """返回 学校 → 科目 → 学期 → 阶段 树，前端级联下拉用。"""
+    """返回学校、班级和科目/学期/阶段，前端级联下拉用。"""
     schools = [dict(r) for r in conn.execute(
         "SELECT sc.*, (SELECT COUNT(*) FROM questions q JOIN subjects s ON q.subject_id = s.id"
         " WHERE s.school_id = sc.id) AS question_count FROM schools sc ORDER BY sc.name"
     )]
+    classes = [dict(r) for r in conn.execute(
+        "SELECT c.*, (SELECT COUNT(*) FROM questions q JOIN subjects s ON q.subject_id=s.id"
+        " WHERE s.class_id=c.id) AS question_count FROM classes c ORDER BY c.name, c.id"
+    )]
     subjects = [dict(r) for r in conn.execute("SELECT s.*, (SELECT COUNT(*) FROM questions q WHERE q.subject_id = s.id) AS question_count FROM subjects s ORDER BY s.name")]
     terms = [dict(r) for r in conn.execute("SELECT t.*, (SELECT COUNT(*) FROM questions q WHERE q.term_id = t.id) AS question_count FROM terms t ORDER BY t.name")]
     phases = [dict(r) for r in conn.execute("SELECT p.*, (SELECT COUNT(*) FROM questions q WHERE q.phase_id = p.id) AS question_count FROM phases p ORDER BY p.name")]
-    return {"schools": schools, "subjects": subjects, "terms": terms, "phases": phases}
+    return {"schools": schools, "classes": classes, "subjects": subjects, "terms": terms, "phases": phases}
 
 
 @router.post("/taxonomy", status_code=201, dependencies=[Depends(require_admin)])
@@ -60,7 +65,9 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
         name = body.name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="名称不能为空")
-        table = {"school": "schools", "subject": "subjects", "term": "terms", "phase": "phases"}[body.kind]
+        table = {"school": "schools", "class": "classes", "subject": "subjects", "term": "terms", "phase": "phases"}[body.kind]
+        if body.class_id is not None and (body.kind != "subject" or not body.parent_id):
+            raise HTTPException(status_code=400, detail="关联班级时必须指定科目所属学校")
         with transaction(conn):
             if body.kind == "school":
                 conn.execute(
@@ -73,16 +80,13 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
                     "SELECT 1 FROM schools WHERE id=?", (body.parent_id,)
                 ).fetchone():
                     raise HTTPException(status_code=404, detail="上级分类不存在")
-                conn.execute(
-                    "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
-                    " ON CONFLICT(school_id, name) DO NOTHING",
-                    (school_id, name),
-                )
-                row = conn.execute(
-                    "SELECT id FROM subjects WHERE school_id=? AND name=?", (school_id, name)
-                ).fetchone()
+                if body.class_id is not None and not conn.execute(
+                    "SELECT 1 FROM classes WHERE id=? AND school_id=?", (body.class_id, school_id)
+                ).fetchone():
+                    raise HTTPException(status_code=404, detail="该学校下不存在此班级")
+                row = ensure_subject(conn, school_id, name, body.class_id)
             else:
-                parent_table, parent_column = {"term": ("subjects", "subject_id"), "phase": ("terms", "term_id")}[body.kind]
+                parent_table, parent_column = {"class": ("schools", "school_id"), "term": ("subjects", "subject_id"), "phase": ("terms", "term_id")}[body.kind]
                 if not conn.execute(f"SELECT 1 FROM {parent_table} WHERE id=?", (body.parent_id,)).fetchone():
                     raise HTTPException(status_code=404, detail="上级分类不存在")
                 conn.execute(f"INSERT INTO {table}({parent_column},name) VALUES (?,?) ON CONFLICT({parent_column},name) DO NOTHING", (body.parent_id, name))
@@ -100,14 +104,7 @@ def create_taxonomy(body: TaxonomyIn | TaxonomyNodeIn, conn=Depends(get_db)):
             school_id = conn.execute("SELECT id FROM schools WHERE name = ?", (school,)).fetchone()[0]
         else:
             school_id = ensure_default_school(conn)
-        conn.execute(
-            "INSERT INTO subjects(school_id, name) VALUES (?, ?)"
-            " ON CONFLICT(school_id, name) DO NOTHING",
-            (school_id, subject),
-        )
-        sid = conn.execute(
-            "SELECT id FROM subjects WHERE school_id = ? AND name = ?", (school_id, subject)
-        ).fetchone()[0]
+        sid, _ = ensure_subject(conn, school_id, subject)
         conn.execute("INSERT INTO terms(subject_id, name) VALUES (?, ?) ON CONFLICT(subject_id, name) DO NOTHING", (sid, term))
         tid = conn.execute("SELECT id FROM terms WHERE subject_id = ? AND name = ?", (sid, term)).fetchone()[0]
         conn.execute("INSERT INTO phases(term_id, name) VALUES (?, ?) ON CONFLICT(term_id, name) DO NOTHING", (tid, phase))
@@ -137,6 +134,7 @@ def rename_taxonomy(kind: str, item_id: int, body: RenameIn, conn=Depends(get_db
     """改分类名；题目和进度都挂在 id 上，改名不动任何归属。"""
     mapping = {
         "schools": ("schools", None),
+        "classes": ("classes", "school_id"),
         "subjects": ("subjects", "school_id"),
         "terms": ("terms", "subject_id"),
         "phases": ("phases", "term_id"),
@@ -147,12 +145,18 @@ def rename_taxonomy(kind: str, item_id: int, body: RenameIn, conn=Depends(get_db
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="名称不能为空")
+    selected = "school_id, class_id" if kind == "subjects" else parent or "id"
     row = conn.execute(
-        f"SELECT {parent or 'id'} FROM {table} WHERE id = ?", (item_id,)
+        f"SELECT {selected} FROM {table} WHERE id = ?", (item_id,)
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="分类不存在")
-    if parent:
+    if kind == "subjects":
+        duplicate = conn.execute(
+            "SELECT 1 FROM subjects WHERE school_id=? AND class_id IS ? AND name=? AND id != ?",
+            (row[0], row[1], name, item_id),
+        ).fetchone()
+    elif parent:
         duplicate = conn.execute(
             f"SELECT 1 FROM {table} WHERE {parent} = ? AND name = ? AND id != ?",
             (row[0], name, item_id),
@@ -176,30 +180,21 @@ def delete_taxonomy(kind: str, item_id: int, force: bool = False, conn=Depends(g
     row = conn.execute(f"SELECT name FROM {table} WHERE id = ?", (item_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="分类不存在")
-    if kind == "schools":
-        count = conn.execute(
-            "SELECT COUNT(*) FROM questions WHERE subject_id IN"
-            " (SELECT id FROM subjects WHERE school_id = ?)",
-            (item_id,),
-        ).fetchone()[0]
+    if kind in ("schools", "classes"):
+        parent = "school_id" if kind == "schools" else "class_id"
+        question_scope = f"subject_id IN (SELECT id FROM subjects WHERE {parent} = ?)"
     else:
-        count = conn.execute(
-            f"SELECT COUNT(*) FROM questions WHERE {column} = ?", (item_id,)
-        ).fetchone()[0]
-    if count and not force:
-        raise HTTPException(
-            status_code=409,
-            detail=f"该分类下还有 {count} 道题目，确认删除请传入 force=true",
-        )
-    with transaction(conn):
-        if kind == "schools":
-            conn.execute(
-                "DELETE FROM questions WHERE subject_id IN"
-                " (SELECT id FROM subjects WHERE school_id = ?)",
-                (item_id,),
+        question_scope = f"{column} = ?"
+    with transaction(conn, immediate=True):
+        count = conn.execute(f"SELECT COUNT(*) FROM questions WHERE {question_scope}", (item_id,)).fetchone()[0]
+        if count and not force:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该分类下还有 {count} 道题目，确认删除请传入 force=true",
             )
-        else:
-            conn.execute(f"DELETE FROM questions WHERE {column} = ?", (item_id,))
+        conn.execute(f"DELETE FROM questions WHERE {question_scope}", (item_id,))
+        if kind == "classes":
+            conn.execute("DELETE FROM subjects WHERE class_id = ?", (item_id,))
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
     return {"deleted_questions": count}
 

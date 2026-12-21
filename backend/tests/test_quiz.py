@@ -61,6 +61,32 @@ def test_schema_migration_is_idempotent():
     assert unique == {("stem_hash", "subject_id", "term_id", "phase_id")}
 
 
+def test_class_migration_keeps_public_question_and_progress_ids(monkeypatch, tmp_path):
+    from app import db
+
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'before-classes.db')
+    init_db()
+    with sqlite3.connect(tmp_path / 'before-classes.db') as legacy:
+        legacy.execute('PRAGMA foreign_keys=OFF')
+        # Reproduce the last release's school-only subjects table even on a fresh test install.
+        legacy.executescript(db._SUBJECTS_REBUILD + ';\n'
+                            'INSERT INTO subjects_new SELECT id, name, school_id FROM subjects;\n'
+                            'DROP TABLE subjects; ALTER TABLE subjects_new RENAME TO subjects;')
+        sid = legacy.execute('INSERT INTO subjects(name, school_id) VALUES (?, 1)', ('旧Web科目',)).lastrowid
+        tid = legacy.execute('INSERT INTO terms(subject_id,name) VALUES (?,?)', (sid, '旧学期')).lastrowid
+        pid = legacy.execute('INSERT INTO phases(term_id,name) VALUES (?,?)', (tid, '期末')).lastrowid
+        qid = legacy.execute('INSERT INTO questions(subject_id,term_id,phase_id,stem,answer) VALUES (?,?,?,?,?)', (sid, tid, pid, '旧题', '旧答案')).lastrowid
+        uid = db.admin_user_id(legacy)
+        legacy.execute('INSERT INTO question_progress(user_id,question_id,attempts) VALUES (?,?,3)', (uid, qid))
+    for _ in range(2):
+        init_db()
+        with connect() as migrated:
+            assert tuple(migrated.execute('SELECT school_id,class_id FROM subjects WHERE id=?', (sid,)).fetchone()) == (1, None)
+            assert tuple(migrated.execute('SELECT subject_id,term_id,phase_id FROM questions WHERE id=?', (qid,)).fetchone()) == (sid, tid, pid)
+            assert migrated.execute('SELECT attempts FROM question_progress WHERE user_id=? AND question_id=?', (uid, qid)).fetchone()[0] == 3
+            assert migrated.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
 def test_default_school_scopes_subjects():
     """v0.8：种子科目挂在默认学校；同校科目名唯一，跨校可同名。"""
     init_db()
@@ -739,7 +765,7 @@ def test_taxonomy_school_levels_and_counts():
         assert _create(c, (s2['id'], t2['id'], p2['id']), 'T2 跨校同题干', {'answer': '答案'}).status_code == 201
 
         tax = c.get('/api/taxonomy', headers=HEADERS).json()
-        assert set(tax) == {'schools', 'subjects', 'terms', 'phases'}
+        assert set(tax) == {'schools', 'classes', 'subjects', 'terms', 'phases'}
         schools = {s['name']: s for s in tax['schools']}
         assert schools['T2 学校A']['question_count'] == 1
         assert schools['T2 学校B']['question_count'] == 1

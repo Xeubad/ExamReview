@@ -1,7 +1,7 @@
 """备份与恢复。
 
 - 备份：SQLite 在线备份 API 生成全量快照（含账号、进度、成绩），用于整体兜底。
-- 恢复：只替换题库与分类（学校/科目/学期/阶段/题目），按 id 对齐——
+- 恢复：只替换题库与分类（学校/班级/科目/学期/阶段/题目），按 id 对齐——
   备份里没有的题目会被删除，备份里有的题目被覆盖或新增。
   账号、学习进度、模拟成绩一律不动：题目被删掉时，进度随题目一起消失。
 """
@@ -29,6 +29,7 @@ router = APIRouter(prefix="/api", tags=["backup"], dependencies=[Depends(require
 # 基础列在所有版本的备份里都存在；v0.6/v0.8/v0.9 新增列按默认值补齐，兼容旧备份。
 BASE_COLUMNS = {
     "schools": ("id", "name"),
+    "classes": ("id", "school_id", "name"),
     "subjects": ("id", "name"),
     "terms": ("id", "subject_id", "name"),
     "phases": ("id", "term_id", "name"),
@@ -37,14 +38,14 @@ BASE_COLUMNS = {
     ),
 }
 # v0.8 之前的备份没有 schools 表，恢复时统一归入默认学校。
-OPTIONAL_TABLES = {"schools"}
+OPTIONAL_TABLES = {"schools", "classes"}
 OPTIONAL_COLUMNS = {
-    "subjects": (("school_id", None),),
+    "subjects": (("school_id", None), ("class_id", None)),
     "questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""), ("revision", None)),
 }
 # 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
-DELETE_ORDER = ("questions", "phases", "terms", "subjects", "schools")
-INSERT_ORDER = ("schools", "subjects", "terms", "phases", "questions")
+DELETE_ORDER = ("questions", "phases", "terms", "subjects", "classes", "schools")
+INSERT_ORDER = ("schools", "classes", "subjects", "terms", "phases", "questions")
 
 
 @router.get("/backup", dependencies=[Depends(require_admin)])
@@ -113,6 +114,10 @@ def _validate(columns: dict, data: dict) -> None:
         data["schools"] = [(1, DEFAULT_SCHOOL_NAME)]
         school_ids = {1}
     school_index = columns["subjects"].index("school_id")
+    class_index = columns["subjects"].index("class_id")
+    class_schools = {row[0]: row[1] for row in data["classes"]}
+    if any(school_id not in school_ids for school_id in class_schools.values()):
+        raise ValueError("备份中的班级不属于有效学校")
     subjects = []
     for row in data["subjects"]:
         school_id = row[school_index]
@@ -121,6 +126,8 @@ def _validate(columns: dict, data: dict) -> None:
                 raise ValueError("备份中的分类不完整")
             school_id = sorted(school_ids)[0]
             row = row[:school_index] + (school_id,) + row[school_index + 1:]
+        if row[class_index] is not None and class_schools.get(row[class_index]) != school_id:
+            raise ValueError("备份中的科目与班级不属于同一学校")
         subjects.append(row)
     data["subjects"] = subjects
     subject_ids = {r[0] for r in data["subjects"]}

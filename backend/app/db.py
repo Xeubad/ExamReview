@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS schools (
   name TEXT UNIQUE NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS classes (
+  id        INTEGER PRIMARY KEY,
+  school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+  name      TEXT NOT NULL,
+  UNIQUE(school_id, name),
+  UNIQUE(school_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS subjects (
   id        INTEGER PRIMARY KEY,
   name      TEXT NOT NULL,
@@ -180,6 +188,19 @@ def _has_school_dimension(conn: sqlite3.Connection) -> bool:
     return "school_id" in {row[1] for row in conn.execute("PRAGMA table_info(subjects)")}
 
 
+def ensure_subject(conn: sqlite3.Connection, school_id: int, name: str, class_id: int | None = None) -> tuple[int, bool]:
+    cur = conn.execute(
+        "INSERT INTO subjects(school_id, name, class_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        (school_id, name, class_id),
+    )
+    if cur.rowcount:
+        return cur.lastrowid, True
+    return conn.execute(
+        "SELECT id FROM subjects WHERE school_id=? AND name=? AND class_id IS ?",
+        (school_id, name, class_id),
+    ).fetchone()[0], False
+
+
 def _rebuild_subjects_for_school(conn: sqlite3.Connection) -> None:
     """把旧 subjects 表重建为 (school_id, name) 唯一，并把存量科目归入默认学校。
 
@@ -200,6 +221,38 @@ def _rebuild_subjects_for_school(conn: sqlite3.Connection) -> None:
         )
         conn.execute("DROP TABLE subjects")
         conn.execute("ALTER TABLE subjects_new RENAME TO subjects")
+        problems = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if problems:
+            raise sqlite3.IntegrityError(f"重建后外键检查失败：{problems[:3]}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _rebuild_subjects_for_classes(conn: sqlite3.Connection) -> None:
+    if "class_id" in {row[1] for row in conn.execute("PRAGMA table_info(subjects)")}:
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN")
+        conn.execute("""
+            CREATE TABLE subjects_new (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+                class_id INTEGER,
+                FOREIGN KEY (school_id, class_id) REFERENCES classes(school_id, id) DEFERRABLE INITIALLY DEFERRED
+            )
+        """)
+        conn.execute("INSERT INTO subjects_new(id, name, school_id) SELECT id, name, school_id FROM subjects")
+        conn.execute("DROP TABLE subjects")
+        conn.execute("ALTER TABLE subjects_new RENAME TO subjects")
+        conn.execute("CREATE UNIQUE INDEX uq_subject_public ON subjects(school_id, name) WHERE class_id IS NULL")
+        conn.execute("CREATE UNIQUE INDEX uq_subject_class ON subjects(class_id, name) WHERE class_id IS NOT NULL")
         problems = conn.execute("PRAGMA foreign_key_check").fetchall()
         if problems:
             raise sqlite3.IntegrityError(f"重建后外键检查失败：{problems[:3]}")
@@ -416,6 +469,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE questions ADD COLUMN revision TEXT")
     _rebuild_questions_for_scoped_unique(conn)
     _rebuild_subjects_for_school(conn)
+    _rebuild_subjects_for_classes(conn)
     conn.execute("UPDATE questions SET revision=lower(hex(randomblob(16))) WHERE revision IS NULL OR revision=''")
     sim_columns = {row[1] for row in conn.execute("PRAGMA table_info(simulations)")}
     if "submission_id" not in sim_columns:

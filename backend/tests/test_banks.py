@@ -1,5 +1,6 @@
 """正式题包必须能完整导入、练习和回导。"""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,27 @@ from app import db
 from app.main import app
 from app.services.questions import CHOICE_TYPES
 from conftest import admin_headers
+
+
+def test_class_import_targets_only_selected_branch():
+    with TestClient(app, headers=admin_headers()) as c:
+        school = c.post('/api/taxonomy', json={'kind': 'school', 'name': '班级导入测试'}).json()['id']
+        other = c.post('/api/taxonomy', json={'kind': 'school', 'name': '班级导入另一校'}).json()['id']
+        response = c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': school})
+        assert response.status_code == 201, response.text
+        group = response.json()['id']
+        payload = {'questions': [{'subject': 'web', 'term': '2026-2027-1', 'phase': '期末', 'stem': '测试题', 'answer': '答案'}]}
+        files = {'file': ('class.json', json.dumps(payload), 'application/json')}
+        assert c.post('/api/import', params={'school_id': other, 'class_id': group}, files=files).status_code == 404
+        assert c.post('/api/import', params={'class_id': group}, files=files).status_code == 400
+        branch = {'school_id': school, 'class_id': group}
+        assert c.post('/api/import', params=branch, files=files).json()['imported'] == 1
+        assert c.post('/api/import', params={'school_id': school}, files=files).json()['imported'] == 1
+        assert c.post('/api/import', params=branch, files=files).json()['imported'] == 0
+        tax = c.get('/api/taxonomy').json()
+        scopes = {item['class_id']: item['question_count'] for item in tax['subjects'] if item['school_id'] == school}
+        assert scopes == {None: 1, group: 1}
+        assert not any(item['school_id'] == other for item in tax['subjects'])
 
 
 def test_practice_entire_bank(tmp_path, monkeypatch):
