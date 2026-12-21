@@ -112,6 +112,21 @@ def test_class_backup_roundtrip_keeps_class_and_public_subjects(tmp_path, monkey
         assert {item['class_id'] for item in tax['subjects'] if item['name'] == 'web'} == {None, group}
 
 
+def test_class_backup_restores_swapped_class_names(tmp_path, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'class-names.db')
+    with TestClient(app, headers=admin_headers()) as c:
+        school = c.get('/api/taxonomy').json()['schools'][0]['id']
+        ids = [c.post('/api/taxonomy', json={'kind': 'class', 'name': name, 'parent_id': school}).json()['id'] for name in ('5班', '6班')]
+        snapshot = c.get('/api/backup').content
+        for group, name in [(ids[0], '临时班名'), (ids[1], '5班'), (ids[0], '6班')]:
+            assert c.patch(f'/api/taxonomy/classes/{group}', json={'name': name}).status_code == 200
+        restored = c.post('/api/restore', files={'file': ('classes.db', snapshot, 'application/octet-stream')})
+        assert restored.status_code == 200, restored.text
+        assert {item['id']: item['name'] for item in c.get('/api/taxonomy').json()['classes']} == dict(zip(ids, ('5班', '6班')))
+
+
 def test_import_dedup_search():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)

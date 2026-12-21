@@ -110,7 +110,7 @@ export const api = {
   clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
   exportSchoolUrl: (schoolId, classId) => '/api/export?' + new URLSearchParams({
     school_id: schoolId,
-    ...(classId === undefined ? {} : classId === null ? { public_only: true } : { class_id: classId }),
+    ...(classId == null ? {} : { class_id: classId }),
   }),
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),

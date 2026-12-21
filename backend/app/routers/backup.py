@@ -181,6 +181,7 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
                     table: _delete_missing(conn, table, data[table])
                     for table in DELETE_ORDER
                 }
+                _stage_class_names(conn, data["classes"])
                 for table in INSERT_ORDER:
                     _upsert(conn, table, columns[table], data[table])
         except sqlite3.IntegrityError as exc:
@@ -194,6 +195,20 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
         raise HTTPException(status_code=400, detail="备份无效或不兼容") from exc
     finally:
         os.unlink(path)
+
+
+def _stage_class_names(conn: sqlite3.Connection, rows: list[tuple]) -> None:
+    """Free class names that will change, without replacing referenced class IDs."""
+    existing = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT id, school_id, name FROM classes")}
+    reserved = {name for _, name in existing.values()} | {name for _, _, name in rows}
+    for class_id, school_id, name in rows:
+        if class_id not in existing or existing[class_id] == (school_id, name):
+            continue
+        temporary = f"restore:{uuid.uuid4().hex}"
+        while temporary in reserved:
+            temporary = f"restore:{uuid.uuid4().hex}"
+        reserved.add(temporary)
+        conn.execute("UPDATE classes SET name=? WHERE id=?", (temporary, class_id))
 
 
 def _delete_missing(conn: sqlite3.Connection, table: str, rows: list[tuple]) -> int:
