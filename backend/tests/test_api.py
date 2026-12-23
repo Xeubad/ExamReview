@@ -94,6 +94,48 @@ def test_class_delete_requires_confirmation_and_preserves_public_questions():
         assert c.get('/api/questions', params=scopes[1], headers=HEADERS).json()['total'] == 0
 
 
+def test_move_subject_to_class_preserves_question_and_progress(tmp_path, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'move-subject.db')
+    with TestClient(app, headers=admin_headers()) as c:
+        school = c.get('/api/taxonomy').json()['schools'][0]['id']
+        group = c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': school}).json()['id']
+        scope = c.post('/api/taxonomy', json={'subject': '误导入 Web', 'term': '上学期', 'phase': '期末'}).json()
+        question = c.post('/api/questions', params=scope, json={'stem': '测试题', 'answer': '答案'}).json()
+        assert c.post('/api/review', json={'question_id': question['id'], 'known': True}).status_code == 200
+        endpoint = f"/api/taxonomy/subjects/{scope['subject_id']}/move"
+        for _ in range(2):
+            response = c.patch(endpoint, json={'class_id': group})
+            assert response.status_code == 200, response.text
+        tax = c.get('/api/taxonomy').json()
+        subject = next(item for item in tax['subjects'] if item['id'] == scope['subject_id'])
+        assert (subject['class_id'], subject['question_count']) == (group, 1)
+        assert c.get('/api/questions', params=scope).json()['items'][0]['id'] == question['id']
+        assert c.get('/api/study/overview', params=scope).json()['known'] == 1
+        assert c.patch(endpoint, json={'class_id': None}).status_code == 200
+        assert c.get('/api/study/overview', params=scope).json()['known'] == 1
+
+
+def test_move_subject_rejects_name_conflict_and_cross_school_target(tmp_path, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'move-conflicts.db')
+    with TestClient(app, headers=admin_headers()) as c:
+        school = c.get('/api/taxonomy').json()['schools'][0]['id']
+        other = c.post('/api/taxonomy', json={'kind': 'school', 'name': '另一学校'}).json()['id']
+        group, foreign = [c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': parent}).json()['id'] for parent in (school, other)]
+        payload = {'kind': 'subject', 'name': 'web', 'parent_id': school}
+        subject = c.post('/api/taxonomy', json=payload).json()['id']
+        assert c.post('/api/taxonomy', json={**payload, 'class_id': group}).status_code == 201
+        endpoint = f'/api/taxonomy/subjects/{subject}/move'
+        assert c.patch(endpoint, json={'class_id': group}).status_code == 409
+        assert c.patch(endpoint, json={'class_id': foreign}).status_code == 404
+        assert c.patch(endpoint, json={}).status_code == 422
+        subjects = c.get('/api/taxonomy').json()['subjects']
+        assert next(item for item in subjects if item['id'] == subject)['class_id'] is None
+
+
 def test_class_backup_roundtrip_keeps_class_and_public_subjects(tmp_path, monkeypatch):
     from app import db
 

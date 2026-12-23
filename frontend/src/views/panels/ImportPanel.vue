@@ -1,9 +1,9 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
-import { currentClass, currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, setClass, setSchool, store } from '../../store'
+import { classesOfSchool, currentClass, currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, setClass, setSchool, store } from '../../store'
 
 const fileInput = ref(null)
 const uploading = ref(false)
@@ -16,16 +16,11 @@ const restoring = ref(false)
 const restoreResult = ref(null)
 
 const mode = ref('package')
-const schoolId = ref(currentSchool.value?.id ?? null)
-const classId = ref(currentClass.value?.id ?? null)
-const importClasses = computed(() => (store.taxonomy.classes || []).filter((item) => item.school_id === schoolId.value))
-const targetSchool = computed(() => store.taxonomy.schools.find((item) => item.id === schoolId.value))
-const targetClass = computed(() => importClasses.value.find((item) => item.id === classId.value))
-const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boolean(targetSchool.value && (classId.value === null || targetClass.value)))
+const schoolId = computed({ get: () => store.scope.school_id, set: setSchool })
+const classId = computed({ get: () => store.scope.class_id, set: setClass })
+const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boolean(currentSchool.value))
 const resultTarget = ref('')
 const importedBranch = ref(null)
-
-watch(schoolId, () => { classId.value = null }, { flush: 'sync' })
 
 const scopeLabel = computed(() =>
   scopeReady.value
@@ -58,7 +53,7 @@ async function upload(file) {
   result.value = null
   const params = importParams()
   const branch = mode.value === 'package' ? params : null
-  const label = branch ? `${targetSchool.value.name} / ${targetClass.value?.name || '公共题库'}` : scopeLabel.value
+  const label = branch ? `${currentSchool.value.name} / ${currentClass.value?.name || '公共题库'}` : scopeLabel.value
   try {
     result.value = await api.importFile(file, params)
     importedBranch.value = branch
@@ -140,8 +135,8 @@ async function importPasted() {
 }
 
 async function downloadSchoolExport() {
-  const school = mode.value === 'package' ? targetSchool.value : currentSchool.value
-  const group = mode.value === 'package' ? targetClass.value : currentClass.value
+  const school = currentSchool.value
+  const group = currentClass.value
   if (!school) return
   const safeName = `${school.name}-${group?.name || '公共题库'}`.replace(/[\\/:*?"<>|]/g, '_')
   try {
@@ -216,9 +211,9 @@ async function restore(event) {
             </select>
           </label>
           <label>目标班级
-            <select v-model="classId" :disabled="uploading || !targetSchool">
+            <select v-model="classId" :disabled="uploading || !currentSchool">
               <option :value="null">公共题库</option>
-              <option v-for="group in importClasses" :key="group.id" :value="group.id">{{ group.name }}</option>
+              <option v-for="group in classesOfSchool" :key="group.id" :value="group.id">{{ group.name }}</option>
             </select>
           </label>
         </template>

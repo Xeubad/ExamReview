@@ -66,6 +66,10 @@ class RenameIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
+class MoveSubjectIn(BaseModel):
+    class_id: int | None = Field(gt=0)
+
+
 class AnswerIn(BaseModel):
     question_id: int
     answer_ids: list[str] = Field(default_factory=list)

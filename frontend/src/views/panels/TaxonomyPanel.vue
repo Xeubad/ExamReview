@@ -13,6 +13,8 @@ const addingName = ref('')
 const editingKind = ref('')
 const editingId = ref(0)
 const editingName = ref('')
+const movingId = ref(null)
+const moveTarget = ref('')
 
 const schools = computed(() => store.taxonomy?.schools || [])
 const groups = computed(() =>
@@ -61,8 +63,10 @@ function isAdding(kind, parentId, classId = null) {
 }
 
 function startAdd(kind, parentId, parentKey, classId = null) {
+  if (busy.value) return
   error.value = ''
   cancelRename()
+  cancelMove()
   adding.value = { kind, parentId, classId }
   addingName.value = ''
   if (parentKey) expand(parentKey)
@@ -102,8 +106,10 @@ function isEditing(kind, id) {
 }
 
 function startRename(kind, node) {
+  if (busy.value) return
   error.value = ''
   cancelAdd()
+  cancelMove()
   editingKind.value = kind
   editingId.value = node.id
   editingName.value = node.name
@@ -132,6 +138,40 @@ async function saveRename(kind, node) {
     cancelRename()
     await loadTaxonomy()
     notify('分类已改名')
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    busy.value = false
+  }
+}
+
+function startMove(subject) {
+  if (busy.value) return
+  error.value = ''
+  cancelAdd()
+  cancelRename()
+  movingId.value = subject.id
+  moveTarget.value = ''
+}
+
+function cancelMove() {
+  movingId.value = null
+  moveTarget.value = ''
+}
+
+async function submitMove(school, subject) {
+  if (busy.value || movingId.value !== subject.id || moveTarget.value === '') return
+  const target = school.branches.find((branch) => branch.key === moveTarget.value && branch.id !== subject.class_id)
+  if (!target) return
+  error.value = ''
+  busy.value = true
+  try {
+    const result = await api.moveSubject(subject.id, target.id)
+    if (store.scope.subject_id === subject.id) store.scope.class_id = result.class_id
+    cancelMove()
+    expand(target.key)
+    await loadTaxonomy()
+    notify(`「${subject.name}」已移到「${target.name}」`)
   } catch (err) {
     error.value = err.message
   } finally {
@@ -290,10 +330,23 @@ async function remove(node, label) {
                   <div class="tax-actions">
                     <button class="text-button" @click="startAdd('term', subject.id, `subject:${subject.id}`)">＋学期</button>
                     <button class="text-button" @click="startRename('subjects', subject)">改名</button>
+                    <button v-if="school.branches.length > 1" class="text-button" :disabled="busy" @click="startMove(subject)">移动到…</button>
                     <button class="text-button danger" @click="remove({ ...subject, kind: 'subject' }, subject.name)">删除</button>
                   </div>
                 </template>
               </div>
+
+              <form v-if="movingId === subject.id" class="tax-add tax-add-child" @submit.prevent="submitMove(school, subject)">
+                <label>移动「{{ subject.name }}」到
+                  <select v-model="moveTarget" :disabled="busy">
+                    <option value="" disabled>请选择目标</option>
+                    <option v-for="target in school.branches.filter((item) => item.id !== branch.id)" :key="target.key" :value="target.key">{{ target.name }}</option>
+                  </select>
+                </label>
+                <span>整个科目及 {{ subject.question_count }} 道题将一起移动，学习记录保留。</span>
+                <button class="search-button" :disabled="busy || !moveTarget">确认移动</button>
+                <button type="button" class="text-button" :disabled="busy" @click="cancelMove">取消</button>
+              </form>
 
               <form v-if="isAdding('term', subject.id)" class="tax-add tax-add-child" @submit.prevent="submitAdd">
                 <input v-model="addingName" maxlength="100" placeholder="学期名称" :aria-label="`在「${subject.name}」下新增学期`" />

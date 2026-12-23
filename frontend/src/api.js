@@ -98,6 +98,7 @@ export const api = {
   taxonomy: () => req('/api/taxonomy'),
   createTaxonomy: (data) => req('/api/taxonomy', json('POST', data)),
   renameTaxonomy: (kind, id, name) => req(`/api/taxonomy/${kind}/${id}`, json('PATCH', { name })),
+  moveSubject: (id, classId) => req(`/api/taxonomy/subjects/${id}/move`, json('PATCH', { class_id: classId })),
   deleteTaxonomy: (kind, id, force = false) =>
     req(`/api/taxonomy/${kind}/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 

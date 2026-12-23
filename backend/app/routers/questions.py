@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from ..auth import require_admin, require_user
 from ..config import SEARCH_LIMIT
 from ..db import ensure_default_school, ensure_subject, get_db, transaction
-from ..schemas import CopyQuestionsIn, QuestionIn, RenameIn, TaxonomyIn, TaxonomyNodeIn
+from ..schemas import CopyQuestionsIn, MoveSubjectIn, QuestionIn, RenameIn, TaxonomyIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
     CHOICE_TYPES,
@@ -170,6 +170,29 @@ def rename_taxonomy(kind: str, item_id: int, body: RenameIn, conn=Depends(get_db
     with transaction(conn):
         conn.execute(f"UPDATE {table} SET name = ? WHERE id = ?", (name, item_id))
     return {"id": item_id, "name": name}
+
+
+@router.patch("/taxonomy/subjects/{subject_id}/move", dependencies=[Depends(require_admin)])
+def move_subject(subject_id: int, body: MoveSubjectIn, conn=Depends(get_db)):
+    with transaction(conn, immediate=True):
+        subject = conn.execute(
+            "SELECT school_id, class_id, name FROM subjects WHERE id = ?", (subject_id,)
+        ).fetchone()
+        if subject is None:
+            raise HTTPException(status_code=404, detail="科目不存在")
+        school_id, current_class, name = subject
+        if current_class != body.class_id:
+            if body.class_id is not None and not conn.execute(
+                "SELECT 1 FROM classes WHERE school_id = ? AND id = ?", (school_id, body.class_id)
+            ).fetchone():
+                raise HTTPException(status_code=404, detail="该学校下不存在此班级")
+            if conn.execute(
+                "SELECT 1 FROM subjects WHERE school_id = ? AND class_id IS ? AND name = ?",
+                (school_id, body.class_id, name),
+            ).fetchone():
+                raise HTTPException(status_code=409, detail="目标已有同名科目，请先改名再移动")
+            conn.execute("UPDATE subjects SET class_id = ? WHERE id = ?", (body.class_id, subject_id))
+    return {"id": subject_id, "class_id": body.class_id}
 
 
 @router.delete("/taxonomy/{kind}/{item_id}", dependencies=[Depends(require_admin)])
