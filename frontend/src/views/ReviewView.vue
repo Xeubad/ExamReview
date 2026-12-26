@@ -10,6 +10,7 @@ import ScopePicker from '../components/ScopePicker.vue'
 import TypePicker from '../components/TypePicker.vue'
 import { api, getToken } from '../api.js'
 import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
+import { matchesFillAnswer, reviewPresentation } from '../lib/reviewAnswers.js'
 import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -27,6 +28,8 @@ const cardIndex = ref(0)
 const chosen = ref([])
 const typedAnswer = ref('')
 const revealed = ref(false)
+const checked = ref(false)
+const selfRating = ref(null)
 const cardLoading = ref(false)
 const cardError = ref('')
 const finished = ref(false)
@@ -34,23 +37,45 @@ let cardVersion = 0
 let cardsStale = false
 
 const card = computed(() => cards.value[cardIndex.value] || null)
+const presentation = computed(() => reviewPresentation(card.value))
+const writtenCard = computed(() => ['fill', 'open'].includes(presentation.value.kind))
+const referenceOnly = computed(() => ['note', 'exercise'].includes(presentation.value.kind))
+const cardLabel = computed(() => {
+  if (presentation.value.kind === 'note') return '知识点'
+  if (presentation.value.kind === 'exercise') return '教材练习'
+  return TYPE_LABELS[card.value?.type]
+})
+const studyHint = computed(() => {
+  if (referenceOnly.value || revealed.value) return ''
+  if (writtenCard.value) return '先作答，再核对'
+  return card.value?.type === 'multiple' ? '选完后对答案' : '点选项看结果'
+})
 const progressPercent = computed(() =>
   cards.value.length ? Math.round(((cardIndex.value + 1) / cards.value.length) * 100) : 0,
 )
 const verdict = computed(() => {
-  if (!revealed.value || !card.value || !card.value.options.length || !chosen.value.length) return null
+  if (!revealed.value || presentation.value.kind !== 'choice' || !chosen.value.length) return null
   return gradeAnswer(card.value, chosen.value)
 })
+const fillVerdict = computed(() => checked.value && presentation.value.kind === 'fill'
+  ? matchesFillAnswer(typedAnswer.value, card.value.answer)
+  : null)
 const emptyTypeLabel = computed(() => TYPE_LABELS[cardType.value] || '全部题目')
+
+function resetAnswer() {
+  chosen.value = []
+  typedAnswer.value = ''
+  revealed.value = false
+  checked.value = false
+  selfRating.value = null
+}
 
 async function loadCards() {
   const version = ++cardVersion
   cards.value = []
   available.value = 0
   cardIndex.value = 0
-  chosen.value = []
-  typedAnswer.value = ''
-  revealed.value = false
+  resetAnswer()
   finished.value = false
   cardError.value = ''
   if (!scopeReady.value) return
@@ -83,9 +108,7 @@ function go(delta) {
     return
   }
   cardIndex.value = next
-  chosen.value = []
-  typedAnswer.value = ''
-  revealed.value = false
+  resetAnswer()
 }
 
 function choose(ids) {
@@ -97,11 +120,25 @@ function reveal() {
   revealed.value = true
 }
 
+function checkWrittenAnswer() {
+  if (!writtenCard.value || revealed.value || !typedAnswer.value.trim()) return
+  checked.value = true
+  reveal()
+}
+
+function onFillEnter(event) {
+  // Some IMEs report the committing key as 229 rather than setting isComposing.
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  checkWrittenAnswer()
+}
+
 function onKey(event) {
-  if (tab.value !== 'cards' || !card.value || finished.value) return
+  if (event.defaultPrevented || event.isComposing || tab.value !== 'cards' || !card.value || finished.value) return
   const tag = event.target?.tagName
   if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON', 'A'].includes(tag)) return
   if (event.key === ' ' || event.key === 'Enter') {
+    if (referenceOnly.value) return
     event.preventDefault()
     if (!revealed.value) reveal()
   } else if (event.key === 'ArrowRight') {
@@ -287,48 +324,90 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <article class="study-card">
           <div class="study-card-head">
             <span class="study-position">第 {{ cardIndex + 1 }} / {{ cards.length }} 题</span>
-            <span class="type-chip">{{ TYPE_LABELS[card.type] }}</span>
+            <span class="type-chip">{{ cardLabel }}</span>
           </div>
 
           <QuestionText class="study-stem" :text="card.stem" />
-          <label v-if="!revealed && card.type === 'fill'" class="study-fill">
-            <span class="study-fill-label">填写答案</span>
+          <label v-if="!revealed && writtenCard" class="study-entry">
+            <span>你的作答</span>
             <input
+              v-if="presentation.kind === 'fill'"
+              :key="card.id"
               v-model="typedAnswer"
               type="text"
-              placeholder="输入你的答案后再看答案"
+              placeholder="填写答案"
               enterkeyhint="done"
               autocomplete="off"
-              @keyup.enter="reveal"
+              @keydown.enter="onFillEnter"
             />
+            <textarea
+              v-else
+              :key="card.id"
+              v-model="typedAnswer"
+              :class="{ 'study-code': card.type === 'code' }"
+              rows="4"
+              placeholder="写下你的答案，再与参考答案对照"
+            ></textarea>
           </label>
           <QuestionOptions
-            v-if="card.options.length && !revealed"
+            v-if="presentation.kind === 'choice' && !revealed"
             :question="card"
             :hint="card.type === 'multiple' ? '多选题：选完后点「对答案」。' : ''"
             :model-value="chosen"
             @update:model-value="choose"
           />
 
+          <div v-else-if="referenceOnly" class="study-answer">
+            <strong>{{ presentation.kind === 'note' ? '教材出处' : '练习指引' }}</strong>
+            <QuestionText :text="card.answer" />
+          </div>
+
           <div v-else-if="revealed" class="study-answer">
-            <strong>{{ !card.options.length ? '答案' : '结果' }}</strong>
+            <strong v-if="presentation.kind === 'choice'">答案与解析</strong>
+            <p v-if="presentation.sourceNote" class="study-source-note">{{ presentation.sourceNote }}</p>
             <p v-if="verdict !== null" class="study-verdict" :class="verdict ? 'text-correct' : 'text-wrong'">
               {{ verdict ? '答对了' : '答错了' }}
             </p>
-            <p v-if="card.type === 'fill' && typedAnswer.trim()" class="study-your-answer">
-              <span>你的答案</span>{{ typedAnswer }}
+            <p v-if="fillVerdict !== null" class="study-verdict" :class="fillVerdict ? 'text-correct' : 'text-wrong'" role="status">
+              {{ fillVerdict ? '与参考答案一致' : '与参考答案不一致' }}
             </p>
             <QuestionOptions
-              v-if="card.options.length"
+              v-if="presentation.kind === 'choice'"
               mode="review"
               :question="card"
               :model-value="chosen"
             />
-            <QuestionText :text="card.answer" />
-            <QuestionText v-if="card.explanation" :text="card.explanation" />
+            <template v-if="writtenCard">
+              <div :class="{ 'study-comparison': typedAnswer.trim() }">
+                <div v-if="typedAnswer.trim()" class="study-response">
+                  <strong>你的作答</strong>
+                  <div class="study-response-text" :class="{ 'study-code': card.type === 'code' }">{{ typedAnswer }}</div>
+                </div>
+                <div class="study-reference">
+                  <strong>参考答案</strong>
+                  <div v-if="presentation.kind === 'fill'" class="study-response-text">{{ card.answer }}</div>
+                  <QuestionText v-else :text="card.answer" />
+                </div>
+              </div>
+            </template>
+            <QuestionText v-else :text="card.answer" />
+            <div v-if="presentation.explanation" class="study-explanation">
+              <strong>解析</strong>
+              <QuestionText :text="presentation.explanation" />
+            </div>
+            <div v-if="presentation.kind === 'open' && checked" class="study-self-rating" role="group" aria-label="本题自评">
+              <span>对照后自评（不计成绩）</span>
+              <button type="button" class="secondary-button" :aria-pressed="selfRating === 'correct'" @click="selfRating = 'correct'">答对了</button>
+              <button type="button" class="secondary-button" :aria-pressed="selfRating === 'review'" @click="selfRating = 'review'">还需复习</button>
+            </div>
           </div>
 
-          <div v-if="!revealed && card.type === 'multiple'" class="study-actions">
+          <div v-if="!revealed && writtenCard" class="study-actions">
+            <button type="button" class="btn-primary" :disabled="!typedAnswer.trim()" @click="checkWrittenAnswer">核对答案</button>
+            <button type="button" class="secondary-button" @click="reveal">直接看答案</button>
+          </div>
+
+          <div v-if="!revealed && presentation.kind === 'choice' && card.type === 'multiple'" class="study-actions">
             <button
               class="btn-primary reveal-button" :disabled="!chosen.length" @click="reveal"
             >对答案</button>
@@ -336,10 +415,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
           <div class="study-nav">
             <button class="btn-text" :disabled="cardIndex === 0" @click="go(-1)">← 上一题</button>
-            <span class="study-hint">{{ card.type === 'fill' ? '输入后点「看答案」' : (!card.options.length ? '空格看答案' : '点选项看结果') }} · ← → 翻题</span>
+            <span class="study-hint">{{ studyHint ? studyHint + ' · ' : '' }}← → 翻题</span>
             <button class="btn-text" @click="go(1)">{{ cardIndex + 1 >= cards.length ? '过完这一批' : '下一题 →' }}</button>
           </div>
-          <div v-if="!revealed" class="study-reveal">
+          <div v-if="!revealed && presentation.kind === 'choice'" class="study-reveal">
             <button class="secondary-button" @click="reveal">看答案</button>
           </div>
         </article>
