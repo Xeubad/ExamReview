@@ -28,9 +28,15 @@ def test_class_import_targets_only_selected_branch():
         assert c.post('/api/import', params={'school_id': school}, files=files).json()['imported'] == 1
         assert c.post('/api/import', params=branch, files=files).json()['imported'] == 0
         tax = c.get('/api/taxonomy').json()
-        scopes = {item['class_id']: item['question_count'] for item in tax['subjects'] if item['school_id'] == school}
+        years = {y['id']: y for y in tax['years']}
+        courses = {x['id']: x for x in tax['courses']}
+        scopes = {
+            item['class_id']: item['question_count']
+            for item in tax['branches']
+            if years[courses[item['course_id']]['year_id']]['school_id'] == school
+        }
         assert scopes == {None: 1, group: 1}
-        assert not any(item['school_id'] == other for item in tax['subjects'])
+        assert not any(y['school_id'] == other for y in tax['years'])
 
         class_export = c.get('/api/export', params=branch)
         assert class_export.status_code == 200, class_export.text
@@ -63,10 +69,10 @@ def test_practice_entire_bank(tmp_path, monkeypatch):
             assert response.status_code == 200, response.text
             assert response.json()['imported'] == total
         with db.connect() as conn:
-            scopes = conn.execute('SELECT DISTINCT subject_id, term_id, phase_id FROM questions').fetchall()
+            scopes = conn.execute('SELECT DISTINCT branch_id, year_id, phase_id FROM questions').fetchall()
         seen = set()
         for scope in scopes:
-            query = {**dict(scope), 'mode': 'sequential', 'all_questions': True}
+            query = {'branch_id': scope['branch_id'], 'year_id': scope['year_id'], 'phase_id': scope['phase_id'], 'mode': 'sequential', 'all_questions': True}
             result = client.get('/api/quiz', params=query).json()
             assert len(result['items']) == result['available']
             for question in result['items']:

@@ -26,8 +26,8 @@ class QuestionIn(BaseModel):
 class QuestionOut(BaseModel):
     revision: str
     id: int
-    subject_id: int
-    term_id: int
+    branch_id: int
+    year_id: int
     phase_id: int
     stem: str
     answer: str
@@ -47,21 +47,14 @@ class ImportResult(BaseModel):
 
 class CopyQuestionsIn(BaseModel):
     question_ids: list[int] = Field(min_length=1, max_length=200)
-    subject_id: int
-    term_id: int
+    branch_id: int
+    year_id: int
     phase_id: int
 
 
-class TaxonomyIn(BaseModel):
-    school: str | None = Field(default=None, max_length=100)
-    subject: str = Field(min_length=1, max_length=100)
-    term: str = Field(min_length=1, max_length=100)
-    phase: str = Field(min_length=1, max_length=100)
-
-
 class TaxonomyNodeIn(BaseModel):
-    kind: Literal["school", "class", "subject", "term", "phase"]
-    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["school", "class", "year", "course", "branch", "phase"]
+    name: str = Field(default="", max_length=100)
     parent_id: int | None = None
     class_id: int | None = Field(default=None, gt=0)
 
@@ -70,8 +63,12 @@ class RenameIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
-class MoveSubjectIn(BaseModel):
-    class_id: int | None = Field(gt=0)
+class MoveNodeIn(BaseModel):
+    parent_id: int = Field(gt=0)
+
+
+class OrderIn(BaseModel):
+    direction: Literal["up", "down"]
 
 
 class AnswerIn(BaseModel):
@@ -104,8 +101,8 @@ class RegisterIn(CredentialsIn):
 
 class SimulationIn(BaseModel):
     submission_id: str | None = Field(default=None, min_length=1, max_length=100)
-    subject_id: int
-    term_id: int
+    branch_id: int
+    year_id: int
     phase_id: int
     question_ids: list[int] = Field(min_length=1, max_length=200)
     question_versions: dict[str, str] = Field(default_factory=dict)

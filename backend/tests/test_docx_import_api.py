@@ -41,10 +41,16 @@ def _docx(*stems, with_image=False):
 def _scope(client):
     tax = client.get("/api/taxonomy", headers=ADMIN).json()
     school = next(x for x in tax["schools"] if x["name"] == "默认学校")
-    subject = next(x for x in tax["subjects"] if x["school_id"] == school["id"])
-    term = next(x for x in tax["terms"] if x["subject_id"] == subject["id"])
-    phase = next(x for x in tax["phases"] if x["term_id"] == term["id"])
-    return {"subject_id": subject["id"], "term_id": term["id"], "phase_id": phase["id"]}
+    years = {x["id"]: x for x in tax["years"]}
+    courses = {x["id"]: x for x in tax["courses"]}
+    branches = {x["id"]: x for x in tax["branches"]}
+    for phase in tax["phases"]:
+        branch = branches[phase["branch_id"]]
+        course = courses[branch["course_id"]]
+        year = years[course["year_id"]]
+        if year["school_id"] == school["id"]:
+            return {"branch_id": branch["id"], "year_id": year["id"], "phase_id": phase["id"]}
+    raise AssertionError("no scope in default school")
 
 
 def test_docx_preview_requires_admin_and_returns_staged_rows():
@@ -144,13 +150,16 @@ def test_docx_confirm_supports_per_row_scope_and_rejects_partial_scope():
     with TestClient(app) as client:
         source_scope = _scope(client)
         before_source_total = client.get("/api/questions", headers=ADMIN, params=source_scope).json()["total"]
-        created = client.post(
-            "/api/taxonomy",
-            headers=ADMIN,
-            json={"subject": "Word 范围科目", "term": "Word 范围学期", "phase": "Word 范围阶段"},
-        )
-        assert created.status_code == 201
-        target_scope = {key: created.json()[key] for key in ("subject_id", "term_id", "phase_id")}
+        school_id = next(x["id"] for x in client.get("/api/taxonomy", headers=ADMIN).json()["schools"] if x["name"] == "默认学校")
+        year = client.post("/api/taxonomy", headers=ADMIN, json={"kind": "year", "name": "Word 范围学年", "parent_id": school_id})
+        assert year.status_code == 201, year.text
+        course = client.post("/api/taxonomy", headers=ADMIN, json={"kind": "course", "name": "Word 范围课程", "parent_id": year.json()["id"]})
+        assert course.status_code == 201, course.text
+        tax = client.get("/api/taxonomy", headers=ADMIN).json()
+        branch = next(b for b in tax["branches"] if b["course_id"] == course.json()["id"] and b["class_id"] is None)
+        phase = client.post("/api/taxonomy", headers=ADMIN, json={"kind": "phase", "name": "Word 范围阶段", "parent_id": branch["id"]})
+        assert phase.status_code == 201, phase.text
+        target_scope = {"branch_id": branch["id"], "year_id": year.json()["id"], "phase_id": phase.json()["id"]}
         preview = client.post(
             "/api/import/docx/preview",
             headers=ADMIN,
@@ -162,7 +171,7 @@ def test_docx_confirm_supports_per_row_scope_and_rejects_partial_scope():
             headers=ADMIN,
             json={
                 "stage_id": preview["stage_id"],
-                "rows": [{"index": 0, "stem": "Scoped question", "type": "qa", "subject_id": target_scope["subject_id"]}],
+                "rows": [{"index": 0, "stem": "Scoped question", "type": "qa", "year_id": target_scope["year_id"]}],
                 "duplicate_actions": [],
             },
         )

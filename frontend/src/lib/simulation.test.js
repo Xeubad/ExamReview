@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDraft, restoreDraft, submissionPayload } from './simulation.js'
 
-const scope = { subject_id: 6, term_id: 12, phase_id: 22 }
+const scope = { branch_id: 6, year_id: 12, phase_id: 22 }
 const questions = [{ id: 201, revision: 'revision-on-start', type: 'single', stem: '题目', options: [{ id: 'A', text: '甲' }, { id: 'B', text: '乙' }], answer_ids: ['A'] }]
 
 test('30分钟考试刷新后保持原范围、答案和实际用时', () => {

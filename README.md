@@ -6,7 +6,7 @@
 
 | 页面 | 路径 | 功能 |
 |---|---|---|
-| 复习 | `/` | 学校 → 科目 → 学期 → 阶段选择，多关键词检索题干、答案及选项，安全高亮、代码展示、隐藏答案背题、分页 |
+| 复习 | `/` | 学校 → 学年 → 课程 → 公共题库/班级 → 阶段选择，多关键词检索题干、答案及选项，安全高亮、代码展示、隐藏答案背题、分页 |
 | 刷题 | `/quiz` | 问答、填空、编程与操作、单选、多选、判断；随机、顺序、未做、错题四种抽题方式；答题卡、前后跳转、键盘操作、即时判分、主观题自评、结果回顾 |
 | 模拟 | `/simulation` | 客观题抽题、限时作答、刷新续考、到期交卷、失败重试、成绩历史和逐题快照 |
 | 错题本 | `/wrong` | 自动收录错题、按题型筛选、标记或取消掌握、错题练习、范围内进度统计 |
@@ -34,7 +34,7 @@ cd frontend && npm ci && cd ..
 
 首次启动时，脚本会在不存在根目录 `.env` 时按模板生成配置。打开 `http://127.0.0.1:5173`，用账号文件里的名字和密码登录（见下方「账号与登录」）；局域网设备可访问启动日志中的 Network 地址。前端监听局域网，后端仅监听本机，经 Vite 代理访问。按 `Ctrl+C` 同时停止两个服务，启动前确保 8000 和 5173 端口可用。
 
-全新空库默认只建一个默认学校；设置 `SEED_DEFAULT_TAXONOMY=1` 才会额外生成 5 个示例科目（各带 2026-2027-1 / 2026-2027-2 两个学期、期中/期末两个阶段，都是 0 题）。示例分类可在「管理 → 分类管理」里改名或删除，不影响题库里的真实题目。
+全新空库默认只建一个默认学校；设置 `SEED_DEFAULT_TAXONOMY=1` 才会额外生成示例分类：2026-2027-1 / 2026-2027-2 两个学年，每个学年 5 个示例课程，每门课程带公共题库分支和期中/期末两个阶段，都是 0 题。示例分类可在「管理 → 分类管理」里改名或删除，不影响题库里的真实题目。
 
 ### 手动分别启动（开发模式）
 
@@ -112,13 +112,13 @@ backend/.venv/bin/python -m uvicorn backend.app.main:app \
 - 兼容 QuizMaster 的 `content`、`options[{id,text}]`、`answerOptionIds`、`answerText`，也可从选项的 `is_correct` 推导答案。
 - CSV / XLSX 首行使用 `stem,answer` 或 `题目,答案`，客观题增加 `type,options,answer_ids`；数组单元格用 JSON。XLSX 读取第一个工作表。
 - 管理页支持粘贴 JSON，以及按「1. 题干 / A. 选项 / 答案：AC」排列的 HTML 或文本；预览后再导入。AI 输出常见的外层 Markdown 代码围栏（```json … ```）会自动剥离。文本解析用于提取题目和答案，不单独保存解析字段。
-- 单次最多 20000 条，文件默认最大 10 MB。除全空 CSV/XLSX 行外，非法题目使整批失败；标准导入不会静默漏行。题干规范化后在**同一科目、学期、阶段内**去重，重复计入跳过，同一题干可存在于不同范围。
+- 单次最多 20000 条，文件默认最大 10 MB。除全空 CSV/XLSX 行外，非法题目使整批失败；标准导入不会静默漏行。题干规范化后在**同一学年、同一课程下的公共题库/班级分支、同一阶段内**去重，重复计入跳过，同一题干可存在于不同范围。
 - 导入响应为 `{imported, skipped, total, skipped_items, mode, created}`；`skipped_items` 提供跳过题目的序号、题干前 80 字符与原因（最多 50 条），`mode` 为 `school` / `scope`，`created` 是按学校导入时新建的分类节点数。界面与 `scripts/import_bank.py` 均会显示明细。
-- 分类：按当前范围导入时用 `subject_id / term_id / phase_id`；按学校导入（带 `school_id`）时用文件里每题的 `subject / term / phase`，在当前学校下匹配或新建分类，不需要先选范围。按学校导出的 JSON 带顶层 `school` 和每题分类，可直接导回本校或导入另一学校；按范围/全库导出也带这些字段，旧导入会忽略。未指定学校时归入「默认学校」，旧三参数调用保持兼容。
+- 分类：按当前范围导入时用 `branch_id / year_id / phase_id`；按学校导入（带 `school_id`）时用文件里每题的 `year / course / phase`（可选 `class`，或在请求中给 `class_id`），在当前学校下匹配或新建学年、课程、公共题库/班级分支和阶段，不需要先选范围。兼容旧字段别名 `subject / term`。按学校导出的 JSON 带顶层 `school` 和每题 `year / course / class / phase`，可直接导回本校或导入另一学校；按范围/全库导出也带这些字段。
 
 ## 现有数据升级
 
-v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原题保留为 `qa`，不从原有问答猜测选项。v0.7 起题干唯一键改为（题干哈希, 科目, 学期, 阶段）复合索引，启动时在事务内重建 `questions` 表，保留题目 id、进度与模拟快照，并做外键完整性检查。v0.8 新增学校顶层：旧库启动时在关闭外键的事务内重建 `subjects` 表（`school_id NOT NULL`），存量科目全部归入「默认学校」，科目级唯一变为（学校, 科目名），学期/阶段/题目/进度/模拟原样保留。v0.9 为 `question_progress` 补充 `known/flagged/last_reviewed_at` 三列，旧库启动时逐列 `ALTER TABLE` 补齐，原有答题进度与掌握状态原样保留。v0.10 引入多人账号：旧库启动时在关闭外键的事务内重建 `question_progress`（主键改为 user_id + question_id）与 `practice_daily`（user_id + day），并给 `simulations` 补 `user_id`，**存量进度、每日统计与模拟成绩全部归给管理员账号**，之后每个人的学习数据各自独立。账号密码来自 `data/users.json`（见「账号与登录」），启动时把库内 `users.password_hash` 清空。迁移幂等；升级前请先备份 SQLite 文件或下载备份。
+v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原题保留为 `qa`，不从原有问答猜测选项。v0.7 起题干唯一键改为（题干哈希, 科目, 学期, 阶段）复合索引，启动时在事务内重建 `questions` 表，保留题目 id、进度与模拟快照，并做外键完整性检查。v0.8 新增学校顶层：旧库启动时在关闭外键的事务内重建 `subjects` 表（`school_id NOT NULL`），存量科目全部归入「默认学校」，科目级唯一变为（学校, 科目名），学期/阶段/题目/进度/模拟原样保留。v0.9 为 `question_progress` 补充 `known/flagged/last_reviewed_at` 三列，旧库启动时逐列 `ALTER TABLE` 补齐，原有答题进度与掌握状态原样保留。v0.10 引入多人账号：旧库启动时在关闭外键的事务内重建 `question_progress`（主键改为 user_id + question_id）与 `practice_daily`（user_id + day），并给 `simulations` 补 `user_id`，**存量进度、每日统计与模拟成绩全部归给管理员账号**，之后每个人的学习数据各自独立。账号密码来自 `data/users.json`（见「账号与登录」），启动时把库内 `users.password_hash` 清空。v0.20 分类层级重构为「学校 → 学年 → 课程 → 公共题库/班级 → 阶段」：旧 `terms` 按（学校, 名称）合并为学年，旧 `subjects` 按（学年, 名称）合并为课程，旧的公共/班级科目成为课程下的分支（班级引用原班级），旧 `phases` 挂到分支下；旧题 id、媒体、学习进度与模拟快照保留，旧模拟的学年/分支/阶段按映射更新，旧 `subjects/terms` 表在迁移完成后删除。旧备份恢复同样做兼容转换。迁移幂等；升级前请先备份 SQLite 文件或下载备份。
 
 完整备份包含题库、分类、账号、答题进度、掌握状态、每日活动和模拟成绩快照，可用于整体兜底。**恢复只替换题库与分类**：先验证结构、题型和引用关系，再在事务内按 id 对齐——备份里没有的题目会被删除（这些题目的学习进度随题目一起消失），备份里有的题目被覆盖或新增；账号、其余题目的进度与模拟成绩一律不动，备份里的进度与成绩也不会导入。旧版仅含四张题库表的备份同样可以恢复。**恢复前建议先下载当前备份。**
 
@@ -128,7 +128,7 @@ v0.6 首次启动自动给旧表补充 `type/options/answer_ids/revision`，原�
 
 ## 导入题包
 
-运行时从 SQLite（默认 `data/exam.db`）读取题目和进度。`imports/` 下的 JSON 题包可独立分发，每题自带科目、学期、阶段和题型，`explanation` 可保存解析与答案来源。
+运行时从 SQLite（默认 `data/exam.db`）读取题目和进度。`imports/` 下的 JSON 题包可独立分发，每题自带课程、学年、阶段和题型（旧 `subject / term` 字段仍兼容），`explanation` 可保存解析与答案来源。
 
 管理员进入「管理 → 导入」，选择按学校导入，选定目标学校后上传题包。系统自动建立缺少的分类，同范围同题干会跳过，已有题目的答案和题型以库中内容为准。
 
@@ -150,8 +150,10 @@ backend/.venv/bin/python scripts/import_bank.py --school-id 1 imports/*.json
 | `POST /api/auth/register` | 注册新账号（密码至少 6 位，写入 `users.json` 并直接返回会话） |
 | `POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` | 登录、登出、当前账号 |
 | `GET /api/users` | 账号列表（仅管理员，只读） |
-| `GET/POST /api/taxonomy`、`DELETE /api/taxonomy/{kind}/{id}` | 分类读取、逐级或整组创建、删除（kind 支持 school/subject/term/phase，有题需 `force=true`；写操作仅管理员） |
-| `PATCH /api/taxonomy/{kind}/{id}` | 分类改名（仅管理员；kind 支持 schools/subjects/terms/phases；空名 400、同级重名 409、不存在 404） |
+| `GET/POST /api/taxonomy`、`DELETE /api/taxonomy/{kind}/{id}` | 分类读取、逐级创建、删除（kind 支持 school/class/year/course/branch/phase，有题需 `force=true`，班级被分支引用时禁止删除；写操作仅管理员） |
+| `PATCH /api/taxonomy/{kind}/{id}` | 分类改名（仅管理员；kind 支持 schools/classes/years/courses/phases；空名 400、同级重名 409、不存在 404） |
+| `PATCH /api/taxonomy/{kind}/{id}/move` | 分类移动（课程/分支换上级、阶段换分支；仅限同校，子树与学习记录一起移动；冲突 409） |
+| `PATCH /api/taxonomy/{kind}/{id}/order` | 同级上移/下移（学年/课程/分支/阶段；`direction=up|down`） |
 | `GET/POST/DELETE /api/questions`、`PATCH/DELETE /api/questions/{id}` | 检索、新增、按范围清空（需 `force=true`）、编辑、删除；写操作仅管理员 |
 | `POST /api/questions/copy` | 跨范围复制题目（仅管理员）；目标范围重复题干跳过，不复制进度、错题与模拟记录 |
 | `GET /api/quiz` | 范围、题型、数量、模式抽题 |
@@ -331,7 +333,7 @@ Linux 版在 Debian 11（glibc 2.31）上构建，目标系统需 glibc ≥ 2.31
 | `DATABASE_PATH` | `data/exam.db`；账号文件固定为同目录的 `users.json` |
 | `UPLOAD_MAX_MB` | `10` |
 | `SEARCH_LIMIT` | API 默认 `50`，界面每页 `20` |
-| `SEED_DEFAULT_TAXONOMY` | `0`；空库只建默认学校，设 `1` 才生成 5 个示例科目和两个学期 |
+| `SEED_DEFAULT_TAXONOMY` | `0`；空库只建默认学校，设 `1` 才生成两个学年、每学年 5 个示例课程及示例分支/阶段 |
 | `HOST` | `127.0.0.1`；独立可执行文件的监听地址 |
 | `PORT` | `8000`；独立可执行文件端口，命令行 `--port` 优先 |
 | `PIP_INDEX_URL` | Docker 构建默认 `https://pypi.org/simple` |

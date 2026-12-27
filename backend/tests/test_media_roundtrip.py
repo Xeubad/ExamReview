@@ -41,25 +41,27 @@ def _new_scope(c: TestClient, label: str):
     tax = c.get("/api/taxonomy", headers=HEADERS).json()
     school_id = tax["schools"][0]["id"]
     suffix = uuid4().hex[:8]
-    subject = c.post(
+    year = c.post(
         "/api/taxonomy",
         headers=HEADERS,
-        json={"kind": "subject", "name": f"{label}-科目-{suffix}", "parent_id": school_id},
+        json={"kind": "year", "name": f"{label}-学年-{suffix}", "parent_id": school_id},
     )
-    assert subject.status_code in (200, 201), subject.text
-    term = c.post(
+    assert year.status_code in (200, 201), year.text
+    course = c.post(
         "/api/taxonomy",
         headers=HEADERS,
-        json={"kind": "term", "name": f"{label}-学期-{suffix}", "parent_id": subject.json()["id"]},
+        json={"kind": "course", "name": f"{label}-课程-{suffix}", "parent_id": year.json()["id"]},
     )
-    assert term.status_code in (200, 201), term.text
+    assert course.status_code in (200, 201), course.text
+    tax2 = c.get("/api/taxonomy", headers=HEADERS).json()
+    branch = next(b for b in tax2["branches"] if b["course_id"] == course.json()["id"] and b["class_id"] is None)
     phase = c.post(
         "/api/taxonomy",
         headers=HEADERS,
-        json={"kind": "phase", "name": f"{label}-阶段-{suffix}", "parent_id": term.json()["id"]},
+        json={"kind": "phase", "name": f"{label}-阶段-{suffix}", "parent_id": branch["id"]},
     )
     assert phase.status_code in (200, 201), phase.text
-    return subject.json()["id"], term.json()["id"], phase.json()["id"]
+    return branch["id"], year.json()["id"], phase.json()["id"]
 
 
 def _create_image_question(c: TestClient, scope, stem: str):
@@ -70,7 +72,7 @@ def _create_image_question(c: TestClient, scope, stem: str):
     media.store_media(content, media_id)
     response = c.post(
         "/api/questions",
-        params={"subject_id": scope[0], "term_id": scope[1], "phase_id": scope[2]},
+        params={"branch_id": scope[0], "year_id": scope[1], "phase_id": scope[2]},
         headers=HEADERS,
         json={
             "stem": stem,
@@ -101,7 +103,7 @@ def test_simulation_start_redacts_answer_media_and_snapshot_keeps_it():
         stem_image, option_image, answer_image, explanation_image = media_ids
         response = c.post(
             "/api/questions",
-            params={"subject_id": scope[0], "term_id": scope[1], "phase_id": scope[2]},
+            params={"branch_id": scope[0], "year_id": scope[1], "phase_id": scope[2]},
             headers=HEADERS,
             json={
                 "stem": f"模拟考试隐藏答案媒体-{uuid4().hex}",
@@ -127,8 +129,8 @@ def test_simulation_start_redacts_answer_media_and_snapshot_keeps_it():
         question = response.json()
         _TRACKED_QUESTIONS.append(question["id"])
         base = {
-            "subject_id": scope[0],
-            "term_id": scope[1],
+            "branch_id": scope[0],
+            "year_id": scope[1],
             "phase_id": scope[2],
             "types": "single",
             "count": 1,
@@ -154,8 +156,8 @@ def test_simulation_start_redacts_answer_media_and_snapshot_keeps_it():
             "/api/simulations",
             headers=HEADERS,
             json={
-                "subject_id": scope[0],
-                "term_id": scope[1],
+                "branch_id": scope[0],
+                "year_id": scope[1],
                 "phase_id": scope[2],
                 "question_ids": [question["id"]],
                 "answers": {str(question["id"]): ["A"]},
@@ -188,7 +190,7 @@ def test_export_package_embeds_media_and_imports_it_into_fresh_scope(tmp_path, m
         media_id, content, question = _create_image_question(c, source_scope, f"图片导出来源-{uuid4().hex}")
         payload = c.get(
             "/api/export",
-            params={"subject_id": source_scope[0], "term_id": source_scope[1], "phase_id": source_scope[2]},
+            params={"branch_id": source_scope[0], "year_id": source_scope[1], "phase_id": source_scope[2]},
             headers=HEADERS,
         )
         assert payload.status_code == 200, payload.text
@@ -205,7 +207,7 @@ def test_export_package_embeds_media_and_imports_it_into_fresh_scope(tmp_path, m
         monkeypatch.setattr(media, "MEDIA_ROOT", target_root)
         result = c.post(
             "/api/import",
-            params={"subject_id": target_scope[0], "term_id": target_scope[1], "phase_id": target_scope[2]},
+            params={"branch_id": target_scope[0], "year_id": target_scope[1], "phase_id": target_scope[2]},
             headers=HEADERS,
             files={"file": ("package.json", json.dumps(package, ensure_ascii=False).encode(), "application/json")},
         )
@@ -214,7 +216,7 @@ def test_export_package_embeds_media_and_imports_it_into_fresh_scope(tmp_path, m
         assert media._path(media_id).read_bytes() == content
         rows = c.get(
             "/api/questions",
-            params={"subject_id": target_scope[0], "term_id": target_scope[1], "phase_id": target_scope[2]},
+            params={"branch_id": target_scope[0], "year_id": target_scope[1], "phase_id": target_scope[2]},
             headers=HEADERS,
         ).json()
         imported = next(item for item in rows["items"] if item["stem"] == question["stem"])
@@ -235,14 +237,14 @@ def test_import_package_rejects_missing_media_file(tmp_path, monkeypatch):
         media_id, content, question = _create_image_question(c, scope, f"缺图题包-{uuid4().hex}")
         package = c.get(
             "/api/export",
-            params={"subject_id": scope[0], "term_id": scope[1], "phase_id": scope[2]},
+            params={"branch_id": scope[0], "year_id": scope[1], "phase_id": scope[2]},
             headers=HEADERS,
         ).json()
         package.pop("media", None)
         media._path(media_id).unlink()
         result = c.post(
             "/api/import",
-            params={"subject_id": scope[0], "term_id": scope[1], "phase_id": scope[2]},
+            params={"branch_id": scope[0], "year_id": scope[1], "phase_id": scope[2]},
             headers=HEADERS,
             files={"file": ("broken.json", json.dumps(package, ensure_ascii=False).encode(), "application/json")},
         )
@@ -327,7 +329,7 @@ def test_question_write_rejects_missing_media_attachment(tmp_path, monkeypatch):
         scope = _new_scope(c, "手写缺图")
         response = c.post(
             "/api/questions",
-            params={"subject_id": scope[0], "term_id": scope[1], "phase_id": scope[2]},
+            params={"branch_id": scope[0], "year_id": scope[1], "phase_id": scope[2]},
             headers=HEADERS,
             json={
                 "stem": f"手写缺图-{uuid4().hex}",

@@ -93,19 +93,19 @@ def set_flag(question_id: int, body: FlagIn, user=Depends(require_user), conn=De
 
 @router.get("/study/overview")
 def study_overview(
-    subject_id: int = Query(...),
-    term_id: int = Query(...),
+    branch_id: int = Query(...),
+    year_id: int = Query(...),
     phase_id: int = Query(...),
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
     """当前范围的学习状态盘点。"""
     try:
-        check_scope(conn, subject_id, term_id, phase_id)
+        check_scope(conn, branch_id, year_id, phase_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    scope = " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
-    params = [subject_id, term_id, phase_id]
+    scope = " WHERE q.branch_id = ? AND q.year_id = ? AND q.phase_id = ?"
+    params = [branch_id, year_id, phase_id]
     wrong_open = "(COALESCE(p.wrong, 0) > 0 AND COALESCE(p.mastered, 0) = 0)"
     row = conn.execute(
         "SELECT COUNT(*) AS total,"
@@ -154,18 +154,18 @@ def _summary(conn, user_id: int, where: str, params: list) -> dict:
 
 @router.get("/progress/summary")
 def progress_summary(
-    subject_id: int | None = Query(None),
-    term_id: int | None = Query(None),
+    branch_id: int | None = Query(None),
+    year_id: int | None = Query(None),
     phase_id: int | None = Query(None),
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
     where, params = "", []
-    if any(v is not None for v in (subject_id, term_id, phase_id)):
-        if not all(v is not None for v in (subject_id, term_id, phase_id)):
-            raise HTTPException(status_code=400, detail="统计范围需同时提供科目、学期和阶段")
-        where = " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
-        params = [subject_id, term_id, phase_id]
+    if any(v is not None for v in (branch_id, year_id, phase_id)):
+        if not all(v is not None for v in (branch_id, year_id, phase_id)):
+            raise HTTPException(status_code=400, detail="统计范围需同时提供学年、课程、班级和阶段")
+        where = " WHERE q.branch_id = ? AND q.year_id = ? AND q.phase_id = ?"
+        params = [branch_id, year_id, phase_id]
     overall = _summary(conn, user["id"], where, params)
     by_type = []
     for qtype in QUESTION_TYPES:
@@ -177,8 +177,8 @@ def progress_summary(
 @router.get("/wrong-questions")
 def wrong_questions(
     mastered: bool = Query(False),
-    subject_id: int = Query(...),
-    term_id: int = Query(...),
+    branch_id: int = Query(...),
+    year_id: int = Query(...),
     phase_id: int = Query(...),
     type: str = Query("", max_length=20),
     limit: int = Query(50, ge=1, le=200),
@@ -190,10 +190,10 @@ def wrong_questions(
         "SELECT q.*, p.attempts AS attempts, p.correct AS correct_count,"
         " p.wrong AS wrong_count, p.mastered AS mastered, p.last_answered_at"
         " FROM questions q JOIN question_progress p ON p.question_id = q.id"
-        " WHERE q.subject_id = ? AND q.term_id = ? AND q.phase_id = ?"
+        " WHERE q.branch_id = ? AND q.year_id = ? AND q.phase_id = ?"
         " AND p.user_id = ? AND p.wrong > 0 AND p.mastered = ?"
     )
-    params: list = [subject_id, term_id, phase_id, user["id"], int(mastered)]
+    params: list = [branch_id, year_id, phase_id, user["id"], int(mastered)]
     if type:
         sql += " AND q.type = ?"
         params.append(type)

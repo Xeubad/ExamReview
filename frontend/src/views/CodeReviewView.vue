@@ -41,7 +41,7 @@ function go(step) {
   if (codePane.value) codePane.value.scrollTo(0, 0)
 }
 
-watch(() => [store.scope.school_id, store.scope.subject_id, store.scope.term_id, store.scope.phase_id], load, { immediate: true })
+watch(() => [store.scope.school_id, store.scope.branch_id, store.scope.year_id, store.scope.phase_id], load, { immediate: true })
 onBeforeUnmount(() => { requestVersion++ })
 </script>
 
@@ -61,7 +61,7 @@ onBeforeUnmount(() => { requestVersion++ })
         </div>
       </header>
 
-      <p v-if="!scopeReady" class="state-message">请选择科目、学期和阶段。</p>
+      <p v-if="!scopeReady" class="state-message">请选择课程、学年和阶段。</p>
       <p v-else-if="loading" class="state-message" role="status">正在加载代码题…</p>
       <div v-else-if="error" class="message error" role="alert">
         {{ error }} <button type="button" class="secondary-button" @click="load">重试</button>

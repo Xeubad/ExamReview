@@ -240,14 +240,15 @@ def grade(row, given) -> bool | None:
     return submitted == set(data["answer_ids"])
 
 
-def check_scope(conn: sqlite3.Connection, subject_id: int, term_id: int, phase_id: int) -> None:
+def check_scope(conn: sqlite3.Connection, branch_id: int, year_id: int, phase_id: int) -> None:
     row = conn.execute(
-        "SELECT 1 FROM phases p JOIN terms t ON p.term_id = t.id "
-        "WHERE p.id = ? AND t.id = ? AND t.subject_id = ?",
-        (phase_id, term_id, subject_id),
+        "SELECT 1 FROM phases p JOIN branches b ON p.branch_id = b.id "
+        "JOIN courses c ON b.course_id = c.id "
+        "WHERE p.id = ? AND b.id = ? AND c.year_id = ?",
+        (phase_id, branch_id, year_id),
     ).fetchone()
     if not row:
-        raise ValueError("科目、学期和阶段不匹配")
+        raise ValueError("学年、课程、班级和阶段不匹配")
 
 
 def progress_dict(row=None) -> dict:
@@ -331,19 +332,19 @@ def attach_progress(conn: sqlite3.Connection, rows, user_id: int) -> list[dict]:
 
 
 def insert_question(
-    conn: sqlite3.Connection, normalized: dict, subject_id: int, term_id: int, phase_id: int
+    conn: sqlite3.Connection, normalized: dict, branch_id: int, year_id: int, phase_id: int
 ) -> int | None:
     """写入一条已归一化的题目；同一范围内题干重复返回 None（不报错）。"""
     from .importer import stem_hash
 
     cur = conn.execute(
         "INSERT INTO questions"
-        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision, images, tables)"
+        " (branch_id, year_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision, images, tables)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?)"
-        " ON CONFLICT(stem_hash, subject_id, term_id, phase_id) DO NOTHING",
+        " ON CONFLICT(stem_hash, branch_id, year_id, phase_id) DO NOTHING",
         (
-            subject_id,
-            term_id,
+            branch_id,
+            year_id,
             phase_id,
             normalized["stem"],
             normalized["answer"],

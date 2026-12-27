@@ -85,8 +85,8 @@ async function upload(path, file, fields) {
   return res.json()
 }
 
-const scopeQuery = ({ subject_id, term_id, phase_id }) =>
-  new URLSearchParams({ subject_id, term_id, phase_id })
+const scopeQuery = ({ branch_id, year_id, phase_id }) =>
+  new URLSearchParams({ branch_id, year_id, phase_id })
 
 export const api = {
   health: () => req('/api/health'),
@@ -101,7 +101,10 @@ export const api = {
   taxonomy: () => req('/api/taxonomy'),
   createTaxonomy: (data) => req('/api/taxonomy', json('POST', data)),
   renameTaxonomy: (kind, id, name) => req(`/api/taxonomy/${kind}/${id}`, json('PATCH', { name })),
-  moveSubject: (id, classId) => req(`/api/taxonomy/subjects/${id}/move`, json('PATCH', { class_id: classId })),
+  moveTaxonomy: (kind, id, parentId) =>
+    req(`/api/taxonomy/${kind}/${id}/move`, json('PATCH', { parent_id: parentId })),
+  orderTaxonomy: (kind, id, direction) =>
+    req(`/api/taxonomy/${kind}/${id}/order`, json('PATCH', { direction })),
   deleteTaxonomy: (kind, id, force = false) =>
     req(`/api/taxonomy/${kind}/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 
@@ -116,6 +119,7 @@ export const api = {
     school_id: schoolId,
     ...(classId == null ? {} : { class_id: classId }),
   }),
+  exportScopeUrl: (scope) => '/api/export?' + scopeQuery(scope),
 
   quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
@@ -155,5 +159,7 @@ export const api = {
   restore: (file) => upload('/api/restore', file),
   downloadExportSchool: async (schoolId, filename, classId) =>
     saveBlob(await (await fetchWithAuth(api.exportSchoolUrl(schoolId, classId))).blob(), filename),
+  downloadExportScope: async (scope, filename) =>
+    saveBlob(await (await fetchWithAuth(api.exportScopeUrl(scope))).blob(), filename),
   downloadBackup: async () => saveBlob(await api.backup(), 'exam-backup.db'),
 }

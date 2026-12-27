@@ -12,7 +12,8 @@ import { api, getToken } from '../api.js'
 import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { matchesFillAnswer, reviewPresentation } from '../lib/reviewAnswers.js'
 import { imagesAt, tablesAt } from '../lib/questionMedia.js'
-import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
+import { currentBranch, currentPhase, isAdmin, scopeReady, store } from '../store'
+import { branchLabel } from '../lib/scope.js'
 
 const PAGE_SIZE = 20
 const route = useRoute()
@@ -253,7 +254,7 @@ watch(typeFilter, () => {
 })
 watch(tab, saveQuery)
 watch(
-  () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
+  () => [store.scope.branch_id, store.scope.year_id, store.scope.phase_id],
   () => {
     if (tab.value === 'cards') loadCards()
     else {
@@ -462,7 +463,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               <span v-if="!busy && !error" class="result-count">{{ total }} 题</span>
             </h2>
             <p v-if="scopeReady" class="scope-caption">
-              {{ currentSubject?.name }} · {{ currentPhase?.name }}
+              {{ currentBranch ? branchLabel(currentBranch) : '' }} · {{ currentPhase?.name }}
               <template v-if="appliedKeyword"> · “{{ appliedKeyword }}”</template>
             </p>
           </div>
@@ -478,7 +479,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <QuestionList :items="items" :hide-answers="hideAnswers" :query="appliedKeyword" :offset="offset" />
           <div v-if="!items.length" class="empty-state">
             <h3>{{ appliedKeyword || typeFilter ? '没有找到匹配题目' : '当前范围暂无题目' }}</h3>
-            <p>{{ appliedKeyword || typeFilter ? '试试更短的片段，或切换科目、范围和题型。' : '导入题库后，即可在这里复习和查找。' }}</p>
+            <p>{{ appliedKeyword || typeFilter ? '试试更短的片段，或切换课程、范围和题型。' : '导入题库后，即可在这里复习和查找。' }}</p>
             <button v-if="appliedKeyword || typeFilter" class="secondary-button" @click="clearSearch">查看全部题目</button>
             <router-link v-if="isAdmin" class="search-button" to="/manage">去导入题库</router-link>
             <p v-else class="muted">题库由管理员导入。</p>

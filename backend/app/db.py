@@ -1,5 +1,10 @@
 """SQLite 连接与建表。
 
+分类模型（2026-12-27）：
+- 学校 → 学年 → 课程 → 公共题库/班级（branches）→ 期中/期末（phases）
+- 题目/模拟记录通过 branch_id + year_id + phase_id 关联到具体考试范围。
+- 每层节点保存 sort_order，用于同级排序。
+
 检索用 LIKE 而不是 FTS5——实测（2026-11-03）：SQLite trigram 分词器对 2 字中文
 （如「细胞」）匹配不到，必须 ≥3 字；而 LIKE '%关键词%' 扫 2 万行 <1ms。
 中文题库场景下 LIKE 更准、更简单、够快，故不引入 FTS5。
@@ -14,11 +19,66 @@ options / answer_ids 存 JSON 文本，校验集中在 services/questions.py。
 """
 
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager
 
 from .config import DATABASE_PATH, SEED_DEFAULT_TAXONOMY
 
-SCHEMA = """
+
+def _questions_ddl(table: str = "questions") -> str:
+    return f"""
+CREATE TABLE IF NOT EXISTS {table} (
+  id         INTEGER PRIMARY KEY,
+  branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  year_id    INTEGER NOT NULL REFERENCES years(id) ON DELETE CASCADE,
+  phase_id   INTEGER NOT NULL REFERENCES phases(id) ON DELETE CASCADE,
+  stem       TEXT NOT NULL,
+  answer     TEXT NOT NULL,
+  type       TEXT NOT NULL DEFAULT 'qa',
+  options    TEXT,
+  answer_ids TEXT,
+  explanation TEXT NOT NULL DEFAULT '',
+  images     TEXT NOT NULL DEFAULT '[]',
+  tables     TEXT NOT NULL DEFAULT '[]',
+  stem_hash  TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  revision   TEXT
+);
+"""
+
+
+def _phases_ddl(table: str = "phases") -> str:
+    return f"""
+CREATE TABLE IF NOT EXISTS {table} (
+  id         INTEGER PRIMARY KEY,
+  branch_id  INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(branch_id, name)
+);
+"""
+
+
+def _simulations_ddl(table: str = "simulations") -> str:
+    return f"""
+CREATE TABLE IF NOT EXISTS {table} (
+  id               INTEGER PRIMARY KEY,
+  user_id          INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  branch_id        INTEGER NOT NULL,
+  year_id          INTEGER NOT NULL,
+  phase_id         INTEGER NOT NULL,
+  total            INTEGER NOT NULL,
+  correct_count    INTEGER NOT NULL,
+  score            INTEGER NOT NULL,
+  duration_seconds INTEGER NOT NULL,
+  created_at       TEXT DEFAULT (datetime('now')),
+  submission_id    TEXT
+);
+"""
+
+
+SCHEMA = (
+    """
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -52,45 +112,31 @@ CREATE TABLE IF NOT EXISTS classes (
   UNIQUE(school_id, id)
 );
 
-CREATE TABLE IF NOT EXISTS subjects (
-  id        INTEGER PRIMARY KEY,
-  name      TEXT NOT NULL,
-  school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS years (
+  id         INTEGER PRIMARY KEY,
+  school_id  INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
   UNIQUE(school_id, name)
 );
 
-CREATE TABLE IF NOT EXISTS terms (
+CREATE TABLE IF NOT EXISTS courses (
   id         INTEGER PRIMARY KEY,
-  subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  year_id    INTEGER NOT NULL REFERENCES years(id) ON DELETE CASCADE,
   name       TEXT NOT NULL,
-  UNIQUE(subject_id, name)
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(year_id, name)
 );
 
-CREATE TABLE IF NOT EXISTS phases (
-  id      INTEGER PRIMARY KEY,
-  term_id INTEGER NOT NULL REFERENCES terms(id) ON DELETE CASCADE,
-  name    TEXT NOT NULL,
-  UNIQUE(term_id, name)
-);
-
-CREATE TABLE IF NOT EXISTS questions (
+CREATE TABLE IF NOT EXISTS branches (
   id         INTEGER PRIMARY KEY,
-  subject_id INTEGER NOT NULL,
-  term_id    INTEGER NOT NULL,
-  phase_id   INTEGER NOT NULL,
-  stem       TEXT NOT NULL,
-  answer     TEXT NOT NULL,
-  type       TEXT NOT NULL DEFAULT 'qa',
-  options    TEXT,
-  answer_ids TEXT,
-  explanation TEXT NOT NULL DEFAULT '',
-  images     TEXT NOT NULL DEFAULT '[]',
-  tables     TEXT NOT NULL DEFAULT '[]',
-  stem_hash  TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
+  course_id  INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+  class_id   INTEGER REFERENCES classes(id) ON DELETE CASCADE,
+  sort_order INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_scope ON questions(subject_id, term_id, phase_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_branch_public ON branches(course_id) WHERE class_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_branch_class ON branches(course_id, class_id) WHERE class_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS question_progress (
   user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -106,21 +152,6 @@ CREATE TABLE IF NOT EXISTS question_progress (
   last_reviewed_at TEXT,
   PRIMARY KEY (user_id, question_id)
 );
-
-
-CREATE TABLE IF NOT EXISTS simulations (
-  id               INTEGER PRIMARY KEY,
-  user_id          INTEGER REFERENCES users(id) ON DELETE CASCADE,
-  subject_id       INTEGER NOT NULL,
-  term_id          INTEGER NOT NULL,
-  phase_id         INTEGER NOT NULL,
-  total            INTEGER NOT NULL,
-  correct_count    INTEGER NOT NULL,
-  score            INTEGER NOT NULL,
-  duration_seconds INTEGER NOT NULL,
-  created_at       TEXT DEFAULT (datetime('now'))
-);
-
 
 CREATE TABLE IF NOT EXISTS practice_daily (
   user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -146,9 +177,12 @@ CREATE TABLE IF NOT EXISTS simulation_items (
   self_graded     INTEGER,
   is_correct      INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_sim_items ON simulation_items(simulation_id);
 """
+    + _questions_ddl("questions")
+    + _phases_ddl("phases")
+    + _simulations_ddl("simulations")
+    + "CREATE INDEX IF NOT EXISTS idx_sim_items ON simulation_items(simulation_id);"
+)
 
 # 旧库升级：CREATE TABLE IF NOT EXISTS 不会补列，逐列 ALTER，幂等。
 QUESTION_EXTRA_COLUMNS = (
@@ -170,17 +204,18 @@ SIMULATION_ITEM_EXTRA_COLUMNS = (
     ("tables", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
-# 学校维度：旧库 subjects.name 全局唯一，且无 school_id。
-_SUBJECTS_REBUILD = """
-CREATE TABLE subjects_new (
-  id        INTEGER PRIMARY KEY,
-  name      TEXT NOT NULL,
-  school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
-  UNIQUE(school_id, name)
-)
-"""
-
 DEFAULT_SCHOOL_NAME = "默认学校"
+UNCLASSIFIED_YEAR_NAME = "未分类学年"
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def ensure_default_school(conn: sqlite3.Connection) -> int:
@@ -195,26 +230,14 @@ def ensure_default_school(conn: sqlite3.Connection) -> int:
 
 
 def _has_school_dimension(conn: sqlite3.Connection) -> bool:
-    return "school_id" in {row[1] for row in conn.execute("PRAGMA table_info(subjects)")}
-
-
-def ensure_subject(conn: sqlite3.Connection, school_id: int, name: str, class_id: int | None = None) -> tuple[int, bool]:
-    cur = conn.execute(
-        "INSERT INTO subjects(school_id, name, class_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-        (school_id, name, class_id),
-    )
-    if cur.rowcount:
-        return cur.lastrowid, True
-    return conn.execute(
-        "SELECT id FROM subjects WHERE school_id=? AND name=? AND class_id IS ?",
-        (school_id, name, class_id),
-    ).fetchone()[0], False
+    return "school_id" in _columns(conn, "subjects")
 
 
 def _rebuild_subjects_for_school(conn: sqlite3.Connection) -> None:
     """把旧 subjects 表重建为 (school_id, name) 唯一，并把存量科目归入默认学校。
 
     必须在关闭外键后 DROP，否则 terms 的 ON DELETE CASCADE 会清空学期与阶段。
+    仅用于迁移旧库（v0.5 之前没有 school_id）。
     """
     if _has_school_dimension(conn):
         return
@@ -223,7 +246,14 @@ def _rebuild_subjects_for_school(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
         conn.execute("BEGIN")
-        conn.execute(_SUBJECTS_REBUILD)
+        conn.execute("""
+            CREATE TABLE subjects_new (
+              id        INTEGER PRIMARY KEY,
+              name      TEXT NOT NULL,
+              school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+              UNIQUE(school_id, name)
+            )
+        """)
         conn.execute(
             "INSERT INTO subjects_new (id, name, school_id)"
             " SELECT id, name, ? FROM subjects",
@@ -243,7 +273,7 @@ def _rebuild_subjects_for_school(conn: sqlite3.Connection) -> None:
 
 
 def _rebuild_subjects_for_classes(conn: sqlite3.Connection) -> None:
-    if "class_id" in {row[1] for row in conn.execute("PRAGMA table_info(subjects)")}:
+    if "class_id" in _columns(conn, "subjects"):
         return
     conn.commit()
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -274,62 +304,211 @@ def _rebuild_subjects_for_classes(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
-# 范围级去重：同一题干允许出现在不同科目/学期/阶段，只有同范围才唯一。
-_QUESTIONS_REBUILD = """
-CREATE TABLE questions_new (
-  id         INTEGER PRIMARY KEY,
-  subject_id INTEGER NOT NULL,
-  term_id    INTEGER NOT NULL,
-  phase_id   INTEGER NOT NULL,
-  stem       TEXT NOT NULL,
-  answer     TEXT NOT NULL,
-  type       TEXT NOT NULL DEFAULT 'qa',
-  options    TEXT,
-  answer_ids TEXT,
-  explanation TEXT NOT NULL DEFAULT '',
-  stem_hash  TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  revision   TEXT
-)
-"""
+def _pick_unclassified_year(school_id: int, used: set[str]) -> str:
+    candidate = UNCLASSIFIED_YEAR_NAME
+    index = 1
+    while candidate in used:
+        candidate = f"{UNCLASSIFIED_YEAR_NAME}（{index}）"
+        index += 1
+    used.add(candidate)
+    return candidate
 
 
-def _has_global_stem_unique(conn: sqlite3.Connection) -> bool:
-    for row in conn.execute("PRAGMA index_list(questions)"):
-        if not row[2]:
-            continue
-        name = str(row[1]).replace('"', '""')
-        columns = [info[2] for info in conn.execute(f'PRAGMA index_info("{name}")')]
-        if columns == ["stem_hash"]:
-            return True
-    return False
+def _migrate_taxonomy(conn: sqlite3.Connection) -> None:
+    """把旧模型（科目 → 学期 → 阶段）迁移为（学年 → 课程 → 分支 → 阶段）。
 
-
-def _rebuild_questions_for_scoped_unique(conn: sqlite3.Connection) -> None:
-    """SQLite 不能删列级 UNIQUE，只能按 12 步流程重建 questions 表。"""
-    if not _has_global_stem_unique(conn):
+    - 旧（学校, 学期名）合并成一个学年；旧（学年, 科目名）合并成一门课程；
+    - 旧（科目, 学期）按 class_id 落到对应分支（公共或某班）；
+    - 没有学期的旧科目归入每校一个「未分类学年」；
+    - 题目 id、图片、进度保留，题目和已知模拟范围按映射改到新节点；
+    - 旧阶段 id 尽量保留，便于已有题目/模拟记录继续引用。
+    整个转换在一个事务里完成，失败整体回滚。
+    """
+    if not _table_exists(conn, "subjects"):
         return
+    subjects = [dict(row) for row in conn.execute(
+        "SELECT id, name, school_id, class_id FROM subjects ORDER BY id"
+    )]
+    terms = [dict(row) for row in conn.execute(
+        "SELECT id, subject_id, name FROM terms ORDER BY id"
+    )]
+    phases = [dict(row) for row in conn.execute(
+        "SELECT id, term_id, name FROM phases ORDER BY id"
+    )]
+    class_names = {
+        row["id"]: row["name"]
+        for row in conn.execute("SELECT id, name FROM classes")
+    }
+    terms_by_subject: dict[int, list[dict]] = defaultdict(list)
+    term_by_id: dict[int, dict] = {}
+    for term in terms:
+        terms_by_subject[term["subject_id"]].append(term)
+        term_by_id[term["id"]] = term
+
     conn.commit()
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
         conn.execute("BEGIN")
-        conn.execute(_QUESTIONS_REBUILD)
-        conn.execute(
-            "INSERT INTO questions_new (id, subject_id, term_id, phase_id, stem, answer,"
-            " type, options, answer_ids, explanation, stem_hash, created_at, revision)"
-            " SELECT id, subject_id, term_id, phase_id, stem, answer,"
-            " type, options, answer_ids, explanation, stem_hash, created_at, revision FROM questions"
-        )
+        # 新表在旧库首次启动时由 SCHEMA 建好且应为空；清掉任何残留，保证幂等。
+        conn.execute("DELETE FROM branches")
+        conn.execute("DELETE FROM courses")
+        conn.execute("DELETE FROM years")
+
+        used_year_names: dict[int, set[str]] = defaultdict(set)
+        term_year_key: dict[int, tuple[int, str]] = {}
+        for subject in subjects:
+            for term in terms_by_subject.get(subject["id"], []):
+                key = (subject["school_id"], term["name"])
+                term_year_key[term["id"]] = key
+                used_year_names[subject["school_id"]].add(term["name"])
+        unclassified_year: dict[int, str] = {}
+        year_defs: set[tuple[int, str]] = set(term_year_key.values())
+        for subject in subjects:
+            if not terms_by_subject.get(subject["id"]):
+                school_id = subject["school_id"]
+                if school_id not in unclassified_year:
+                    unclassified_year[school_id] = _pick_unclassified_year(
+                        school_id, used_year_names[school_id]
+                    )
+                year_defs.add((school_id, unclassified_year[school_id]))
+
+        year_ids: dict[tuple[int, str], int] = {}
+        year_orders: dict[int, int] = defaultdict(int)
+        for school_id, name in sorted(year_defs):
+            order = year_orders[school_id]
+            year_orders[school_id] += 1
+            year_ids[(school_id, name)] = conn.execute(
+                "INSERT INTO years(school_id, name, sort_order) VALUES (?, ?, ?)",
+                (school_id, name, order),
+            ).lastrowid
+        term_year: dict[int, int] = {
+            term_id: year_ids[key] for term_id, key in term_year_key.items()
+        }
+
+        course_defs: set[tuple[int, str]] = set()
+        for subject in subjects:
+            subject_terms = terms_by_subject.get(subject["id"], [])
+            if subject_terms:
+                for term in subject_terms:
+                    course_defs.add((term_year[term["id"]], subject["name"]))
+            else:
+                year_id = year_ids[(subject["school_id"], unclassified_year[subject["school_id"]])]
+                course_defs.add((year_id, subject["name"]))
+        course_ids: dict[tuple[int, str], int] = {}
+        course_orders: dict[int, int] = defaultdict(int)
+        for year_id, name in sorted(course_defs):
+            order = course_orders[year_id]
+            course_orders[year_id] += 1
+            course_ids[(year_id, name)] = conn.execute(
+                "INSERT INTO courses(year_id, name, sort_order) VALUES (?, ?, ?)",
+                (year_id, name, order),
+            ).lastrowid
+
+        branch_classes: dict[int, set[int | None]] = defaultdict(set)
+        for subject in subjects:
+            subject_terms = terms_by_subject.get(subject["id"], [])
+            year_list = (
+                [term_year[term["id"]] for term in subject_terms]
+                if subject_terms
+                else [year_ids[(subject["school_id"], unclassified_year[subject["school_id"]])]]
+            )
+            for year_id in year_list:
+                branch_classes[course_ids[(year_id, subject["name"])]].add(subject["class_id"])
+        branch_ids: dict[tuple[int, int | None], int] = {}
+        for course_id in sorted(branch_classes):
+            ordered_classes = sorted(
+                branch_classes[course_id],
+                key=lambda cid: (cid is not None, class_names.get(cid, ""), cid or 0),
+            )
+            for order, class_id in enumerate(ordered_classes):
+                branch_ids[(course_id, class_id)] = conn.execute(
+                    "INSERT INTO branches(course_id, class_id, sort_order) VALUES (?, ?, ?)",
+                    (course_id, class_id, order),
+                ).lastrowid
+
+        scope_map: dict[tuple[int, int], tuple[int, int]] = {}
+        for subject in subjects:
+            for term in terms_by_subject.get(subject["id"], []):
+                year_id = term_year[term["id"]]
+                course_id = course_ids[(year_id, subject["name"])]
+                scope_map[(subject["id"], term["id"])] = (
+                    branch_ids[(course_id, subject["class_id"])],
+                    year_id,
+                )
+
+        conn.execute("DROP TABLE IF EXISTS phases_new")
+        conn.execute(_phases_ddl("phases_new"))
+        phase_term = {phase["id"]: phase["term_id"] for phase in phases}
+        phase_groups: dict[int, list[tuple[str, int]]] = defaultdict(list)
+        for phase in phases:
+            term = term_by_id.get(phase["term_id"])
+            mapped = scope_map.get((term["subject_id"], term["id"])) if term else None
+            if mapped is None:
+                raise sqlite3.IntegrityError("旧阶段缺少所属科目/学期，无法升级")
+            phase_groups[mapped[0]].append((phase["name"], phase["id"]))
+        for branch_id, items in phase_groups.items():
+            for order, (name, old_id) in enumerate(sorted(items)):
+                conn.execute(
+                    "INSERT INTO phases_new(id, branch_id, name, sort_order) VALUES (?, ?, ?, ?)",
+                    (old_id, branch_id, name, order),
+                )
+
+        conn.execute("DROP TABLE IF EXISTS questions_new")
+        conn.execute(_questions_ddl("questions_new"))
+        old_questions = conn.execute(
+            "SELECT id, subject_id, term_id, phase_id, stem, answer, type, options,"
+            " answer_ids, explanation, images, tables, stem_hash, created_at, revision"
+            " FROM questions ORDER BY id"
+        ).fetchall()
+        for row in old_questions:
+            mapped = scope_map.get((row["subject_id"], row["term_id"]))
+            if mapped is None or phase_term.get(row["phase_id"]) != row["term_id"]:
+                raise sqlite3.IntegrityError(f"题目 {row['id']} 的分类引用不完整，无法升级")
+            conn.execute(
+                "INSERT INTO questions_new"
+                " (id, branch_id, year_id, phase_id, stem, answer, type, options,"
+                " answer_ids, explanation, images, tables, stem_hash, created_at, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["id"], mapped[0], mapped[1], row["phase_id"], row["stem"],
+                    row["answer"], row["type"], row["options"], row["answer_ids"],
+                    row["explanation"], row["images"], row["tables"], row["stem_hash"],
+                    row["created_at"], row["revision"],
+                ),
+            )
+
+        conn.execute("DROP TABLE IF EXISTS simulations_new")
+        conn.execute(_simulations_ddl("simulations_new"))
+        old_simulations = conn.execute(
+            "SELECT id, user_id, subject_id, term_id, phase_id, total, correct_count,"
+            " score, duration_seconds, created_at, submission_id FROM simulations ORDER BY id"
+        ).fetchall()
+        for row in old_simulations:
+            mapped = scope_map.get((row["subject_id"], row["term_id"]))
+            branch_id, year_id = mapped if mapped else (-1, -1)
+            conn.execute(
+                "INSERT INTO simulations_new"
+                " (id, user_id, branch_id, year_id, phase_id, total, correct_count, score,"
+                " duration_seconds, created_at, submission_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["id"], row["user_id"], branch_id, year_id, row["phase_id"],
+                    row["total"], row["correct_count"], row["score"],
+                    row["duration_seconds"], row["created_at"], row["submission_id"],
+                ),
+            )
+
+        conn.execute("DROP TABLE phases")
+        conn.execute("ALTER TABLE phases_new RENAME TO phases")
         conn.execute("DROP TABLE questions")
         conn.execute("ALTER TABLE questions_new RENAME TO questions")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_scope ON questions(subject_id, term_id, phase_id)")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_question_scope_stem"
-            " ON questions(stem_hash, subject_id, term_id, phase_id)"
-        )
+        conn.execute("DROP TABLE simulations")
+        conn.execute("ALTER TABLE simulations_new RENAME TO simulations")
+        conn.execute("DROP TABLE terms")
+        conn.execute("DROP TABLE subjects")
         problems = conn.execute("PRAGMA foreign_key_check").fetchall()
         if problems:
-            raise sqlite3.IntegrityError(f"重建后外键检查失败：{problems[:3]}")
+            raise sqlite3.IntegrityError(f"分类升级后外键检查失败：{problems[:3]}")
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -410,7 +589,7 @@ def admin_user_id(conn: sqlite3.Connection) -> int:
 
 
 def _rebuild_progress_for_user(conn: sqlite3.Connection) -> None:
-    if "user_id" in {row[1] for row in conn.execute("PRAGMA table_info(question_progress)")}:
+    if "user_id" in _columns(conn, "question_progress"):
         return
     admin_id = admin_user_id(conn)
     conn.commit()
@@ -444,7 +623,7 @@ def _rebuild_progress_for_user(conn: sqlite3.Connection) -> None:
 
 
 def _rebuild_practice_daily_for_user(conn: sqlite3.Connection) -> None:
-    if "user_id" in {row[1] for row in conn.execute("PRAGMA table_info(practice_daily)")}:
+    if "user_id" in _columns(conn, "practice_daily"):
         return
     admin_id = admin_user_id(conn)
     conn.commit()
@@ -471,39 +650,52 @@ def _rebuild_practice_daily_for_user(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(questions)")}
+    columns = _columns(conn, "questions")
     for name, ddl in QUESTION_EXTRA_COLUMNS:
         if name not in columns:
             conn.execute(f"ALTER TABLE questions ADD COLUMN {name} {ddl}")
     if "revision" not in columns:
         conn.execute("ALTER TABLE questions ADD COLUMN revision TEXT")
-    _rebuild_questions_for_scoped_unique(conn)
-    _rebuild_subjects_for_school(conn)
-    _rebuild_subjects_for_classes(conn)
-    conn.execute("UPDATE questions SET revision=lower(hex(randomblob(16))) WHERE revision IS NULL OR revision=''")
-    sim_columns = {row[1] for row in conn.execute("PRAGMA table_info(simulations)")}
+
+    old_taxonomy = _table_exists(conn, "subjects")
+    if old_taxonomy:
+        _rebuild_subjects_for_school(conn)
+        _rebuild_subjects_for_classes(conn)
+
+    sim_columns = _columns(conn, "simulations")
     if "submission_id" not in sim_columns:
         conn.execute("ALTER TABLE simulations ADD COLUMN submission_id TEXT")
     if "user_id" not in sim_columns:
         # 带 REFERENCES 的新列默认值必须是 NULL，随后回填给管理员
         conn.execute("ALTER TABLE simulations ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
     conn.execute("UPDATE simulations SET user_id = ? WHERE user_id IS NULL", (admin_user_id(conn),))
+
+    if old_taxonomy:
+        _migrate_taxonomy(conn)
+
+    conn.execute(
+        "UPDATE questions SET revision=lower(hex(randomblob(16)))"
+        " WHERE revision IS NULL OR revision=''"
+    )
     conn.execute("DROP INDEX IF EXISTS idx_sim_submission")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sim_submission ON simulations(user_id, submission_id)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(user_id)")
-    sim_item_columns = {row[1] for row in conn.execute("PRAGMA table_info(simulation_items)")}
+    sim_item_columns = _columns(conn, "simulation_items")
     for name, ddl in SIMULATION_ITEM_EXTRA_COLUMNS:
         if name not in sim_item_columns:
             conn.execute(f"ALTER TABLE simulation_items ADD COLUMN {name} {ddl}")
-    # 依赖新列的索引必须等 ALTER 之后再建，否则旧库启动即报 no such column: type
+    # 依赖新列的索引必须等 ALTER/重建之后再建，否则旧库启动即报 no such column
     conn.execute("CREATE INDEX IF NOT EXISTS idx_question_type ON questions(type)")
     conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_question_scope_stem"
-        " ON questions(stem_hash, subject_id, term_id, phase_id)"
+        "CREATE INDEX IF NOT EXISTS idx_scope ON questions(branch_id, year_id, phase_id)"
     )
-    progress_columns = {row[1] for row in conn.execute("PRAGMA table_info(question_progress)")}
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_question_scope_stem"
+        " ON questions(stem_hash, branch_id, year_id, phase_id)"
+    )
+    progress_columns = _columns(conn, "question_progress")
     for name, ddl in PROGRESS_EXTRA_COLUMNS:
         if name not in progress_columns:
             conn.execute(f"ALTER TABLE question_progress ADD COLUMN {name} {ddl}")
@@ -514,7 +706,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_progress_wrong"
         " ON question_progress(user_id, wrong, mastered)"
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_simulations_user ON simulations(user_id)")
 
 
 def init_db() -> None:
@@ -541,22 +732,29 @@ DEFAULT_PHASES = ["期中", "期末"]
 
 def seed_defaults(conn: sqlite3.Connection) -> None:
     """空库首次启动：默认只建默认学校；示例分类需显式开启。"""
-    if conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]:
+    if conn.execute("SELECT COUNT(*) FROM years").fetchone()[0]:
         return
     school_id = ensure_default_school(conn)
     if not SEED_DEFAULT_TAXONOMY:
         return
-    for subj in DEFAULT_SUBJECTS:
-        sid = conn.execute(
-            "INSERT INTO subjects(school_id, name) VALUES (?, ?)", (school_id, subj)
+    for year_order, year_name in enumerate(DEFAULT_TERMS):
+        year_id = conn.execute(
+            "INSERT INTO years(school_id, name, sort_order) VALUES (?, ?, ?)",
+            (school_id, year_name, year_order),
         ).lastrowid
-        for term in DEFAULT_TERMS:
-            tid = conn.execute(
-                "INSERT INTO terms(subject_id, name) VALUES (?, ?)", (sid, term)
+        for course_order, course_name in enumerate(DEFAULT_SUBJECTS):
+            course_id = conn.execute(
+                "INSERT INTO courses(year_id, name, sort_order) VALUES (?, ?, ?)",
+                (year_id, course_name, course_order),
             ).lastrowid
-            for phase in DEFAULT_PHASES:
+            branch_id = conn.execute(
+                "INSERT INTO branches(course_id, class_id, sort_order) VALUES (?, NULL, 0)",
+                (course_id,),
+            ).lastrowid
+            for phase_order, phase_name in enumerate(DEFAULT_PHASES):
                 conn.execute(
-                    "INSERT INTO phases(term_id, name) VALUES (?, ?)", (tid, phase)
+                    "INSERT INTO phases(branch_id, name, sort_order) VALUES (?, ?, ?)",
+                    (branch_id, phase_name, phase_order),
                 )
 
 

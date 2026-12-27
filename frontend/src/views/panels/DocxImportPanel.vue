@@ -14,6 +14,7 @@ import {
   tablesPayload,
 } from '../../lib/docxImport.js'
 import { loadTaxonomy, notify, scopeReady, store } from '../../store'
+import { branchLabel } from '../../lib/scope'
 import StagedImage from '../../components/StagedImage.vue'
 import Pagination from '../../components/Pagination.vue'
 
@@ -137,7 +138,7 @@ async function onFile(event) {
   rowIssue.value = null
   resetResult()
   if (!scopeReady.value) {
-    error.value = '请先选择完整的科目、学期和阶段范围'
+    error.value = '请先选择完整的学年、课程、班级和阶段范围'
     if (fileInput.value) fileInput.value.value = ''
     return
   }
@@ -148,9 +149,9 @@ async function onFile(event) {
   }
   previewing.value = true
   try {
-    const { subject_id, term_id, phase_id } = store.scope
-    const scope = { subject_id, term_id, phase_id }
-    const data = await api.previewDocx(file, { subject_id, term_id, phase_id })
+    const { branch_id, year_id, course_id, phase_id } = store.scope
+    const scope = { branch_id, year_id, course_id, phase_id }
+    const data = await api.previewDocx(file, { branch_id, year_id, phase_id })
     previewFilter.value = 'all'
     previewPage.value = 1
     expandedRows.value = {}
@@ -195,31 +196,50 @@ function changeType(row) {
   if (row.type !== 'multiple' && row.answer_ids.length > 1) row.answer_ids = row.answer_ids.slice(0, 1)
 }
 
-function termsForSubject(subjectId) {
-  return (store.taxonomy.terms || []).filter((term) => term.subject_id === subjectId)
+function coursesForYear(yearId) {
+  return (store.taxonomy.courses || []).filter((course) => course.year_id === yearId)
 }
 
-function phasesForTerm(termId) {
-  return (store.taxonomy.phases || []).filter((phase) => phase.term_id === termId)
+function branchesForCourse(courseId) {
+  return (store.taxonomy.branches || []).filter((branch) => branch.course_id === courseId)
 }
 
-function changeScopeSubject(row) {
+function phasesForBranch(branchId) {
+  return (store.taxonomy.phases || []).filter((phase) => phase.branch_id === branchId)
+}
+
+function fillRowScope(row, yearId) {
+  const course = coursesForYear(yearId)[0]
+  const branch = course ? branchesForCourse(course.id)[0] : null
+  const phase = branch ? phasesForBranch(branch.id)[0] : null
+  row.year_id = yearId ?? null
+  row.course_id = course?.id ?? null
+  row.branch_id = branch?.id ?? null
+  row.phase_id = phase?.id ?? null
+}
+
+function changeScopeYear(row) {
   clearRowIssue(row)
-  const term = termsForSubject(row.subject_id)[0]
-  row.term_id = term?.id ?? null
-  row.phase_id = term ? phasesForTerm(term.id)[0]?.id ?? null : null
+  fillRowScope(row, row.year_id)
 }
 
-function changeScopeTerm(row) {
+function changeScopeCourse(row) {
   clearRowIssue(row)
-  row.phase_id = phasesForTerm(row.term_id)[0]?.id ?? null
+  row.branch_id = branchesForCourse(row.course_id)[0]?.id ?? null
+  row.phase_id = row.branch_id ? phasesForBranch(row.branch_id)[0]?.id ?? null : null
+}
+
+function changeScopeBranch(row) {
+  clearRowIssue(row)
+  row.phase_id = phasesForBranch(row.branch_id)[0]?.id ?? null
 }
 
 function rowScopeValid(row) {
-  const subject = (store.taxonomy.subjects || []).find((item) => item.id === row.subject_id)
-  const term = (store.taxonomy.terms || []).find((item) => item.id === row.term_id)
+  const year = (store.taxonomy.years || []).find((item) => item.id === row.year_id)
+  const course = (store.taxonomy.courses || []).find((item) => item.id === row.course_id)
+  const branch = (store.taxonomy.branches || []).find((item) => item.id === row.branch_id)
   const phase = (store.taxonomy.phases || []).find((item) => item.id === row.phase_id)
-  return Boolean(subject && term && phase && term.subject_id === subject.id && phase.term_id === term.id)
+  return Boolean(year && course && branch && phase && course.year_id === year.id && branch.course_id === course.id && phase.branch_id === branch.id)
 }
 
 function clearRowIssue(row) {
@@ -296,7 +316,7 @@ async function confirmImport() {
   }
   for (const row of includedNewRows.value) {
     if (!rowScopeValid(row)) {
-      showRowIssue(row, '请选择有效的科目、学期和阶段范围')
+      showRowIssue(row, '请选择有效的学年、课程、班级和阶段范围')
       return
     }
     const issue = docxRowValidationIssue(row)
@@ -332,7 +352,7 @@ async function confirmImport() {
       上传 .docx 到当前范围后先预览，可修改题干、答案、题型、选项、图片位置与表格，再确认导入。
       重复题默认跳过；可保留原题并补充或替换附件，学习记录不受影响。
     </p>
-    <p v-if="!scopeReady" class="message error">请先在上方选择完整的科目、学期和阶段范围。</p>
+    <p v-if="!scopeReady" class="message error">请先在上方选择完整的学年、课程、班级和阶段范围。</p>
     <div class="form-actions">
       <input
         ref="fileInput"
@@ -460,21 +480,27 @@ async function confirmImport() {
               </div>
               <div class="editor-row">
                 <label class="field">
-                  <span>科目</span>
-                  <select v-model.number="row.subject_id" :disabled="confirming" @change="changeScopeSubject(row)">
-                    <option v-for="subject in store.taxonomy.subjects" :key="subject.id" :value="subject.id">{{ subject.name }}</option>
+                  <span>学年</span>
+                  <select v-model.number="row.year_id" :disabled="confirming" @change="changeScopeYear(row)">
+                    <option v-for="year in store.taxonomy.years" :key="year.id" :value="year.id">{{ year.name }}</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>学期</span>
-                  <select v-model.number="row.term_id" :disabled="confirming" @change="changeScopeTerm(row)">
-                    <option v-for="term in termsForSubject(row.subject_id)" :key="term.id" :value="term.id">{{ term.name }}</option>
+                  <span>课程</span>
+                  <select v-model.number="row.course_id" :disabled="confirming" @change="changeScopeCourse(row)">
+                    <option v-for="course in coursesForYear(row.year_id)" :key="course.id" :value="course.id">{{ course.name }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>公共题库 / 班级</span>
+                  <select v-model.number="row.branch_id" :disabled="confirming" @change="changeScopeBranch(row)">
+                    <option v-for="branch in branchesForCourse(row.course_id)" :key="branch.id" :value="branch.id">{{ branchLabel(branch) }}</option>
                   </select>
                 </label>
                 <label class="field">
                   <span>阶段</span>
                   <select v-model.number="row.phase_id" :disabled="confirming" @change="clearRowIssue(row)">
-                    <option v-for="phase in phasesForTerm(row.term_id)" :key="phase.id" :value="phase.id">{{ phase.name }}</option>
+                    <option v-for="phase in phasesForBranch(row.branch_id)" :key="phase.id" :value="phase.id">{{ phase.name }}</option>
                   </select>
                 </label>
               </div>

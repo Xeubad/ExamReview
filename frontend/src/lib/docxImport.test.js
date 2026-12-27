@@ -9,7 +9,7 @@ import {
 } from './docxImport.js'
 
 test('DOCX 预览行保留可编辑字段并使用预览时的范围', () => {
-  const scope = { subject_id: 1, term_id: 2, phase_id: 3 }
+  const scope = { branch_id: 4, year_id: 2, course_id: 3, phase_id: 5 }
   const row = normalizeDocxRow({
     index: 0,
     stem: '题干',
@@ -22,9 +22,10 @@ test('DOCX 预览行保留可编辑字段并使用预览时的范围', () => {
     tables: [{ markdown: '| A |', placement: 'stem' }],
     warnings: ['待核对'],
   }, scope)
-  assert.equal(row.subject_id, 1)
-  assert.equal(row.term_id, 2)
-  assert.equal(row.phase_id, 3)
+  assert.equal(row.year_id, 2)
+  assert.equal(row.course_id, 3)
+  assert.equal(row.branch_id, 4)
+  assert.equal(row.phase_id, 5)
   assert.equal(row.include, true)
   assert.deepEqual(row.images, [{ id: 'img', placement: 'stem', alt: '图' }])
   assert.deepEqual(row.tables, [{ markdown: '| A |', placement: 'stem' }])
@@ -34,7 +35,7 @@ test('DOCX 预览行保留可编辑字段并使用预览时的范围', () => {
 
 test('确认载荷仅发送选中的新题和明确选择的重复题附件操作', () => {
   const preview = { stage_id: 'stage-1' }
-  const scope = { subject_id: 1, term_id: 2, phase_id: 3 }
+  const scope = { branch_id: 4, year_id: 2, course_id: 3, phase_id: 5 }
   const rows = [
     normalizeDocxRow({ index: 0, stem: '保留题', answer: '新答案', type_guess: 'qa', images: [{ id: 'i0', placement: 'stem' }], tables: [] }, scope),
     normalizeDocxRow({ index: 1, stem: '跳过题', answer: 'x', type_guess: 'qa', images: [], tables: [] }, scope),
@@ -56,9 +57,9 @@ test('确认载荷仅发送选中的新题和明确选择的重复题附件操�
     stem: '保留题',
     answer: '',
     type: 'multiple',
-    subject_id: 1,
-    term_id: 2,
-    phase_id: 3,
+    branch_id: 4,
+    year_id: 2,
+    phase_id: 5,
     options: [{ id: 'A', text: '甲' }, { id: 'B', text: '乙' }],
     answer_ids: ['A', 'B'],
     explanation: '',

@@ -3,6 +3,7 @@ import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { store, scopeReady, notify } from '../store.js'
+import { branchLabel } from '../lib/scope.js'
 import ScopePicker from '../components/ScopePicker.vue'
 import QuestionText from '../components/QuestionText.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
@@ -64,10 +65,11 @@ const draftScopeLabel = computed(() => {
   const scope = draft.value?.scope
   if (!scope) return ''
   const school = store.taxonomy.schools.find((item) => item.id === scope.school_id)
-  const subject = store.taxonomy.subjects.find((item) => item.id === scope.subject_id)
-  const term = store.taxonomy.terms.find((item) => item.id === scope.term_id)
+  const year = store.taxonomy.years.find((item) => item.id === scope.year_id)
+  const course = store.taxonomy.courses.find((item) => item.id === scope.course_id)
+  const branch = store.taxonomy.branches.find((item) => item.id === scope.branch_id)
   const phaseItem = store.taxonomy.phases.find((item) => item.id === scope.phase_id)
-  return [school?.name, subject?.name, term?.name, phaseItem?.name].filter(Boolean).join(' · ') || '开考时的题库范围'
+  return [school?.name, year?.name, course?.name, branch ? branchLabel(branch) : '', phaseItem?.name].filter(Boolean).join(' · ') || '开考时的题库范围'
 })
 
 function saveQuery() {

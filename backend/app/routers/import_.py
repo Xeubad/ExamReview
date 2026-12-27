@@ -36,8 +36,8 @@ class DocxRowIn(BaseModel):
     stem: str = Field(min_length=1, max_length=5000)
     answer: str = Field(default="", max_length=5000)
     type: str = "qa"
-    subject_id: int | None = Field(default=None, gt=0)
-    term_id: int | None = Field(default=None, gt=0)
+    branch_id: int | None = Field(default=None, gt=0)
+    year_id: int | None = Field(default=None, gt=0)
     phase_id: int | None = Field(default=None, gt=0)
     options: list[dict] = Field(default_factory=list)
     answer_ids: list[str] = Field(default_factory=list)
@@ -59,9 +59,9 @@ class DocxConfirmIn(BaseModel):
     duplicate_actions: list[DuplicateActionIn] = Field(default_factory=list)
 
 
-def _scope_or_400(conn, subject_id: int, term_id: int, phase_id: int) -> None:
+def _scope_or_400(conn, branch_id: int, year_id: int, phase_id: int) -> None:
     try:
-        check_scope(conn, subject_id, term_id, phase_id)
+        check_scope(conn, branch_id, year_id, phase_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -137,14 +137,14 @@ def _parse_json_package(raw: bytes) -> tuple[list[dict], dict[str, tuple[bytes, 
 @router.post("/import/docx/preview", dependencies=[Depends(require_admin)])
 async def preview_docx(
     file: UploadFile = File(...),
-    subject_id: int = Form(..., gt=0),
-    term_id: int = Form(..., gt=0),
+    branch_id: int = Form(..., gt=0),
+    year_id: int = Form(..., gt=0),
     phase_id: int = Form(..., gt=0),
     conn=Depends(get_db),
 ):
     if not (file.filename or "").lower().endswith(".docx"):
         raise HTTPException(status_code=415, detail="仅支持 .docx")
-    _scope_or_400(conn, subject_id, term_id, phase_id)
+    _scope_or_400(conn, branch_id, year_id, phase_id)
     raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
     if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
@@ -188,8 +188,8 @@ async def preview_docx(
         if not row.stem:
             continue
         existing = conn.execute(
-            "SELECT id, stem FROM questions WHERE stem_hash=? AND subject_id=? AND term_id=? AND phase_id=?",
-            (stem_hash(row.stem), subject_id, term_id, phase_id),
+            "SELECT id, stem FROM questions WHERE stem_hash=? AND branch_id=? AND year_id=? AND phase_id=?",
+            (stem_hash(row.stem), branch_id, year_id, phase_id),
         ).fetchone()
         if existing:
             duplicates.append({
@@ -202,8 +202,8 @@ async def preview_docx(
             continue
         # 跨来源题干比对：忽略来源标签、编号、空括号与教材出处。
         all_existing = conn.execute(
-            "SELECT id, stem FROM questions WHERE subject_id=? AND term_id=? AND phase_id=?",
-            (subject_id, term_id, phase_id),
+            "SELECT id, stem FROM questions WHERE branch_id=? AND year_id=? AND phase_id=?",
+            (branch_id, year_id, phase_id),
         ).fetchall()
         match = next((item for item in all_existing if stem_match_key(item["stem"]) == stem_match_key(row.stem)), None)
         if match:
@@ -214,7 +214,7 @@ async def preview_docx(
                 "match_type": "normalized",
                 "assets": [_public_image(a) for a in assets],
             })
-    stage_id = create_stage({"scope": [subject_id, term_id, phase_id], "rows": staged_rows, "duplicates": duplicates})
+    stage_id = create_stage({"scope": [branch_id, year_id, phase_id], "rows": staged_rows, "duplicates": duplicates})
     return {
         "stage_id": stage_id,
         "rows": [{**row, "images": [_public_image(asset) for asset in row["images"]]} for row in staged_rows],
@@ -255,9 +255,9 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
         stage = read_stage(body.stage_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="导入预览已过期或不存在") from exc
-    subject_id, term_id, phase_id = stage["scope"]
+    branch_id, year_id, phase_id = stage["scope"]
     try:
-        check_scope(conn, subject_id, term_id, phase_id)
+        check_scope(conn, branch_id, year_id, phase_id)
         row_assets = {item["index"]: item["images"] for item in stage["rows"]}
         stage_rows = {item["index"]: item for item in stage["rows"]}
         duplicate_ids = {item["question_id"] for item in stage["duplicates"]}
@@ -275,12 +275,12 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
             if row.index in duplicate_row_indexes:
                 raise ValueError(f"{label}：重复题请通过附件操作处理，不能重复导入")
             seen_indexes.add(row.index)
-            provided_scope = (row.subject_id, row.term_id, row.phase_id)
+            provided_scope = (row.branch_id, row.year_id, row.phase_id)
             if any(value is not None for value in provided_scope) and not all(value is not None for value in provided_scope):
-                raise ValueError(f"{label}：题目范围必须同时提供科目、学期和阶段")
+                raise ValueError(f"{label}：题目范围必须同时提供学年、课程、班级和阶段")
             row_scope = (
-                row.subject_id if row.subject_id is not None else subject_id,
-                row.term_id if row.term_id is not None else term_id,
+                row.branch_id if row.branch_id is not None else branch_id,
+                row.year_id if row.year_id is not None else year_id,
                 row.phase_id if row.phase_id is not None else phase_id,
             )
             _scope_or_400(conn, *row_scope)
@@ -297,9 +297,9 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
                 )
             except ValueError as exc:
                 raise ValueError(f"{label}：{exc}") from exc
-            if row_scope != (subject_id, term_id, phase_id):
+            if row_scope != (branch_id, year_id, phase_id):
                 existing = conn.execute(
-                    "SELECT id FROM questions WHERE stem_hash=? AND subject_id=? AND term_id=? AND phase_id=?",
+                    "SELECT id FROM questions WHERE stem_hash=? AND branch_id=? AND year_id=? AND phase_id=?",
                     (stem_hash(normalized["stem"]), *row_scope),
                 ).fetchone()
                 if existing:
@@ -341,10 +341,10 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
                     imported_ids.append(qid)
             for action, images, tables in duplicate_updates:
                 record = conn.execute(
-                    "SELECT images, tables, subject_id, term_id, phase_id FROM questions WHERE id=?",
+                    "SELECT images, tables, branch_id, year_id, phase_id FROM questions WHERE id=?",
                     (action.question_id,),
                 ).fetchone()
-                if not record or (record["subject_id"], record["term_id"], record["phase_id"]) != (subject_id, term_id, phase_id):
+                if not record or (record["branch_id"], record["year_id"], record["phase_id"]) != (branch_id, year_id, phase_id):
                     raise ValueError("重复题已不存在")
                 if action.action == "replace":
                     current = images
@@ -386,15 +386,15 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
 @router.post("/import", dependencies=[Depends(require_admin)])
 async def import_file(
     file: UploadFile = File(...),
-    subject_id: int = 0,
-    term_id: int = 0,
+    branch_id: int = 0,
+    year_id: int = 0,
     phase_id: int = 0,
     school_id: int = 0,
     class_id: int | None = Query(default=None, gt=0),
     conn=Depends(get_db),
 ):
     if class_id is not None:
-        if not school_id or any((subject_id, term_id, phase_id)):
+        if not school_id or any((branch_id, year_id, phase_id)):
             raise HTTPException(status_code=400, detail="按班级导入必须仅指定学校与班级")
         if not conn.execute(
             "SELECT 1 FROM classes WHERE school_id=? AND id=?", (school_id, class_id)
@@ -442,17 +442,17 @@ async def import_file(
         elif school_id and not rows:
             imported, skipped, skipped_items = 0, 0, []
             mode = "school"
-        elif subject_id and term_id and phase_id:
+        elif branch_id and year_id and phase_id:
             try:
-                imported, skipped, skipped_items = import_rows(conn, rows, subject_id, term_id, phase_id)
+                imported, skipped, skipped_items = import_rows(conn, rows, branch_id, year_id, phase_id)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
         elif school_id:
             raise HTTPException(
-                status_code=400, detail="文件没有分类信息，导入本校需要每题带 subject / term / phase"
+                status_code=400, detail="文件没有分类信息，导入本校需要每题带 year / course / phase"
             )
         else:
-            raise HTTPException(status_code=400, detail="必须指定 subject_id / term_id / phase_id")
+            raise HTTPException(status_code=400, detail="必须指定 branch_id / year_id / phase_id")
     except Exception:
         for media_id in written_media:
             _path(media_id).unlink(missing_ok=True)

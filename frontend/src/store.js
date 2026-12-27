@@ -2,33 +2,36 @@ import { computed, reactive } from 'vue'
 
 import { api, clearToken, getToken, setToken } from './api'
 import {
+  branchesOfCourse,
+  classesOfSchool as classesOfSchoolList,
+  coursesOfYear,
   defaultScope,
   normalizeScope,
-  richest,
-  scopeOfBranch,
-  scopeOfSubject,
-  subjectsInTerms,
-  termNames,
+  phasesOfBranch,
+  scopeWithin,
+  yearsOfSchool,
 } from './lib/scope'
 
 const SCOPE_KEY = 'exam-scope'
 const USER_KEY = 'exam_user'
-const FILTER_KEY = 'exam-term-filter'
+
+const EMPTY_TAXONOMY = { schools: [], classes: [], years: [], courses: [], branches: [], phases: [] }
+const EMPTY_SCOPE = { school_id: null, year_id: null, course_id: null, branch_id: null, phase_id: null }
 
 function readSavedScope() {
   try {
     const saved = JSON.parse(localStorage.getItem(SCOPE_KEY) || 'null')
-    if (saved && (saved.subject_id || saved.school_id)) return saved
+    if (saved && saved.school_id) {
+      return {
+        school_id: saved.school_id,
+        year_id: saved.year_id ?? null,
+        course_id: saved.course_id ?? null,
+        branch_id: saved.branch_id ?? null,
+        phase_id: saved.phase_id ?? null,
+      }
+    }
   } catch {}
-  return { school_id: null, class_id: null, subject_id: null, term_id: null, phase_id: null }
-}
-
-function readSavedTermFilter() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || '[]')
-    if (Array.isArray(saved)) return saved.filter((name) => typeof name === 'string')
-  } catch {}
-  return []
+  return { ...EMPTY_SCOPE }
 }
 
 function readSavedUser() {
@@ -42,9 +45,8 @@ function readSavedUser() {
 export const store = reactive({
   token: getToken(),
   user: readSavedUser(),
-  taxonomy: { schools: [], classes: [], subjects: [], terms: [], phases: [] },
+  taxonomy: { ...EMPTY_TAXONOMY },
   scope: readSavedScope(),
-  termFilter: readSavedTermFilter(),
   ready: false,
   loading: false,
   error: '',
@@ -62,33 +64,32 @@ export const store = reactive({
 
 export const isAdmin = computed(() => store.user?.role === 'admin')
 
-export const termOptions = computed(() => termNames(store.taxonomy, store.scope.school_id, store.scope.class_id))
-
-export const subjectsOfScope = computed(() =>
-  subjectsInTerms(store.taxonomy, store.scope.school_id, store.termFilter, store.scope.class_id),
-)
-
-export const phasesOfTerm = computed(() => {
-  const { term_id } = store.scope
-  return store.taxonomy.phases.filter((p) => p.term_id === term_id)
-})
+export const yearsOfScope = computed(() => yearsOfSchool(store.taxonomy, store.scope.school_id))
+export const coursesOfScope = computed(() => coursesOfYear(store.taxonomy, store.scope.year_id))
+export const branchesOfScope = computed(() => branchesOfCourse(store.taxonomy, store.scope.course_id))
+export const phasesOfScope = computed(() => phasesOfBranch(store.taxonomy, store.scope.branch_id))
 
 export const currentSchool = computed(
   () => store.taxonomy.schools.find((s) => s.id === store.scope.school_id) || null,
 )
-export const classesOfSchool = computed(() => (store.taxonomy.classes || []).filter((item) => item.school_id === store.scope.school_id))
-export const currentClass = computed(() => classesOfSchool.value.find((item) => item.id === store.scope.class_id) || null)
-export const currentSubject = computed(
-  () => store.taxonomy.subjects.find((s) => s.id === store.scope.subject_id) || null,
+export const currentYear = computed(
+  () => store.taxonomy.years.find((y) => y.id === store.scope.year_id) || null,
 )
-export const currentTerm = computed(
-  () => store.taxonomy.terms.find((t) => t.id === store.scope.term_id) || null,
+export const currentCourse = computed(
+  () => store.taxonomy.courses.find((c) => c.id === store.scope.course_id) || null,
+)
+export const currentBranch = computed(
+  () => store.taxonomy.branches.find((b) => b.id === store.scope.branch_id) || null,
 )
 export const currentPhase = computed(
   () => store.taxonomy.phases.find((p) => p.id === store.scope.phase_id) || null,
 )
+export const classesOfSchool = computed(() => classesOfSchoolList(store.taxonomy, store.scope.school_id))
+export const currentClass = computed(
+  () => classesOfSchool.value.find((item) => item.id === currentBranch.value?.class_id) || null,
+)
 export const scopeReady = computed(() =>
-  Boolean(store.scope.subject_id && store.scope.term_id && store.scope.phase_id),
+  Boolean(store.scope.branch_id && store.scope.year_id && store.scope.phase_id),
 )
 
 let toastTimer = null
@@ -109,7 +110,7 @@ export function logout() {
   store.token = ''
   store.user = null
   store.ready = false
-  store.taxonomy = { schools: [], classes: [], subjects: [], terms: [], phases: [] }
+  store.taxonomy = { ...EMPTY_TAXONOMY }
   store.update = {
     current: '',
     latest: null,
@@ -162,10 +163,6 @@ export function saveScope() {
   localStorage.setItem(SCOPE_KEY, JSON.stringify(store.scope))
 }
 
-function saveTermFilter() {
-  localStorage.setItem(FILTER_KEY, JSON.stringify(store.termFilter))
-}
-
 export async function loadTaxonomy() {
   store.loading = true
   store.error = ''
@@ -173,12 +170,8 @@ export async function loadTaxonomy() {
     store.taxonomy = await api.taxonomy()
     store.token = getToken()
     const saved = store.scope
-    const fallback = normalizeScope(store.taxonomy, { school_id: saved.school_id, class_id: saved.class_id ?? null })
+    const fallback = normalizeScope(store.taxonomy, { school_id: saved.school_id })
     store.scope = normalizeScope(store.taxonomy, saved) || fallback || defaultScope(store.taxonomy)
-    const known = new Set(termOptions.value.map((term) => term.name))
-    store.termFilter = store.termFilter.filter((name) => known.has(name))
-    saveTermFilter()
-    reconcileScope()
     saveScope()
     store.ready = true
   } catch (err) {
@@ -205,69 +198,50 @@ export function applySession({ token, user }) {
   setUser(user)
 }
 
-function applySubject(id) {
-  const subject = store.taxonomy.subjects.find((s) => s.id === id)
-  if (!subject) {
-    store.scope.subject_id = null
-    store.scope.term_id = null
-    store.scope.phase_id = null
-    return
-  }
-  Object.assign(store.scope, scopeOfSubject(store.taxonomy, subject, store.termFilter))
-}
-
-/** 学期筛选和当前范围对不上时，把范围挪到筛选结果里题量最多的科目、学期上。 */
-function reconcileScope() {
-  if (!store.termFilter.length) return
-  const matches = subjectsOfScope.value
-  const subject = currentSubject.value
-  if (!matches.some((item) => item.id === subject?.id)) {
-    const next = richest(matches)
-    if (next) applySubject(next.id)
-    else {
-      store.scope.subject_id = null
-      store.scope.term_id = null
-      store.scope.phase_id = null
-    }
-    return
-  }
-  const term = currentTerm.value
-  if (!term || !store.termFilter.includes(term.name)) applySubject(subject.id)
-}
-
-export function toggleTermName(name) {
-  const index = store.termFilter.indexOf(name)
-  if (index >= 0) store.termFilter.splice(index, 1)
-  else store.termFilter.push(name)
-  saveTermFilter()
-  reconcileScope()
+function applyScope(patch) {
+  store.scope = scopeWithin(store.taxonomy, { ...store.scope, ...patch })
   saveScope()
 }
 
 export function setSchool(id) {
-  if (id !== store.scope.school_id) selectBranch(id, null)
+  if (id === store.scope.school_id) return
+  applyScope({ school_id: id, year_id: null, course_id: null, branch_id: null, phase_id: null })
 }
 
-export function setClass(id) {
-  if (id === store.scope.class_id || (id !== null && !classesOfSchool.value.some((item) => item.id === id))) return
-  selectBranch(store.scope.school_id, id)
+export function setYear(id) {
+  if (id === store.scope.year_id) return
+  applyScope({ year_id: id, course_id: null, branch_id: null, phase_id: null })
 }
 
-function selectBranch(schoolId, classId) {
-  store.termFilter = []
-  store.scope = scopeOfBranch(store.taxonomy, schoolId, classId)
-  saveTermFilter()
-  saveScope()
+export function setCourse(id) {
+  if (id === store.scope.course_id) return
+  applyScope({ course_id: id, branch_id: null, phase_id: null })
 }
 
-export function setSubject(id) {
-  applySubject(id)
-  saveScope()
+export function setBranch(id) {
+  if (id === store.scope.branch_id) return
+  applyScope({ branch_id: id, phase_id: null })
 }
 
 export function setPhase(id) {
-  store.scope.phase_id = id
-  saveScope()
+  if (id === store.scope.phase_id) return
+  applyScope({ phase_id: id })
+}
+
+/** 直接把范围切到某个分支（导入后跳转到落点等）。 */
+export function selectBranchScope(branchId, phaseId = null) {
+  const branch = store.taxonomy.branches.find((item) => item.id === branchId)
+  if (!branch) return
+  const course = store.taxonomy.courses.find((item) => item.id === branch.course_id)
+  const year = store.taxonomy.years.find((item) => item.id === course?.year_id)
+  if (!course || !year) return
+  applyScope({
+    school_id: year.school_id,
+    year_id: year.id,
+    course_id: course.id,
+    branch_id: branch.id,
+    phase_id: phaseId,
+  })
 }
 
 export function questionCount(id) {

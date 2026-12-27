@@ -10,13 +10,36 @@ from conftest import add_account, admin_headers
 HEADERS = admin_headers()
 
 
+def _node(c: TestClient, kind: str, name: str, parent_id: int | None = None, headers=None, **fields) -> int:
+    payload = {"kind": kind, "name": name, **fields}
+    if parent_id is not None:
+        payload["parent_id"] = parent_id
+    response = c.post("/api/taxonomy", headers=headers or HEADERS, json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def _public_branch(c: TestClient, course_id: int, headers=None) -> int:
+    tax = c.get("/api/taxonomy", headers=headers or HEADERS).json()
+    return next(
+        item["id"] for item in tax["branches"]
+        if item["course_id"] == course_id and item["class_id"] is None
+    )
+
+
 def _scope(c: TestClient) -> tuple[int, int, int]:
     tax = c.get("/api/taxonomy", headers=HEADERS).json()
     default_school = next(item for item in tax["schools"] if item["name"] == "默认学校")
-    subj = next(item for item in tax["subjects"] if item["school_id"] == default_school["id"] and item["class_id"] is None)
-    term = next(t for t in tax["terms"] if t["subject_id"] == subj["id"])
-    phase = next(p for p in tax["phases"] if p["term_id"] == term["id"])
-    return subj["id"], term["id"], phase["id"]
+    years = {item["id"]: item for item in tax["years"]}
+    courses = {item["id"]: item for item in tax["courses"]}
+    branches = {item["id"]: item for item in tax["branches"]}
+    for phase in tax["phases"]:
+        branch = branches.get(phase["branch_id"])
+        course = courses.get(branch["course_id"]) if branch else None
+        year = years.get(course["year_id"]) if course else None
+        if year and year["school_id"] == default_school["id"] and branch["class_id"] is None:
+            return branch["id"], year["id"], phase["id"]
+    raise AssertionError("taxonomy has no usable scope")
 
 
 def test_health():
@@ -41,12 +64,15 @@ def test_taxonomy_seeded():
         r = c.get("/api/taxonomy", headers=HEADERS)
         assert r.status_code == 200
         data = r.json()
-        assert len(data["subjects"]) >= 1
-        assert len(data["terms"]) >= 1
+        assert len(data["years"]) >= 1
+        assert len(data["courses"]) >= 1
+        assert len(data["branches"]) >= 1
         assert len(data["phases"]) >= 1
+        for key in ("years", "courses", "branches", "phases"):
+            assert all("sort_order" in item for item in data[key])
 
 
-def test_class_taxonomy_keeps_same_subject_names_in_separate_branches():
+def test_class_branches_keep_same_course_in_separate_classes():
     with TestClient(app) as c:
         def create(kind, name, **fields):
             return c.post('/api/taxonomy', headers=HEADERS, json={'kind': kind, 'name': name, **fields})
@@ -57,101 +83,122 @@ def test_class_taxonomy_keeps_same_subject_names_in_separate_branches():
         assert first.status_code == 201, first.text
         fifth = first.json()['id']
         sixth = create('class', '6班', parent_id=school).json()['id']
+        foreign = create('class', '其他班', parent_id=other).json()['id']
+        year = create('year', '2026-2027', parent_id=school).json()['id']
+        course = create('course', 'web', parent_id=year).json()['id']
         ids = []
         for class_id in (None, fifth, sixth):
-            result = create('subject', 'web', parent_id=school, class_id=class_id)
+            result = create('branch', '', parent_id=course, class_id=class_id)
             assert result.status_code == 201, result.text
             ids.append(result.json()['id'])
         assert len(set(ids)) == 3
-        assert create('subject', 'web', parent_id=other, class_id=fifth).status_code == 404
+        assert create('branch', '', parent_id=course, class_id=foreign).status_code == 404
         assert c.patch(f'/api/taxonomy/classes/{fifth}', headers=HEADERS, json={'name': '软件5班'}).status_code == 200
         tax = c.get('/api/taxonomy', headers=HEADERS).json()
-        assert {s['id']: s['class_id'] for s in tax['subjects'] if s['school_id'] == school} == dict(zip(ids, (None, fifth, sixth)))
+        assert {s['id']: s['class_id'] for s in tax['branches'] if s['course_id'] == course} == dict(zip(ids, (None, fifth, sixth)))
         assert next(item for item in tax['classes'] if item['id'] == fifth)['name'] == '软件5班'
 
 
-def test_class_delete_requires_confirmation_and_preserves_public_questions():
+def test_class_delete_requires_branch_cleanup_and_public_questions_survive():
     with TestClient(app) as c:
-        def create(kind, name, **fields):
-            result = c.post('/api/taxonomy', headers=HEADERS, json={'kind': kind, 'name': name, **fields})
-            assert result.status_code == 201, result.text
-            return result.json()['id']
-
-        school = create('school', '班级删除测试学校')
-        group = create('class', '5班', parent_id=school)
-        scopes = []
-        for class_id in (None, group):
-            subject = create('subject', 'web', parent_id=school, class_id=class_id)
-            term = create('term', '2026-2027-1', parent_id=subject)
-            phase = create('phase', '期末', parent_id=term)
-            scope = dict(subject_id=subject, term_id=term, phase_id=phase)
-            scopes.append(scope)
-            assert c.post('/api/questions', params=scope, headers=HEADERS, json={'stem': '同一题', 'answer': '答案'}).status_code == 201
+        school = _node(c, 'school', '班级删除测试学校')
+        group = _node(c, 'class', '5班', school)
+        year = _node(c, 'year', '2026-2027', school)
+        course = _node(c, 'course', 'web', year)
+        public = _public_branch(c, course)
+        class_branch = _node(c, 'branch', '', course, class_id=group)
+        public_phase = _node(c, 'phase', '期末', public)
+        class_phase = _node(c, 'phase', '期末', class_branch)
+        public_scope = {'branch_id': public, 'year_id': year, 'phase_id': public_phase}
+        class_scope = {'branch_id': class_branch, 'year_id': year, 'phase_id': class_phase}
+        assert c.post('/api/questions', params=public_scope, headers=HEADERS, json={'stem': '公共题', 'answer': '答案'}).status_code == 201
+        assert c.post('/api/questions', params=class_scope, headers=HEADERS, json={'stem': '班级题', 'answer': '答案'}).status_code == 201
         endpoint = f'/api/taxonomy/classes/{group}'
-        assert c.delete(endpoint, headers=HEADERS).status_code == 409
-        assert c.delete(endpoint, params={'force': True}, headers=HEADERS).json()['deleted_questions'] == 1
-        assert c.get('/api/questions', params=scopes[0], headers=HEADERS).json()['total'] == 1
-        assert c.get('/api/questions', params=scopes[1], headers=HEADERS).json()['total'] == 0
+        response = c.delete(endpoint, headers=HEADERS)
+        assert response.status_code == 409
+        assert '课程分支' in response.json()['detail']
+        assert c.delete(f'/api/taxonomy/branches/{class_branch}', headers=HEADERS).status_code == 409
+        assert c.delete(f'/api/taxonomy/branches/{class_branch}', params={'force': True}, headers=HEADERS).json()['deleted_questions'] == 1
+        assert c.get('/api/questions', params=class_scope, headers=HEADERS).json()['total'] == 0
+        assert c.get('/api/questions', params=public_scope, headers=HEADERS).json()['total'] == 1
+        assert c.delete(endpoint, headers=HEADERS).status_code == 200
 
 
-def test_move_subject_to_class_preserves_question_and_progress(tmp_path, monkeypatch):
+def test_move_branch_to_another_course_preserves_question_and_progress(tmp_path, monkeypatch):
     from app import db
 
-    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'move-subject.db')
-    with TestClient(app, headers=admin_headers()) as c:
+    monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'move-branch.db')
+    h = admin_headers()
+    with TestClient(app, headers=h) as c:
         school = c.get('/api/taxonomy').json()['schools'][0]['id']
-        group = c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': school}).json()['id']
-        scope = c.post('/api/taxonomy', json={'subject': '误导入 Web', 'term': '上学期', 'phase': '期末'}).json()
+        group = _node(c, 'class', '5班', school, headers=h)
+        year = _node(c, 'year', '2026-2027', school, headers=h)
+        course_a = _node(c, 'course', 'web', year, headers=h)
+        course_b = _node(c, 'course', '数据库', year, headers=h)
+        branch = _node(c, 'branch', '', course_a, class_id=group, headers=h)
+        phase = _node(c, 'phase', '期末', branch, headers=h)
+        scope = {'branch_id': branch, 'year_id': year, 'phase_id': phase}
         question = c.post('/api/questions', params=scope, json={'stem': '测试题', 'answer': '答案'}).json()
         assert c.post('/api/review', json={'question_id': question['id'], 'known': True}).status_code == 200
-        endpoint = f"/api/taxonomy/subjects/{scope['subject_id']}/move"
-        for _ in range(2):
-            response = c.patch(endpoint, json={'class_id': group})
+        endpoint = f"/api/taxonomy/branches/{branch}/move"
+        for target in (course_b, course_a):
+            response = c.patch(endpoint, json={'parent_id': target})
             assert response.status_code == 200, response.text
-        tax = c.get('/api/taxonomy').json()
-        subject = next(item for item in tax['subjects'] if item['id'] == scope['subject_id'])
-        assert (subject['class_id'], subject['question_count']) == (group, 1)
-        assert c.get('/api/questions', params=scope).json()['items'][0]['id'] == question['id']
-        assert c.get('/api/study/overview', params=scope).json()['known'] == 1
-        assert c.patch(endpoint, json={'class_id': None}).status_code == 200
-        assert c.get('/api/study/overview', params=scope).json()['known'] == 1
+            tax = c.get('/api/taxonomy').json()
+            item = next(x for x in tax['branches'] if x['id'] == branch)
+            assert (item['course_id'], item['question_count']) == (target, 1)
+            assert c.get('/api/questions', params=scope).json()['items'][0]['id'] == question['id']
+            assert c.get('/api/study/overview', params=scope).json()['known'] == 1
 
 
-def test_move_subject_rejects_name_conflict_and_cross_school_target(tmp_path, monkeypatch):
+def test_move_rejects_name_conflict_and_cross_school_target(tmp_path, monkeypatch):
     from app import db
 
     monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'move-conflicts.db')
-    with TestClient(app, headers=admin_headers()) as c:
+    h = admin_headers()
+    with TestClient(app, headers=h) as c:
         school = c.get('/api/taxonomy').json()['schools'][0]['id']
-        other = c.post('/api/taxonomy', json={'kind': 'school', 'name': '另一学校'}).json()['id']
-        group, foreign = [c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': parent}).json()['id'] for parent in (school, other)]
-        payload = {'kind': 'subject', 'name': 'web', 'parent_id': school}
-        subject = c.post('/api/taxonomy', json=payload).json()['id']
-        assert c.post('/api/taxonomy', json={**payload, 'class_id': group}).status_code == 201
-        endpoint = f'/api/taxonomy/subjects/{subject}/move'
-        assert c.patch(endpoint, json={'class_id': group}).status_code == 409
-        assert c.patch(endpoint, json={'class_id': foreign}).status_code == 404
+        other = _node(c, 'school', '另一学校', headers=h)
+        group = _node(c, 'class', '5班', school, headers=h)
+        year = _node(c, 'year', '2026-2027', school, headers=h)
+        other_year = _node(c, 'year', '2026-2027', other, headers=h)
+        target_year = _node(c, 'year', '2025-2026', school, headers=h)
+        course = _node(c, 'course', 'web', year, headers=h)
+        _node(c, 'course', 'web', target_year, headers=h)
+        endpoint = f'/api/taxonomy/courses/{course}/move'
+        assert c.patch(endpoint, json={'parent_id': other_year}).status_code == 400
+        assert c.patch(endpoint, json={'parent_id': target_year}).status_code == 409
         assert c.patch(endpoint, json={}).status_code == 422
-        subjects = c.get('/api/taxonomy').json()['subjects']
-        assert next(item for item in subjects if item['id'] == subject)['class_id'] is None
+        assert c.patch(f'/api/taxonomy/years/{year}/move', json={'parent_id': other}).status_code == 400
+        branch = _node(c, 'branch', '', course, class_id=group, headers=h)
+        other_course = _node(c, 'course', 'math', other_year, headers=h)
+        assert c.patch(f'/api/taxonomy/branches/{branch}/move', json={'parent_id': other_course}).status_code == 400
+        tax = c.get('/api/taxonomy').json()
+        assert next(item for item in tax['courses'] if item['id'] == course)['year_id'] == year
+        assert next(item for item in tax['branches'] if item['id'] == branch)['course_id'] == course
 
 
-def test_class_backup_roundtrip_keeps_class_and_public_subjects(tmp_path, monkeypatch):
+def test_backup_roundtrip_keeps_class_and_branches(tmp_path, monkeypatch):
     from app import db
 
     monkeypatch.setattr(db, 'DATABASE_PATH', tmp_path / 'class-backup.db')
-    with TestClient(app, headers=admin_headers()) as c:
+    h = admin_headers()
+    with TestClient(app, headers=h) as c:
         school = c.get('/api/taxonomy').json()['schools'][0]['id']
-        group = c.post('/api/taxonomy', json={'kind': 'class', 'name': '5班', 'parent_id': school}).json()['id']
-        for class_id in (None, group):
-            assert c.post('/api/taxonomy', json={'kind': 'subject', 'name': 'web', 'parent_id': school, 'class_id': class_id}).status_code == 201
+        group = _node(c, 'class', '5班', school, headers=h)
+        year = _node(c, 'year', '2026-2027', school, headers=h)
+        course = _node(c, 'course', 'web', year, headers=h)
+        public = _public_branch(c, course, headers=h)
+        class_branch = _node(c, 'branch', '', course, class_id=group, headers=h)
         snapshot = c.get('/api/backup').content
+        assert c.delete(f'/api/taxonomy/branches/{class_branch}', params={'force': True}).status_code == 200
         assert c.delete(f'/api/taxonomy/classes/{group}').status_code == 200
         restored = c.post('/api/restore', files={'file': ('class.db', snapshot, 'application/octet-stream')})
         assert restored.status_code == 200, restored.text
         tax = c.get('/api/taxonomy').json()
-        assert [item['id'] for item in tax['classes']] == [group]
-        assert {item['class_id'] for item in tax['subjects'] if item['name'] == 'web'} == {None, group}
+        assert [item['id'] for item in tax['classes'] if item['id'] == group] == [group]
+        assert {item['class_id'] for item in tax['branches'] if item['course_id'] == course} == {None, group}
+        assert public in {item['id'] for item in tax['branches']}
 
 
 def test_class_backup_restores_swapped_class_names(tmp_path, monkeypatch):
@@ -172,7 +219,7 @@ def test_class_backup_restores_swapped_class_names(tmp_path, monkeypatch):
 def test_import_dedup_search():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         payload = {
             "questions": [
                 {"stem": "TCP 三次握手中第三次握手客户端发送什么", "answer": "ACK"},
@@ -209,7 +256,7 @@ def test_import_dedup_search():
 def test_csv_import():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         csv_data = "stem,answer\n什么是进程,资源分配的基本单位\n"
         r = c.post(
             f"/api/import?{qs}",
@@ -225,11 +272,11 @@ def test_invalid_scope_and_search_words():
         sid, tid, pid = _scope(c)
         payload = {"questions": [{"stem": "分页测试 TCP 握手", "answer": "确认报文"}]}
         response = c.post(
-            f"/api/import?subject_id={sid}&term_id={tid}&phase_id=999999",
+            f"/api/import?branch_id={sid}&year_id={tid}&phase_id=999999",
             headers=HEADERS, files={"file": ("t.json", json.dumps(payload), "application/json")},
         )
         assert response.status_code == 400
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         assert c.post(f"/api/import?{qs}", headers=HEADERS,
                       files={"file": ("t.json", json.dumps(payload), "application/json")}).status_code == 200
         result = c.get(f"/api/questions?{qs}&q=TCP%20确认", headers=HEADERS).json()
@@ -242,7 +289,7 @@ def test_backup_contains_committed_data(tmp_path):
 
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         c.post(f"/api/questions?{qs}", headers=HEADERS,
                json={"stem": "备份测试题目", "answer": "备份答案"})
         response = c.get("/api/backup", headers=HEADERS)
@@ -256,7 +303,7 @@ def test_backup_contains_committed_data(tmp_path):
 def test_invalid_json_rows():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        response = c.post(f"/api/import?subject_id={sid}&term_id={tid}&phase_id={pid}",
+        response = c.post(f"/api/import?branch_id={sid}&year_id={tid}&phase_id={pid}",
                           headers=HEADERS, files={"file": ("bad.json", '{"questions": [null]}', "application/json")})
         assert response.status_code == 400
 
@@ -272,7 +319,7 @@ def test_xlsx_import():
     workbook.save(output)
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        response = c.post(f"/api/import?subject_id={sid}&term_id={tid}&phase_id={pid}",
+        response = c.post(f"/api/import?branch_id={sid}&year_id={tid}&phase_id={pid}",
                           headers=HEADERS, files={"file": ("questions.xlsx", output.getvalue())})
         assert response.status_code == 200, response.text
         assert response.json()["imported"] == 1
@@ -281,7 +328,7 @@ def test_xlsx_import():
 def test_restore_round_trip_and_invalid_backup():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         before = c.get("/api/backup", headers=HEADERS).content
         response = c.post(f"/api/questions?{qs}", headers=HEADERS,
                           json={"stem": "恢复后应当消失的题目", "answer": "临时"})
@@ -297,51 +344,52 @@ def test_restore_round_trip_and_invalid_backup():
 
 def test_create_taxonomy_and_import():
     with TestClient(app) as c:
-        body = {"subject": "测试科目", "term": "测试学期", "phase": "平时"}
-        response = c.post("/api/taxonomy", headers=HEADERS, json=body)
-        assert response.status_code == 201
-        scope = response.json()
-        assert c.post("/api/taxonomy", headers=HEADERS, json=body).json() == scope
-        r = c.post("/api/questions", headers=HEADERS, params=scope,
-                   json={"stem": "新分类题目", "answer": "新分类答案"})
+        school = _node(c, 'school', '测试学校')
+        year = _node(c, 'year', '测试学年', school)
+        course = _node(c, 'course', '测试科目', year)
+        branch = _public_branch(c, course)
+        phase = _node(c, 'phase', '平时', branch)
+        scope = {'branch_id': branch, 'year_id': year, 'phase_id': phase}
+        assert c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'year', 'name': '测试学年', 'parent_id': school}).json()['id'] == year
+        assert c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'course', 'name': '测试科目', 'parent_id': year}).json()['id'] == course
+        assert c.post('/api/taxonomy', headers=HEADERS, json={'kind': 'phase', 'name': '平时', 'parent_id': branch}).json()['id'] == phase
+        r = c.post('/api/questions', headers=HEADERS, params=scope,
+                   json={'stem': '新分类题目', 'answer': '新分类答案'})
         assert r.status_code == 201
-        assert c.get("/api/questions", headers=HEADERS, params=scope).json()["total"] == 1
-        assert c.post("/api/taxonomy", headers=HEADERS,
-                      json={"subject": " ", "term": "一", "phase": "期末"}).status_code == 400
+        assert c.get('/api/questions', headers=HEADERS, params=scope).json()['total'] == 1
+        assert c.post('/api/taxonomy', headers=HEADERS,
+                      json={'kind': 'year', 'name': ' ', 'parent_id': school}).status_code == 400
 
 
 def test_rename_school():
     with TestClient(app) as c:
-        school = c.post("/api/taxonomy", headers=HEADERS,
-                        json={"kind": "school", "name": "待改名学校"}).json()
-        other = c.post("/api/taxonomy", headers=HEADERS,
-                       json={"kind": "school", "name": "另一所学校"}).json()
-        subject = c.post("/api/taxonomy", headers=HEADERS,
-                         json={"kind": "subject", "name": "改名下的科目",
-                               "parent_id": school["id"]}).json()
-        made = c.post("/api/taxonomy", headers=HEADERS,
-                      json={"kind": "term", "name": "学期", "parent_id": subject["id"]}).json()
-        phase = c.post("/api/taxonomy", headers=HEADERS,
-                       json={"kind": "phase", "name": "期末", "parent_id": made["id"]}).json()
-        scope = {"subject_id": subject["id"], "term_id": made["id"], "phase_id": phase["id"]}
-        c.post("/api/questions", headers=HEADERS, params=scope,
-               json={"stem": "改名不影响题目", "answer": "答案"})
+        school = _node(c, 'school', '待改名学校')
+        other = _node(c, 'school', '另一所学校')
+        year = _node(c, 'year', '学年', school)
+        course = _node(c, 'course', '科目', year)
+        branch = _public_branch(c, course)
+        phase = _node(c, 'phase', '期末', branch)
+        scope = {'branch_id': branch, 'year_id': year, 'phase_id': phase}
+        c.post('/api/questions', headers=HEADERS, params=scope,
+               json={'stem': '改名不影响题目', 'answer': '答案'})
 
-        renamed = c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
-                          json={"name": "  福工商学校  "})
-        assert renamed.status_code == 200 and renamed.json() == {"id": school["id"], "name": "福工商学校"}
-        tax = c.get("/api/taxonomy", headers=HEADERS).json()
-        assert [s["name"] for s in tax["schools"] if s["id"] == school["id"]] == ["福工商学校"]
-        assert c.get("/api/questions", headers=HEADERS, params=scope).json()["total"] == 1
+        renamed = c.patch(f'/api/taxonomy/schools/{school}', headers=HEADERS,
+                          json={'name': '  福工商学校  '})
+        assert renamed.status_code == 200 and renamed.json() == {'id': school, 'name': '福工商学校'}
+        tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        assert [s['name'] for s in tax['schools'] if s['id'] == school] == ['福工商学校']
+        assert c.get('/api/questions', headers=HEADERS, params=scope).json()['total'] == 1
 
-        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
-                       json={"name": other["name"]}).status_code == 409
-        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
-                       json={"name": "   "}).status_code == 400
-        assert c.patch("/api/taxonomy/schools/999999", headers=HEADERS,
-                       json={"name": "不存在的学校"}).status_code == 404
-        assert c.patch(f"/api/taxonomy/schools/{school['id']}", headers=HEADERS,
-                       json={"name": ""}).status_code == 422
+        other_tax = c.get('/api/taxonomy', headers=HEADERS).json()
+        other_name = next(item['name'] for item in other_tax['schools'] if item['id'] == other)
+        assert c.patch(f'/api/taxonomy/schools/{school}', headers=HEADERS,
+                       json={'name': other_name}).status_code == 409
+        assert c.patch(f'/api/taxonomy/schools/{school}', headers=HEADERS,
+                       json={'name': '   '}).status_code == 400
+        assert c.patch('/api/taxonomy/schools/999999', headers=HEADERS,
+                       json={'name': '不存在的学校'}).status_code == 404
+        assert c.patch(f'/api/taxonomy/schools/{school}', headers=HEADERS,
+                       json={'name': ''}).status_code == 422
 
 
 def test_register_writes_accounts_file():
@@ -371,7 +419,7 @@ def test_import_ai_generated_format():
     """答案带「答案：」前缀、题型带「新增」、选项内联在题干里都要能导入。"""
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        qs = f"subject_id={sid}&term_id={tid}&phase_id={pid}"
+        qs = f"branch_id={sid}&year_id={tid}&phase_id={pid}"
         payload = {
             "questions": [
                 {"题型": "新增判断题", "题目": "Go 编译速度快。 (√)", "答案": "答案：正确"},
@@ -432,7 +480,7 @@ def test_auth_failure_limit():
 def test_search_limits():
     with TestClient(app) as c:
         sid, tid, pid = _scope(c)
-        params = {"subject_id": sid, "term_id": tid, "phase_id": pid, "q": " ".join(["a"] * 21)}
+        params = {"branch_id": sid, "year_id": tid, "phase_id": pid, "q": " ".join(["a"] * 21)}
         assert c.get("/api/questions", headers=HEADERS, params=params).status_code == 400
 
 
@@ -533,12 +581,13 @@ def test_member_cannot_use_admin_endpoints():
         with TestClient(app) as c:
             headers = _member(c, "member-403")
             sid, tid, pid = _scope(c)
-            scope = {"subject_id": sid, "term_id": tid, "phase_id": pid}
+            scope = {"branch_id": sid, "year_id": tid, "phase_id": pid}
+            school_id = c.get('/api/taxonomy', headers=HEADERS).json()['schools'][0]['id']
             assert c.get("/api/taxonomy", headers=headers).status_code == 200
             assert c.get("/api/questions", headers=headers, params=scope).status_code == 200
             assert c.post("/api/taxonomy", headers=headers,
-                          json={"subject": "s", "term": "t", "phase": "p"}).status_code == 403
-            assert c.delete(f"/api/taxonomy/subject/{sid}", headers=headers).status_code == 403
+                          json={"kind": "year", "name": "s", "parent_id": school_id}).status_code == 403
+            assert c.delete(f"/api/taxonomy/years/{tid}", headers=headers).status_code == 403
             assert c.patch("/api/taxonomy/schools/1", headers=headers,
                            json={"name": "成员不能改名"}).status_code == 403
             assert c.post("/api/questions", headers=headers, params=scope,
@@ -552,7 +601,7 @@ def test_member_cannot_use_admin_endpoints():
                           files={"file": ("q.json", b"[]")}).status_code == 403
             # 管理员不受影响
             assert c.post("/api/taxonomy", headers=HEADERS,
-                          json={"subject": "管理员科目", "term": "t", "phase": "p"}).status_code == 201
+                          json={"kind": "year", "name": "管理员学年", "parent_id": school_id}).status_code == 201
     finally:
         _failures.clear()
 
@@ -588,42 +637,43 @@ def test_member_cannot_list_accounts():
         _failures.clear()
 
 
-def test_rename_subject_term_phase():
+def test_rename_year_course_phase():
     with TestClient(app) as c:
-        school = c.post("/api/taxonomy", headers=HEADERS,
-                        json={"kind": "school", "name": "改名分层学校"}).json()["id"]
-        subject = c.post("/api/taxonomy", headers=HEADERS,
-                         json={"kind": "subject", "name": "旧科目", "parent_id": school}).json()["id"]
-        term = c.post("/api/taxonomy", headers=HEADERS,
-                      json={"kind": "term", "name": "旧学期", "parent_id": subject}).json()["id"]
-        phase = c.post("/api/taxonomy", headers=HEADERS,
-                       json={"kind": "phase", "name": "旧阶段", "parent_id": term}).json()["id"]
-        other_subject = c.post("/api/taxonomy", headers=HEADERS,
-                               json={"kind": "subject", "name": "另一个科目", "parent_id": school}).json()["id"]
+        school = _node(c, 'school', '改名分层学校')
+        year = _node(c, 'year', '旧学年', school)
+        course = _node(c, 'course', '旧课程', year)
+        branch = _public_branch(c, course)
+        phase = _node(c, 'phase', '旧阶段', branch)
+        other_year = _node(c, 'year', '另一个学年', school)
+        _node(c, 'course', '另一个课程', year)
         c.post("/api/questions", headers=HEADERS,
-               params={"subject_id": subject, "term_id": term, "phase_id": phase},
+               params={'branch_id': branch, 'year_id': year, 'phase_id': phase},
                json={"stem": "改名后仍能检索到的题", "answer": "答案"})
 
-        renamed = c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS, json={"name": "新科目"})
-        assert renamed.status_code == 200 and renamed.json()["name"] == "新科目"
-        renamed = c.patch(f"/api/taxonomy/terms/{term}", headers=HEADERS, json={"name": "新学期"})
+        renamed = c.patch(f'/api/taxonomy/years/{year}', headers=HEADERS, json={'name': '新学年'})
+        assert renamed.status_code == 200 and renamed.json()['name'] == '新学年'
+        renamed = c.patch(f'/api/taxonomy/courses/{course}', headers=HEADERS, json={'name': '新课程'})
         assert renamed.status_code == 200
-        renamed = c.patch(f"/api/taxonomy/phases/{phase}", headers=HEADERS, json={"name": "新阶段"})
+        renamed = c.patch(f'/api/taxonomy/phases/{phase}', headers=HEADERS, json={'name': '新阶段'})
         assert renamed.status_code == 200
 
         tax = c.get("/api/taxonomy", headers=HEADERS).json()
-        assert any(item["name"] == "新科目" and item["id"] == subject for item in tax["subjects"])
-        assert any(item["name"] == "新学期" and item["id"] == term for item in tax["terms"])
+        assert any(item["name"] == "新学年" and item["id"] == year for item in tax["years"])
+        assert any(item["name"] == "新课程" and item["id"] == course for item in tax["courses"])
         assert any(item["name"] == "新阶段" and item["id"] == phase for item in tax["phases"])
-        scope = {"subject_id": subject, "term_id": term, "phase_id": phase}
+        scope = {"branch_id": branch, "year_id": year, "phase_id": phase}
         assert c.get("/api/questions", headers=HEADERS,
                      params={**scope, "q": "改名后"}).json()["total"] == 1
 
-        assert c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS,
-                       json={"name": "另一个科目"}).status_code == 409
-        assert c.patch(f"/api/taxonomy/subjects/{subject}", headers=HEADERS,
-                       json={"name": "   "}).status_code == 400
-        assert c.patch(f"/api/taxonomy/subjects/999999", headers=HEADERS,
-                       json={"name": "不存在"}).status_code == 404
-        assert c.patch(f"/api/taxonomy/widgets/{other_subject}", headers=HEADERS,
-                       json={"name": "未知"}).status_code == 400
+        assert c.patch(f'/api/taxonomy/courses/{course}', headers=HEADERS,
+                       json={'name': '另一个课程'}).status_code == 409
+        assert c.patch(f'/api/taxonomy/years/{year}', headers=HEADERS,
+                       json={'name': '   '}).status_code == 400
+        assert c.patch(f'/api/taxonomy/courses/{course}', headers=HEADERS,
+                       json={'name': ''}).status_code in (400, 422)
+        assert c.patch(f'/api/taxonomy/years/999999', headers=HEADERS,
+                       json={'name': '不存在'}).status_code == 404
+        assert c.patch(f'/api/taxonomy/widgets/{other_year}', headers=HEADERS,
+                       json={'name': '未知'}).status_code == 400
+        assert c.patch(f'/api/taxonomy/branches/{branch}', headers=HEADERS,
+                       json={'name': '新班级'}).status_code == 400

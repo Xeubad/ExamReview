@@ -214,7 +214,7 @@ watch(index, () => {
   else if (right > sheet.value.clientWidth - 4) sheet.value.scrollLeft += right - sheet.value.clientWidth + 4
 }, { flush: 'post' })
 watch(
-  () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
+  () => [store.scope.branch_id, store.scope.year_id, store.scope.phase_id],
   () => { if (phase.value === 'setup') loadOverview() },
 )
 const singleTypeQuery = computed(() =>

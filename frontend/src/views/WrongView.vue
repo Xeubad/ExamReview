@@ -9,7 +9,8 @@ import ScopePicker from '../components/ScopePicker.vue'
 import { api } from '../api.js'
 import { TYPE_LABELS } from '../lib/quiz.js'
 import { imagesAt, tablesAt } from '../lib/questionMedia.js'
-import { currentPhase, currentSubject, scopeReady, store } from '../store'
+import { currentBranch, currentPhase, scopeReady, store } from '../store'
+import { branchLabel } from '../lib/scope.js'
 
 const PAGE_SIZE = 20
 const route = useRoute()
@@ -83,7 +84,7 @@ watch([type, mastered], () => {
   load()
 })
 watch(
-  () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
+  () => [store.scope.branch_id, store.scope.year_id, store.scope.phase_id],
   () => load(),
 )
 onMounted(() => load())
@@ -103,7 +104,7 @@ onMounted(() => load())
       <div class="results-heading">
         <div>
           <h2>错题本 <span class="result-count">{{ total }} 题</span></h2>
-          <p class="scope-caption">{{ currentSubject?.name }} · {{ currentPhase?.name }} · 答错后自动收录，标记「已掌握」后移出</p>
+          <p class="scope-caption">{{ currentBranch ? branchLabel(currentBranch) : '' }} · {{ currentPhase?.name }} · 答错后自动收录，标记「已掌握」后移出</p>
         </div>
         <div class="heading-actions">
           <select v-model="mastered" class="filter-select" aria-label="掌握状态">

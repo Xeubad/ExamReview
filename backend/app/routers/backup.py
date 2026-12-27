@@ -1,9 +1,11 @@
 """备份与恢复。
 
 - 备份：SQLite 在线备份 API 生成全量快照（含账号、进度、成绩），用于整体兜底。
-- 恢复：只替换题库与分类（学校/班级/科目/学期/阶段/题目），按 id 对齐——
-  备份里没有的题目会被删除，备份里有的题目被覆盖或新增。
+- 恢复：只替换题库与分类（学校/班级/学年/课程/公共题库或班级分支/阶段/题目），
+  按 id 对齐——备份里没有的题目会被删除，备份里有的题目被覆盖或新增。
   账号、学习进度、模拟成绩一律不动：题目被删掉时，进度随题目一起消失。
+- 兼容旧版备份（学校 → 班级/科目 → 学期 → 阶段）：读取时转换为新层级，
+  数据会并入同名学年/课程/分支，题目与阶段 id 保留。
 """
 
 import json
@@ -11,6 +13,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -27,8 +30,34 @@ from ..services.questions import normalize_question
 
 router = APIRouter(prefix="/api", tags=["backup"], dependencies=[Depends(require_user)])
 
-# 基础列在所有版本的备份里都存在；v0.6/v0.8/v0.9 新增列按默认值补齐，兼容旧备份。
+# 新层级备份的基础列。
 BASE_COLUMNS = {
+    "schools": ("id", "name"),
+    "classes": ("id", "school_id", "name"),
+    "years": ("id", "school_id", "name"),
+    "courses": ("id", "year_id", "name"),
+    "branches": ("id", "course_id", "class_id"),
+    "phases": ("id", "branch_id", "name"),
+    "questions": (
+        "id", "branch_id", "year_id", "phase_id", "stem", "answer", "stem_hash", "created_at",
+    ),
+}
+OPTIONAL_COLUMNS = {
+    "years": (("sort_order", 0),),
+    "courses": (("sort_order", 0),),
+    "branches": (("sort_order", 0),),
+    "phases": (("sort_order", 0),),
+    "questions": (
+        ("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""),
+        ("revision", None), ("images", "[]"), ("tables", "[]"),
+    ),
+}
+# 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
+DELETE_ORDER = ("questions", "phases", "branches", "courses", "years", "classes", "schools")
+INSERT_ORDER = ("schools", "classes", "years", "courses", "branches", "phases", "questions")
+
+# 旧版备份（科目 → 学期 → 阶段）的列定义，用于读取后转换为新层级。
+LEGACY_BASE_COLUMNS = {
     "schools": ("id", "name"),
     "classes": ("id", "school_id", "name"),
     "subjects": ("id", "name"),
@@ -38,18 +67,11 @@ BASE_COLUMNS = {
         "id", "subject_id", "term_id", "phase_id", "stem", "answer", "stem_hash", "created_at",
     ),
 }
-# v0.8 之前的备份没有 schools 表，恢复时统一归入默认学校。
-OPTIONAL_TABLES = {"schools", "classes"}
-OPTIONAL_COLUMNS = {
+LEGACY_OPTIONAL_COLUMNS = {
     "subjects": (("school_id", None), ("class_id", None)),
-    "questions": (
-        ("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""),
-        ("revision", None), ("images", "[]"), ("tables", "[]"),
-    ),
+    "questions": OPTIONAL_COLUMNS["questions"],
 }
-# 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
-DELETE_ORDER = ("questions", "phases", "terms", "subjects", "classes", "schools")
-INSERT_ORDER = ("schools", "classes", "subjects", "terms", "phases", "questions")
+LEGACY_OPTIONAL_TABLES = {"schools", "classes"}
 
 
 @router.get("/backup", dependencies=[Depends(require_admin)])
@@ -113,51 +135,273 @@ def backup():
     )
 
 
+def _table_exists(source: sqlite3.Connection, table: str) -> str | None:
+    row = source.execute("SELECT type FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+    return row[0] if row else None
+
+
+def _read_table(
+    source: sqlite3.Connection,
+    table: str,
+    base: tuple[str, ...],
+    optional: tuple[tuple[str, object], ...] = (),
+    allow_missing: bool = False,
+) -> tuple[tuple[str, ...], list[tuple]]:
+    """读取一张表，校验基础列并按默认值补齐旧版本缺少的可选列。"""
+    kind = _table_exists(source, table)
+    defaults = dict(optional)
+    if kind is None:
+        if allow_missing:
+            return base + tuple(defaults), []
+        raise ValueError("备份缺少题库表")
+    if kind != "table":
+        raise ValueError("备份表结构不兼容")
+    actual = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
+    if not set(base).issubset(actual):
+        raise ValueError("备份表结构不兼容")
+    present = tuple(name for name in defaults if name in actual)
+    select = base + present
+    fields = ", ".join(f'"{name}"' for name in select)
+    rows = source.execute(f'SELECT {fields} FROM "{table}"').fetchall()
+    if defaults:
+        index = {name: i for i, name in enumerate(select)}
+        rows = [
+            row[: len(base)]
+            + tuple(
+                row[index[name]] if name in present else defaults[name]
+                for name in defaults
+            )
+            for row in rows
+        ]
+    return base + tuple(defaults), rows
+
+
 def _read_backup(source: sqlite3.Connection) -> tuple[dict, dict]:
     """只读题库与分类；备份里的进度、成绩、账号一律不导入。"""
-    columns: dict[str, tuple[str, ...]] = {}
-    data: dict[str, list[tuple]] = {}
-    for table, base in BASE_COLUMNS.items():
-        kind = source.execute("SELECT type FROM sqlite_master WHERE name = ?", (table,)).fetchone()
-        if not kind and table in OPTIONAL_TABLES:
-            columns[table] = base + tuple(dict(OPTIONAL_COLUMNS.get(table, ())))
-            data[table] = []
-            continue
-        if not kind or kind[0] != "table":
-            raise ValueError("备份缺少题库表")
-        actual = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
-        if not set(base).issubset(actual):
-            raise ValueError("备份表结构不兼容")
-        defaults = dict(OPTIONAL_COLUMNS.get(table, ()))
-        present = tuple(name for name in defaults if name in actual)
-        select = base + present
-        fields = ", ".join(f'"{name}"' for name in select)
-        rows = source.execute(f'SELECT {fields} FROM "{table}"').fetchall()
-        if defaults:
-            index = {name: i for i, name in enumerate(select)}
-            rows = [
-                row[: len(base)]
-                + tuple(
-                    row[index[name]] if name in present else defaults[name]
-                    for name in defaults
-                )
-                for row in rows
-            ]
-            columns[table] = base + tuple(defaults)
+    has_new = _table_exists(source, "years") is not None and _table_exists(source, "subjects") is None
+    if has_new:
+        columns: dict[str, tuple[str, ...]] = {}
+        data: dict[str, list[tuple]] = {}
+        for table, base in BASE_COLUMNS.items():
+            cols, rows = _read_table(source, table, base, OPTIONAL_COLUMNS.get(table, ()))
+            columns[table] = cols
+            data[table] = rows
+        return columns, data
+    if _table_exists(source, "subjects") is not None:
+        return _read_legacy_backup(source)
+    raise ValueError("备份缺少题库表")
+
+
+def _read_legacy_backup(source: sqlite3.Connection) -> tuple[dict, dict]:
+    """读取旧层级备份并转换为新层级。"""
+    raw_cols: dict[str, tuple[str, ...]] = {}
+    raw: dict[str, list[tuple]] = {}
+    for table, base in LEGACY_BASE_COLUMNS.items():
+        cols, rows = _read_table(
+            source, table, base, LEGACY_OPTIONAL_COLUMNS.get(table, ()),
+            allow_missing=table in LEGACY_OPTIONAL_TABLES,
+        )
+        raw_cols[table] = cols
+        raw[table] = rows
+
+    def dicts(table: str) -> list[dict]:
+        return [dict(zip(raw_cols[table], row)) for row in raw[table]]
+
+    schools = dicts("schools")
+    if not schools:
+        schools = [{"id": 1, "name": DEFAULT_SCHOOL_NAME}]
+    school_ids = {s["id"] for s in schools}
+    classes = dicts("classes")
+    class_by_id = {c["id"]: c for c in classes}
+    if any(c["school_id"] not in school_ids for c in classes):
+        raise ValueError("备份中的班级不属于有效学校")
+    subjects = dicts("subjects")
+    subject_by_id = {s["id"]: s for s in subjects}
+    for subject in subjects:
+        if subject.get("school_id") is None:
+            subject["school_id"] = sorted(school_ids)[0]
+        if subject["school_id"] not in school_ids:
+            raise ValueError("备份中的分类不完整")
+        class_id = subject.get("class_id")
+        if class_id is not None and class_by_id.get(class_id, {}).get("school_id") != subject["school_id"]:
+            raise ValueError("备份中的科目与班级不属于同一学校")
+    terms = dicts("terms")
+    term_by_id = {t["id"]: t for t in terms}
+    terms_by_subject: dict[int, list[dict]] = defaultdict(list)
+    for term in terms:
+        if term["subject_id"] not in subject_by_id:
+            raise ValueError("备份中的分类不完整")
+        terms_by_subject[term["subject_id"]].append(term)
+    phases = dicts("phases")
+    for phase in phases:
+        if phase["term_id"] not in term_by_id:
+            raise ValueError("备份中的分类不完整")
+    questions = dicts("questions")
+
+    # 学年：旧（学校, 学期名）合并。没有学期的旧科目归入每校一个「未分类学年」。
+    year_keys: set[tuple[int, str]] = set()
+    term_year_key: dict[int, tuple[int, str]] = {}
+    for term in terms:
+        subject = subject_by_id[term["subject_id"]]
+        key = (subject["school_id"], term["name"])
+        term_year_key[term["id"]] = key
+        year_keys.add(key)
+    used_year_names: dict[int, set[str]] = defaultdict(set)
+    for school_id, name in year_keys:
+        used_year_names[school_id].add(name)
+    unclassified_name: dict[int, str] = {}
+    for subject in subjects:
+        if not terms_by_subject.get(subject["id"]):
+            school_id = subject["school_id"]
+            if school_id not in unclassified_name:
+                name = "未分类学年"
+                counter = 2
+                while name in used_year_names[school_id]:
+                    name = f"未分类学年 ({counter})"
+                    counter += 1
+                unclassified_name[school_id] = name
+                year_keys.add((school_id, name))
+                used_year_names[school_id].add(name)
+    year_ids: dict[tuple[int, str], int] = {}
+    year_rows: list[dict] = []
+    year_orders: dict[int, int] = defaultdict(int)
+    for school_id, name in sorted(year_keys):
+        year_id = len(year_rows) + 1
+        year_ids[(school_id, name)] = year_id
+        year_rows.append({
+            "id": year_id, "school_id": school_id, "name": name,
+            "sort_order": year_orders[school_id],
+        })
+        year_orders[school_id] += 1
+    term_year = {term_id: year_ids[key] for term_id, key in term_year_key.items()}
+
+    # 课程：旧（学年, 科目名）合并。
+    course_defs: set[tuple[int, str]] = set()
+    for subject in subjects:
+        subject_terms = terms_by_subject.get(subject["id"], [])
+        if subject_terms:
+            for term in subject_terms:
+                course_defs.add((term_year[term["id"]], subject["name"]))
         else:
-            columns[table] = select
-        data[table] = rows
-    return columns, data
+            year_id = year_ids[(subject["school_id"], unclassified_name[subject["school_id"]])]
+            course_defs.add((year_id, subject["name"]))
+    course_ids: dict[tuple[int, str], int] = {}
+    course_rows: list[dict] = []
+    course_orders: dict[int, int] = defaultdict(int)
+    for year_id, name in sorted(course_defs):
+        course_id = len(course_rows) + 1
+        course_ids[(year_id, name)] = course_id
+        course_rows.append({
+            "id": course_id, "year_id": year_id, "name": name,
+            "sort_order": course_orders[year_id],
+        })
+        course_orders[year_id] += 1
+
+    # 分支：旧（科目, 学期）按 class_id 落到公共题库或班级分支。
+    branch_defs: set[tuple[int, int | None]] = set()
+    for subject in subjects:
+        subject_terms = terms_by_subject.get(subject["id"], [])
+        year_list = (
+            [term_year[term["id"]] for term in subject_terms]
+            if subject_terms
+            else [year_ids[(subject["school_id"], unclassified_name[subject["school_id"]])]]
+        )
+        for year_id in year_list:
+            course_id = course_ids[(year_id, subject["name"])]
+            branch_defs.add((course_id, subject.get("class_id")))
+    branch_ids: dict[tuple[int, int | None], int] = {}
+    branch_rows: list[dict] = []
+    branch_orders: dict[int, int] = defaultdict(int)
+    for course_id, class_id in sorted(
+        branch_defs,
+        key=lambda item: (
+            item[0],
+            item[1] is not None,
+            (class_by_id.get(item[1], {}).get("name") or "") if item[1] is not None else "",
+            item[1] or 0,
+        ),
+    ):
+        branch_id = len(branch_rows) + 1
+        branch_ids[(course_id, class_id)] = branch_id
+        branch_rows.append({
+            "id": branch_id, "course_id": course_id, "class_id": class_id,
+            "sort_order": branch_orders[course_id],
+        })
+        branch_orders[course_id] += 1
+
+    scope_map: dict[tuple[int, int], tuple[int, int]] = {}
+    for subject in subjects:
+        for term in terms_by_subject.get(subject["id"], []):
+            year_id = term_year[term["id"]]
+            course_id = course_ids[(year_id, subject["name"])]
+            scope_map[(subject["id"], term["id"])] = (
+                branch_ids[(course_id, subject.get("class_id"))], year_id,
+            )
+
+    # 阶段：旧阶段按新分支合并，id 尽量保留；旧阶段 id 也映射到合并后的 id。
+    phase_rows: list[dict] = []
+    phase_orders: dict[int, int] = defaultdict(int)
+    phase_new_id: dict[int, int] = {}
+    phase_key_to_id: dict[tuple[int, str], int] = {}
+    phase_term = {phase["id"]: phase["term_id"] for phase in phases}
+    for phase in sorted(phases, key=lambda item: item["id"]):
+        term = term_by_id[phase["term_id"]]
+        mapped = scope_map.get((term["subject_id"], term["id"]))
+        if mapped is None:
+            raise ValueError("备份中的分类不完整")
+        branch_id = mapped[0]
+        key = (branch_id, phase["name"])
+        if key not in phase_key_to_id:
+            phase_id = len(phase_rows) + 1
+            phase_key_to_id[key] = phase_id
+            phase_rows.append({
+                "id": phase_id, "branch_id": branch_id, "name": phase["name"],
+                "sort_order": phase_orders[branch_id],
+            })
+            phase_orders[branch_id] += 1
+        phase_new_id[phase["id"]] = phase_key_to_id[key]
+
+    question_rows: list[dict] = []
+    for question in sorted(questions, key=lambda item: item["id"]):
+        mapped = scope_map.get((question["subject_id"], question["term_id"]))
+        if mapped is None or phase_term.get(question["phase_id"]) != question["term_id"]:
+            raise ValueError("备份中的题目或分类不完整")
+        branch_id, year_id = mapped
+        new_phase_id = phase_new_id.get(question["phase_id"])
+        if new_phase_id is None:
+            raise ValueError("备份中的题目或分类不完整")
+        question_rows.append({
+            "id": question["id"], "branch_id": branch_id, "year_id": year_id,
+            "phase_id": new_phase_id, "stem": question["stem"], "answer": question["answer"],
+            "stem_hash": question["stem_hash"], "created_at": question["created_at"],
+            "type": question["type"], "options": question["options"],
+            "answer_ids": question["answer_ids"], "explanation": question["explanation"],
+            "revision": question["revision"], "images": question["images"],
+            "tables": question["tables"],
+        })
+
+    out_columns = {
+        table: base + tuple(dict(OPTIONAL_COLUMNS.get(table, ())))
+        for table, base in BASE_COLUMNS.items()
+    }
+    out_data = {
+        "schools": [(row["id"], row["name"]) for row in schools],
+        "classes": [(row["id"], row["school_id"], row["name"]) for row in classes],
+        "years": [tuple(row[name] for name in out_columns["years"]) for row in year_rows],
+        "courses": [tuple(row[name] for name in out_columns["courses"]) for row in course_rows],
+        "branches": [tuple(row[name] for name in out_columns["branches"]) for row in branch_rows],
+        "phases": [tuple(row[name] for name in out_columns["phases"]) for row in phase_rows],
+        "questions": [tuple(row[name] for name in out_columns["questions"]) for row in question_rows],
+    }
+    return out_columns, out_data
 
 
 def _read_backup_media(source: sqlite3.Connection) -> dict[str, tuple[bytes, str]]:
     """Read and verify media embedded in a newer backup snapshot."""
-    table = source.execute(
-        "SELECT type FROM sqlite_master WHERE name = 'media_assets'"
-    ).fetchone()
-    if not table:
+    table = _table_exists(source, "media_assets")
+    if table is None:
         return {}
-    if table[0] != "table":
+    if table != "table":
         raise ValueError("备份媒体表结构不兼容")
     columns = {row[1] for row in source.execute('PRAGMA table_info("media_assets")')}
     if not {"id", "content", "content_type"}.issubset(columns):
@@ -175,39 +419,54 @@ def _read_backup_media(source: sqlite3.Connection) -> dict[str, tuple[bytes, str
     return assets
 
 
-def _validate(columns: dict, data: dict, media_assets: dict[str, tuple[bytes, str]] | None = None) -> None:
+def _validate(
+    columns: dict,
+    data: dict,
+    media_assets: dict[str, tuple[bytes, str]] | None = None,
+) -> None:
     school_ids = {r[0] for r in data["schools"]}
     if not school_ids:
         data["schools"] = [(1, DEFAULT_SCHOOL_NAME)]
         school_ids = {1}
-    school_index = columns["subjects"].index("school_id")
-    class_index = columns["subjects"].index("class_id")
     class_schools = {row[0]: row[1] for row in data["classes"]}
     if any(school_id not in school_ids for school_id in class_schools.values()):
         raise ValueError("备份中的班级不属于有效学校")
-    subjects = []
-    for row in data["subjects"]:
-        school_id = row[school_index]
-        if school_id not in school_ids:
-            if school_id is not None:
-                raise ValueError("备份中的分类不完整")
-            school_id = sorted(school_ids)[0]
-            row = row[:school_index] + (school_id,) + row[school_index + 1:]
-        if row[class_index] is not None and class_schools.get(row[class_index]) != school_id:
-            raise ValueError("备份中的科目与班级不属于同一学校")
-        subjects.append(row)
-    data["subjects"] = subjects
-    subject_ids = {r[0] for r in data["subjects"]}
-    terms = {r[0]: r[1] for r in data["terms"]}
-    phases = {r[0]: r[1] for r in data["phases"]}
-    if (any(r[1] not in subject_ids for r in data["terms"])
-            or any(r[1] not in terms for r in data["phases"])):
+    year_schools = {row[0]: row[1] for row in data["years"]}
+    if any(school_id not in school_ids for school_id in year_schools.values()):
+        raise ValueError("备份中的学年不属于有效学校")
+    course_years = {row[0]: row[1] for row in data["courses"]}
+    if any(year_id not in year_schools for year_id in course_years.values()):
+        raise ValueError("备份中的课程不属于有效学年")
+    branch_courses = {row[0]: row[1] for row in data["branches"]}
+    branch_classes = {row[0]: row[2] for row in data["branches"]}
+    for branch_id, course_id in branch_courses.items():
+        if course_id not in course_years:
+            raise ValueError("备份中的分类不完整")
+        class_id = branch_classes[branch_id]
+        if class_id is not None:
+            school_id = year_schools[course_years[course_id]]
+            if class_schools.get(class_id) != school_id:
+                raise ValueError("备份中的课程分支与班级不属于同一学校")
+    phase_branches = {row[0]: row[1] for row in data["phases"]}
+    if any(branch_id not in branch_courses for branch_id in phase_branches.values()):
         raise ValueError("备份中的分类不完整")
     for row in data["questions"]:
-        if (terms.get(row[2]) != row[1] or phases.get(row[3]) != row[2]
-                or not isinstance(row[4], str) or not row[4].strip()
-                or not isinstance(row[5], str) or not row[5].strip()
-                or row[6] != stem_hash(row[4])):
+        question = dict(zip(columns["questions"], row))
+        branch_id = question["branch_id"]
+        year_id = question["year_id"]
+        phase_id = question["phase_id"]
+        if (
+            branch_id not in branch_courses
+            or year_id not in year_schools
+            or phase_id not in phase_branches
+            or phase_branches[phase_id] != branch_id
+            or course_years[branch_courses[branch_id]] != year_id
+            or not isinstance(question["stem"], str)
+            or not question["stem"].strip()
+            or not isinstance(question["answer"], str)
+            or not question["answer"].strip()
+            or question["stem_hash"] != stem_hash(question["stem"])
+        ):
             raise ValueError("备份中的题目或分类不完整")
     # 旧备份没有版本标识，为每道题生成独立标识；新备份保留以便草稿匹配。
     revision_index = columns["questions"].index("revision")

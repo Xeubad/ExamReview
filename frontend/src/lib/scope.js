@@ -1,97 +1,133 @@
-export function subjectsOfSchool(taxonomy, schoolId, classId = null) {
-  return (taxonomy?.subjects || []).filter((subject) => subject.school_id === schoolId && (subject.class_id ?? null) === classId)
+export function yearsOfSchool(taxonomy, schoolId) {
+  return (taxonomy?.years || []).filter((year) => year.school_id === schoolId)
 }
 
-/** 学期复选框的选项：同一学校下按学期名去重，题量累加。 */
-export function termNames(taxonomy, schoolId, classId = null) {
-  const subjectIds = new Set(subjectsOfSchool(taxonomy, schoolId, classId).map((subject) => subject.id))
-  const byName = new Map()
-  for (const term of taxonomy?.terms || []) {
-    if (!subjectIds.has(term.subject_id)) continue
-    const seen = byName.get(term.name)
-    if (seen) seen.question_count += term.question_count || 0
-    else byName.set(term.name, { name: term.name, question_count: term.question_count || 0 })
-  }
-  return [...byName.values()]
+export function coursesOfYear(taxonomy, yearId) {
+  return (taxonomy?.courses || []).filter((course) => course.year_id === yearId)
 }
 
-/** 勾了学期就只留有这些学期的科目；一个都没勾就是全部。 */
-export function subjectsInTerms(taxonomy, schoolId, names = [], classId = null) {
-  const subjects = subjectsOfSchool(taxonomy, schoolId, classId)
-  if (!names.length) return subjects
-  const wanted = new Set(names)
-  const subjectIds = new Set(
-    (taxonomy?.terms || []).filter((term) => wanted.has(term.name)).map((term) => term.subject_id),
-  )
-  return subjects.filter((subject) => subjectIds.has(subject.id))
+export function branchesOfCourse(taxonomy, courseId) {
+  return (taxonomy?.branches || []).filter((branch) => branch.course_id === courseId)
+}
+
+export function phasesOfBranch(taxonomy, branchId) {
+  return (taxonomy?.phases || []).filter((phase) => phase.branch_id === branchId)
+}
+
+export function classesOfSchool(taxonomy, schoolId) {
+  return (taxonomy?.classes || []).filter((item) => item.school_id === schoolId)
 }
 
 /** 同级里优先选有题目的；题量相同或都没有题目时保持原顺序取第一个。 */
 export function richest(list) {
   let best = null
-  for (const item of list) {
+  for (const item of list || []) {
     if (!best || (item.question_count || 0) > (best.question_count || 0)) best = item
   }
   return best
 }
 
+export function branchLabel(branch) {
+  if (!branch) return '公共题库'
+  return branch.class_name || '公共题库'
+}
+
+/**
+ * 在已选定的上级之下补齐缺失的下级：能保留的已选 id 保留，否则取题量最多的同级节点。
+ */
+export function scopeWithin(taxonomy, wanted = {}) {
+  const school = (taxonomy?.schools || []).find((item) => item.id === wanted.school_id) || null
+  const schoolId = school?.id ?? null
+  if (schoolId === null) {
+    return { school_id: null, year_id: null, course_id: null, branch_id: null, phase_id: null }
+  }
+  let year = wanted.year_id != null
+    ? yearsOfSchool(taxonomy, schoolId).find((item) => item.id === wanted.year_id) || null
+    : null
+  if (!year) year = richest(yearsOfSchool(taxonomy, schoolId))
+  let course = wanted.course_id != null
+    ? coursesOfYear(taxonomy, year?.id).find((item) => item.id === wanted.course_id) || null
+    : null
+  if (!course) course = richest(coursesOfYear(taxonomy, year?.id))
+  let branch = wanted.branch_id != null
+    ? branchesOfCourse(taxonomy, course?.id).find((item) => item.id === wanted.branch_id) || null
+    : null
+  if (!branch) branch = richest(branchesOfCourse(taxonomy, course?.id))
+  let phase = wanted.phase_id != null
+    ? phasesOfBranch(taxonomy, branch?.id).find((item) => item.id === wanted.phase_id) || null
+    : null
+  if (!phase) phase = richest(phasesOfBranch(taxonomy, branch?.id))
+  return {
+    school_id: schoolId,
+    year_id: year?.id ?? null,
+    course_id: course?.id ?? null,
+    branch_id: branch?.id ?? null,
+    phase_id: phase?.id ?? null,
+  }
+}
+
+/**
+ * 校验已保存的范围：层级链必须自洽；不完整或节点已删除时返回 null，由调用方回退。
+ */
 export function normalizeScope(taxonomy, saved) {
   if (!saved) return null
-  const subjects = taxonomy?.subjects || []
-  const terms = taxonomy?.terms || []
-  const phases = taxonomy?.phases || []
-  const subject = subjects.find((item) => item.id === saved.subject_id)
-  const term = terms.find((item) => item.id === saved.term_id)
-  const phase = phases.find((item) => item.id === saved.phase_id)
-  const schoolId = subject?.school_id ?? saved.school_id ?? null
-  if (!schoolId) return null
-  if (saved.school_id != null && saved.school_id !== schoolId) return null
-  const classId = subject ? subject.class_id ?? null : saved.class_id ?? null
-  if ('class_id' in saved && saved.class_id !== classId) return null
-  if (!(taxonomy?.schools || []).some((item) => item.id === schoolId)) return null
-  if (classId !== null && !(taxonomy?.classes || []).some((item) => item.id === classId && item.school_id === schoolId)) return null
-  if (!saved.subject_id) return scopeOfBranch(taxonomy, schoolId, classId)
-  if (!subject) return null
-  if (!saved.term_id || !saved.phase_id) return scopeOfSubject(taxonomy, subject)
-  if (!term || !phase || term.subject_id !== subject.id || phase.term_id !== term.id) return null
-  return { school_id: schoolId, class_id: classId, subject_id: subject.id, term_id: term.id, phase_id: phase.id }
-}
-
-/** 科目下的学期与阶段各取题量最多的那一个，避免切科目后落在空范围上。 */
-export function scopeOfSubject(taxonomy, subject, names = []) {
-  const terms = taxonomy?.terms || []
-  const phases = taxonomy?.phases || []
-  const own = terms.filter((item) => item.subject_id === subject.id)
-  const wanted = names.length ? own.filter((item) => names.includes(item.name)) : own
-  const term = richest(wanted.length ? wanted : own)
-  const phase = term ? richest(phases.filter((item) => item.term_id === term.id)) : null
-  return {
-    school_id: subject.school_id ?? null,
-    class_id: subject.class_id ?? null,
-    subject_id: subject.id,
-    term_id: term ? term.id : null,
-    phase_id: phase ? phase.id : null,
-  }
-}
-
-export function scopeOfBranch(taxonomy, schoolId, classId = null) {
-  const subject = richest(subjectsOfSchool(taxonomy, schoolId, classId))
-  return subject ? scopeOfSubject(taxonomy, subject) : {
-    school_id: schoolId, class_id: classId, subject_id: null, term_id: null, phase_id: null,
-  }
+  const schoolId = saved.school_id ?? null
+  if (schoolId == null || !(taxonomy?.schools || []).some((item) => item.id === schoolId)) return null
+  const year = saved.year_id != null
+    ? yearsOfSchool(taxonomy, schoolId).find((item) => item.id === saved.year_id)
+    : null
+  if (saved.year_id != null && !year) return null
+  const course = saved.course_id != null
+    ? (taxonomy?.courses || []).find((item) => item.id === saved.course_id)
+    : null
+  if (saved.course_id != null && !course) return null
+  if (course && year && course.year_id !== year.id) return null
+  const branch = saved.branch_id != null
+    ? (taxonomy?.branches || []).find((item) => item.id === saved.branch_id)
+    : null
+  if (saved.branch_id != null && !branch) return null
+  if (branch && course && branch.course_id !== course.id) return null
+  const phase = saved.phase_id != null
+    ? (taxonomy?.phases || []).find((item) => item.id === saved.phase_id)
+    : null
+  if (saved.phase_id != null && !phase) return null
+  if (phase && branch && phase.branch_id !== branch.id) return null
+  // 只给了下级时按链反推上级
+  const derivedBranch = branch || (phase ? (taxonomy?.branches || []).find((item) => item.id === phase.branch_id) : null)
+  const derivedCourse = course || (derivedBranch ? (taxonomy?.courses || []).find((item) => item.id === derivedBranch.course_id) : null)
+  const derivedYear = year || (derivedCourse ? (taxonomy?.years || []).find((item) => item.id === derivedCourse.year_id) : null)
+  if (derivedYear && derivedYear.school_id !== schoolId) return null
+  if (saved.year_id != null && derivedYear && derivedYear.id !== saved.year_id) return null
+  if (saved.course_id != null && derivedCourse && derivedCourse.id !== saved.course_id) return null
+  if (saved.branch_id != null && derivedBranch && derivedCourse && derivedBranch.course_id !== derivedCourse.id) return null
+  return scopeWithin(taxonomy, {
+    school_id: schoolId,
+    year_id: derivedYear?.id ?? null,
+    course_id: derivedCourse?.id ?? null,
+    branch_id: derivedBranch?.id ?? null,
+    phase_id: phase?.id ?? null,
+  })
 }
 
 export function defaultScope(taxonomy) {
   const schools = taxonomy?.schools || []
-  const subjects = taxonomy?.subjects || []
-  const ordered = schools.length
-    ? schools.flatMap((school) => subjects.filter((subject) => subject.school_id === school.id))
-    : subjects
-  // sort 稳定：题量相同的科目保持原有顺序
-  const byCount = [...ordered].sort((a, b) => (b.question_count || 0) - (a.question_count || 0))
-  for (const subject of byCount) {
-    const scope = scopeOfSubject(taxonomy, subject)
-    if (scope.term_id && scope.phase_id) return scope
+  const phases = [...(taxonomy?.phases || [])]
+    .sort((a, b) => (b.question_count || 0) - (a.question_count || 0))
+  for (const phase of phases) {
+    const branch = (taxonomy?.branches || []).find((item) => item.id === phase.branch_id)
+    if (!branch) continue
+    const course = (taxonomy?.courses || []).find((item) => item.id === branch.course_id)
+    if (!course) continue
+    const year = (taxonomy?.years || []).find((item) => item.id === course.year_id)
+    if (!year) continue
+    if (!schools.some((item) => item.id === year.school_id)) continue
+    return {
+      school_id: year.school_id,
+      year_id: year.id,
+      course_id: course.id,
+      branch_id: branch.id,
+      phase_id: phase.id,
+    }
   }
-  return scopeOfBranch(taxonomy, schools[0]?.id ?? null)
+  return scopeWithin(taxonomy, { school_id: schools[0]?.id ?? null })
 }

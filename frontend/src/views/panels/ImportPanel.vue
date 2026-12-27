@@ -1,9 +1,9 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
-import { classesOfSchool, currentClass, currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, setClass, setSchool, store } from '../../store'
+import { classesOfSchool, currentBranch, currentCourse, currentPhase, currentSchool, currentYear, loadTaxonomy, notify, scopeReady, selectBranchScope, setSchool, store } from '../../store'
 import DocxImportPanel from './DocxImportPanel.vue'
 
 const fileInput = ref(null)
@@ -18,29 +18,37 @@ const restoreResult = ref(null)
 
 const mode = ref('package')
 const schoolId = computed({ get: () => store.scope.school_id, set: setSchool })
-const classId = computed({ get: () => store.scope.class_id, set: setClass })
+const targetClassId = ref(null)
+watch(schoolId, () => { targetClassId.value = null })
 const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boolean(currentSchool.value))
 const resultTarget = ref('')
-const importedBranch = ref(null)
+const importedScope = ref(null)
 
 const scopeLabel = computed(() =>
   scopeReady.value
-    ? `${currentSchool.value?.name} / ${currentClass.value?.name || '公共题库'} / ${currentSubject.value?.name} / ${currentTerm.value?.name} / ${currentPhase.value?.name}`
+    ? `${currentSchool.value?.name} / ${currentYear.value?.name} / ${currentCourse.value?.name} / ${currentBranch.value?.class_name || '公共题库'} / ${currentPhase.value?.name}`
+    : '未选择范围',
+)
+
+const targetClassLabel = computed(() =>
+  currentSchool.value
+    ? `${currentSchool.value.name} / ${classesOfSchool.value.find((group) => group.id === targetClassId.value)?.name || '公共题库'}`
     : '未选择范围',
 )
 
 function importParams() {
   if (mode.value === 'scope') {
-    const { subject_id, term_id, phase_id } = store.scope
-    return { subject_id, term_id, phase_id }
+    const { branch_id, year_id, phase_id } = store.scope
+    return { branch_id, year_id, phase_id }
   }
-  return classId.value === null ? { school_id: schoolId.value } : { school_id: schoolId.value, class_id: classId.value }
+  return targetClassId.value === null ? { school_id: schoolId.value } : { school_id: schoolId.value, class_id: targetClassId.value }
 }
 
-function openImportedBranch() {
-  if (!importedBranch.value) return
-  setSchool(importedBranch.value.school_id)
-  setClass(importedBranch.value.class_id ?? null)
+async function openImportedBranch() {
+  if (!importedScope.value) return
+  const { branch_id, phase_id } = importedScope.value
+  await loadTaxonomy()
+  selectBranchScope(branch_id, phase_id)
 }
 
 async function upload(file) {
@@ -53,11 +61,11 @@ async function upload(file) {
   error.value = ''
   result.value = null
   const params = importParams()
-  const branch = mode.value === 'package' ? params : null
-  const label = branch ? `${currentSchool.value.name} / ${currentClass.value?.name || '公共题库'}` : scopeLabel.value
+  const scopeTarget = mode.value === 'scope' ? { branch_id: params.branch_id, phase_id: params.phase_id } : null
+  const label = mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value
   try {
     result.value = await api.importFile(file, params)
-    importedBranch.value = branch
+    importedScope.value = scopeTarget
     resultTarget.value = label
     await loadTaxonomy()
     const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
@@ -135,17 +143,19 @@ async function importPasted() {
   }
 }
 
-async function downloadSchoolExport() {
-  const school = currentSchool.value
-  const group = currentClass.value
-  if (!school) return
-  const safeName = `${school.name}-${group?.name || '公共题库'}`.replace(/[\\/:*?"<>|]/g, '_')
+async function downloadScopeExport() {
+  if (!currentSchool.value) return
   try {
-    await api.downloadExportSchool(
-      school.id,
-      `exam-questions-${safeName}.json`,
-      group?.id ?? null,
-    )
+    if (mode.value === 'scope') {
+      if (!scopeReady.value) return
+      const safeName = [currentSchool.value.name, currentYear.value?.name, currentCourse.value?.name, currentBranch.value?.class_name || '公共题库', currentPhase.value?.name]
+        .filter(Boolean).join('-').replace(/[\\/:*?"<>|]/g, '_')
+      await api.downloadExportScope(store.scope, `exam-questions-${safeName}.json`)
+    } else {
+      const group = classesOfSchool.value.find((item) => item.id === targetClassId.value)
+      const safeName = `${currentSchool.value.name}-${group?.name || '公共题库'}`.replace(/[\\/:*?"<>|]/g, '_')
+      await api.downloadExportSchool(currentSchool.value.id, `exam-questions-${safeName}.json`, targetClassId.value)
+    }
   } catch (err) {
     error.value = err.message
   }
@@ -193,7 +203,7 @@ async function restore(event) {
     <section class="panel">
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
-        带科目、学期和范围的题包可按班级或公共题库导入，缺少的下级分类自动新建；不带分类的题目请选择「导入当前范围」。
+        带学年、课程和范围的题包可按公共题库或班级导入，缺少的下级分类自动新建；不带分类的题目请选择「导入当前范围」。
         支持 JSON / CSV / XLSX，也支持 QuizMaster 的题目格式（content + options + answerText）。
         同一范围内题干重复会自动跳过，不同范围可重复导入。
       </p>
@@ -212,7 +222,7 @@ async function restore(event) {
             </select>
           </label>
           <label>目标班级
-            <select v-model="classId" :disabled="uploading || !currentSchool">
+            <select v-model="targetClassId" :disabled="uploading || !currentSchool">
               <option :value="null">公共题库</option>
               <option v-for="group in classesOfSchool" :key="group.id" :value="group.id">{{ group.name }}</option>
             </select>
@@ -228,8 +238,8 @@ async function restore(event) {
           :disabled="uploading || !canImport"
           @change="onFile"
         />
-        <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !currentSchool" @click="downloadSchoolExport">
-           导出当前题库分支
+        <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !scopeReady" @click="downloadScopeExport">
+           导出当前范围
         </button>
       </div>
       <p v-if="uploading" class="state-message">正在导入…</p>

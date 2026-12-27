@@ -61,8 +61,8 @@ def _load(conn, simulation_id: int, user_id: int) -> dict | None:
     items = _load_items(conn, simulation_id)
     return {
         "id": row["id"],
-        "subject_id": row["subject_id"],
-        "term_id": row["term_id"],
+        "branch_id": row["branch_id"],
+        "year_id": row["year_id"],
         "phase_id": row["phase_id"],
         "total": row["total"],
         "correct_count": row["correct_count"],
@@ -97,10 +97,10 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
         if len(rows) != len(ids):
             raise HTTPException(status_code=404, detail="部分题目不存在")
         try:
-            check_scope(conn, body.subject_id, body.term_id, body.phase_id)
+            check_scope(conn, body.branch_id, body.year_id, body.phase_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if any((row["subject_id"], row["term_id"], row["phase_id"]) != (body.subject_id, body.term_id, body.phase_id) for row in rows.values()):
+        if any((row["branch_id"], row["year_id"], row["phase_id"]) != (body.branch_id, body.year_id, body.phase_id) for row in rows.values()):
             raise HTTPException(status_code=400, detail="试卷题目不属于所选范围")
         # 客观题自动判分；填空题、问答题收文本作答，交卷后在成绩页自评
         selected = [rows[i] for i in ids if rows[i]["type"] in SIMULATION_TYPES]
@@ -110,9 +110,9 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
             raise HTTPException(status_code=409, detail="题库已发生变化，请放弃本场并重新开始考试")
         cur = conn.execute(
             "INSERT INTO simulations"
-            " (user_id, subject_id, term_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
+            " (user_id, branch_id, year_id, phase_id, total, correct_count, score, duration_seconds, submission_id)"
             " VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)",
-            (user["id"], body.subject_id, body.term_id, body.phase_id, len(selected), body.duration_seconds, body.submission_id),
+            (user["id"], body.branch_id, body.year_id, body.phase_id, len(selected), body.duration_seconds, body.submission_id),
         )
         simulation_id = cur.lastrowid
         correct = 0
@@ -178,19 +178,19 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
 
 @router.get("/simulations")
 def list_simulations(
-    subject_id: int | None = Query(None),
+    branch_id: int | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
     where, params = " WHERE user_id = ?", [user["id"]]
-    if subject_id is not None:
-        where += " AND subject_id = ?"
-        params.append(subject_id)
+    if branch_id is not None:
+        where += " AND branch_id = ?"
+        params.append(branch_id)
     total = conn.execute("SELECT COUNT(*) FROM simulations" + where, params).fetchone()[0]
     rows = conn.execute(
-        "SELECT id, subject_id, term_id, phase_id, total, correct_count, score,"
+        "SELECT id, branch_id, year_id, phase_id, total, correct_count, score,"
         " duration_seconds, created_at FROM simulations"
         + where
         + " ORDER BY id DESC LIMIT ? OFFSET ?",

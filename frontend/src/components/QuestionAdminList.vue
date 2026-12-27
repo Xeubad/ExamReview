@@ -7,7 +7,7 @@ import QuestionOptions from './QuestionOptions.vue'
 import { api } from '../api.js'
 import { CHOICE_TYPES, TYPE_LABELS, shorten } from '../lib/quiz.js'
 import { hasAnswerContent } from '../lib/questionMedia.js'
-import { subjectsOfSchool } from '../lib/scope.js'
+import { branchesOfCourse, coursesOfYear, phasesOfBranch, yearsOfSchool, branchLabel } from '../lib/scope.js'
 import { loadTaxonomy, notify, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -25,26 +25,17 @@ const saving = ref(false)
 const selected = reactive(new Set())
 const copyOpen = ref(false)
 const copying = ref(false)
-const copyTarget = reactive({ school_id: null, class_id: null, subject_id: null, term_id: null, phase_id: null })
+const copyTarget = reactive({ school_id: null, year_id: null, course_id: null, branch_id: null, phase_id: null })
 
 const allSelected = computed(
   () => items.value.length > 0 && items.value.every((q) => selected.has(q.id)),
 )
-const copyClasses = computed(() => (store.taxonomy.classes || []).filter((group) => group.school_id === copyTarget.school_id))
-const copySubjects = computed(() => subjectsOfSchool(store.taxonomy, copyTarget.school_id, copyTarget.class_id))
-const copyTerms = computed(() =>
-  store.taxonomy.terms.filter((t) => t.subject_id === copyTarget.subject_id),
-)
-const copyPhases = computed(() =>
-  store.taxonomy.phases.filter((p) => p.term_id === copyTarget.term_id),
-)
+const copyYears = computed(() => yearsOfSchool(store.taxonomy, copyTarget.school_id))
+const copyCourses = computed(() => coursesOfYear(store.taxonomy, copyTarget.year_id))
+const copyBranches = computed(() => branchesOfCourse(store.taxonomy, copyTarget.course_id))
+const copyPhases = computed(() => phasesOfBranch(store.taxonomy, copyTarget.branch_id))
 const copyReady = computed(() =>
-  Boolean(
-    copyTarget.school_id &&
-      copyTarget.subject_id &&
-      copyTarget.term_id &&
-      copyTarget.phase_id,
-  ),
+  Boolean(copyTarget.school_id && copyTarget.year_id && copyTarget.branch_id && copyTarget.phase_id),
 )
 
 const types = [
@@ -62,9 +53,9 @@ function clearSelection() {
   selected.clear()
   copyOpen.value = false
   copyTarget.school_id = null
-  copyTarget.class_id = null
-  copyTarget.subject_id = null
-  copyTarget.term_id = null
+  copyTarget.year_id = null
+  copyTarget.course_id = null
+  copyTarget.branch_id = null
   copyTarget.phase_id = null
 }
 
@@ -80,21 +71,21 @@ function toggleAll() {
 }
 
 function onTargetSchool() {
-  copyTarget.class_id = null
-  onTargetClass()
+  copyTarget.year_id = null
+  onTargetYear()
 }
 
-function onTargetClass() {
-  copyTarget.subject_id = null
-  onTargetSubject()
+function onTargetYear() {
+  copyTarget.course_id = null
+  onTargetCourse()
 }
 
-function onTargetSubject() {
-  copyTarget.term_id = null
-  copyTarget.phase_id = null
+function onTargetCourse() {
+  copyTarget.branch_id = null
+  onTargetBranch()
 }
 
-function onTargetTerm() {
+function onTargetBranch() {
   copyTarget.phase_id = null
 }
 
@@ -103,8 +94,8 @@ async function copySelected() {
   copying.value = true
   error.value = ''
   try {
-    const { school_id, subject_id, term_id, phase_id } = copyTarget
-    const result = await api.copyQuestions({ question_ids: [...selected], school_id, subject_id, term_id, phase_id })
+    const { branch_id, year_id, phase_id } = copyTarget
+    const result = await api.copyQuestions({ question_ids: [...selected], branch_id, year_id, phase_id })
     notify(
       result.skipped
         ? `复制 ${result.copied} 题，跳过 ${result.skipped} 题（目标范围已存在）`
@@ -189,7 +180,7 @@ async function remove(question) {
 }
 
 async function clearScope() {
-  if (!scopeReady.value || !window.confirm('清空当前科目、学期、阶段的全部题目和练习进度？模拟成绩快照保留。此操作不可恢复，请先导出备份。')) return
+  if (!scopeReady.value || !window.confirm('清空当前分支、学年、阶段的全部题目和练习进度？模拟成绩快照保留。此操作不可恢复，请先导出备份。')) return
   saving.value = true
   try {
     const result = await api.clearQuestions({ ...store.scope })
@@ -202,7 +193,7 @@ async function clearScope() {
 
 watch(type, () => load())
 watch(
-  () => [store.scope.subject_id, store.scope.term_id, store.scope.phase_id],
+  () => [store.scope.branch_id, store.scope.year_id, store.scope.phase_id],
   () => { editing.value = null; creating.value = false; load() },
 )
 onMounted(() => load())
@@ -254,29 +245,17 @@ defineExpose({ reload: load })
           {{ school.name }}
         </option>
       </select>
-      <select v-if="copyClasses.length" v-model.number="copyTarget.class_id" aria-label="目标班级" @change="onTargetClass">
-        <option :value="null">公共题库</option>
-        <option v-for="group in copyClasses" :key="group.id" :value="group.id">{{ group.name }}</option>
+      <select v-model.number="copyTarget.year_id" aria-label="目标学年" :disabled="!copyYears.length" @change="onTargetYear">
+        <option :value="null" disabled>目标学年</option>
+        <option v-for="year in copyYears" :key="year.id" :value="year.id">{{ year.name }}</option>
       </select>
-      <select
-        v-model.number="copyTarget.subject_id"
-        aria-label="目标科目"
-        :disabled="!copySubjects.length"
-        @change="onTargetSubject"
-      >
-        <option :value="null" disabled>目标科目</option>
-        <option v-for="subject in copySubjects" :key="subject.id" :value="subject.id">
-          {{ subject.name }}
-        </option>
+      <select v-model.number="copyTarget.course_id" aria-label="目标课程" :disabled="!copyCourses.length" @change="onTargetCourse">
+        <option :value="null" disabled>目标课程</option>
+        <option v-for="course in copyCourses" :key="course.id" :value="course.id">{{ course.name }}</option>
       </select>
-      <select
-        v-model.number="copyTarget.term_id"
-        aria-label="目标学期"
-        :disabled="!copyTerms.length"
-        @change="onTargetTerm"
-      >
-        <option :value="null" disabled>目标学期</option>
-        <option v-for="term in copyTerms" :key="term.id" :value="term.id">{{ term.name }}</option>
+      <select v-model.number="copyTarget.branch_id" aria-label="目标公共题库或班级" :disabled="!copyBranches.length" @change="onTargetBranch">
+        <option :value="null" disabled>目标题库</option>
+        <option v-for="branch in copyBranches" :key="branch.id" :value="branch.id">{{ branchLabel(branch) }}</option>
       </select>
       <select v-model.number="copyTarget.phase_id" aria-label="目标阶段" :disabled="!copyPhases.length">
         <option :value="null" disabled>目标阶段</option>

@@ -1,27 +1,33 @@
 <script setup>
 import { computed, ref } from 'vue'
 import {
-  classesOfSchool,
-  currentClass,
+  branchesOfScope,
+  coursesOfScope,
+  currentBranch,
+  currentCourse,
   currentPhase,
   currentSchool,
-  currentSubject,
-  currentTerm,
-  phasesOfTerm,
-  setClass,
+  currentYear,
+  phasesOfScope,
+  setBranch,
+  setCourse,
   setPhase,
   setSchool,
-  setSubject,
+  setYear,
   store,
-  subjectsOfScope,
-  termOptions,
-  toggleTermName,
+  yearsOfScope,
 } from '../store'
+import { branchLabel } from '../lib/scope'
 
 const expanded = ref(!window.matchMedia('(max-width: 700px)').matches)
-const publicCount = computed(() => (currentSchool.value?.question_count || 0) - classesOfSchool.value.reduce((sum, group) => sum + group.question_count, 0))
 const scopeLabel = computed(() =>
-  [currentSchool.value?.name, currentSchool.value && (currentClass.value?.name || '公共题库'), currentSubject.value?.name, currentTerm.value?.name, currentPhase.value?.name]
+  [
+    currentSchool.value?.name,
+    currentYear.value?.name,
+    currentCourse.value?.name,
+    currentBranch.value ? branchLabel(currentBranch.value) : '',
+    currentPhase.value?.name,
+  ]
     .filter(Boolean)
     .join(' · '),
 )
@@ -52,57 +58,51 @@ const scopeLabel = computed(() =>
         </button>
       </div>
     </div>
-    <div v-if="classesOfSchool.length" class="scope-row">
-      <span id="class-label" class="scope-label">班级</span>
-      <div class="scope-options" role="group" aria-labelledby="class-label">
-        <button class="scope-button" :aria-pressed="store.scope.class_id === null" @click="setClass(null)">
-          公共题库 <span class="scope-count">{{ publicCount }}</span>
-        </button>
-        <button v-for="group in classesOfSchool" :key="group.id" class="scope-button"
-          :class="{ empty: !group.question_count }" :aria-pressed="store.scope.class_id === group.id" @click="setClass(group.id)">
-          {{ group.name }} <span class="scope-count">{{ group.question_count }}</span>
-        </button>
-      </div>
-    </div>
-    <div v-if="termOptions.length" class="scope-row">
-      <span id="term-label" class="scope-label">学期</span>
-      <div class="scope-options" role="group" aria-labelledby="term-label">
-        <label
-          v-for="term in termOptions"
-          :key="term.name"
-          class="pick"
-          :class="{ empty: !term.question_count }"
-        >
-          <input
-            type="checkbox"
-            :checked="store.termFilter.includes(term.name)"
-            @change="toggleTermName(term.name)"
-          >
-          {{ term.name }} <span class="scope-count">{{ term.question_count }}</span>
-        </label>
-      </div>
-    </div>
-    <div class="scope-row">
-      <span id="subject-label" class="scope-label">科目</span>
-      <div class="scope-options" role="group" aria-labelledby="subject-label">
+    <div v-if="yearsOfScope.length" class="scope-row">
+      <span id="year-label" class="scope-label">学年</span>
+      <div class="scope-options" role="group" aria-labelledby="year-label">
         <button
-          v-for="subject in subjectsOfScope"
-          :key="subject.id"
+          v-for="year in yearsOfScope"
+          :key="year.id"
           class="scope-button"
-          :class="{ empty: !subject.question_count }"
-          :aria-pressed="store.scope.subject_id === subject.id"
-          @click="setSubject(subject.id)"
-        >
-          {{ subject.name }} <span class="scope-count">{{ subject.question_count }}</span>
-        </button>
-        <span v-if="!subjectsOfScope.length" class="scope-note">{{ store.termFilter.length ? '所选学期下暂无科目' : '当前题库暂无科目' }}</span>
+          :class="{ empty: !year.question_count }"
+          :aria-pressed="store.scope.year_id === year.id"
+          @click="setYear(year.id)"
+        >{{ year.name }} <span class="scope-count">{{ year.question_count }}</span></button>
       </div>
     </div>
-    <div v-if="phasesOfTerm.length" class="scope-row secondary-scope">
-      <span id="phase-label" class="scope-label">{{ currentTerm ? `考试范围 · ${currentTerm.name}` : '考试范围' }}</span>
+    <div v-if="coursesOfScope.length" class="scope-row">
+      <span id="course-label" class="scope-label">课程</span>
+      <div class="scope-options" role="group" aria-labelledby="course-label">
+        <button
+          v-for="course in coursesOfScope"
+          :key="course.id"
+          class="scope-button"
+          :class="{ empty: !course.question_count }"
+          :aria-pressed="store.scope.course_id === course.id"
+          @click="setCourse(course.id)"
+        >{{ course.name }} <span class="scope-count">{{ course.question_count }}</span></button>
+        <span v-if="!coursesOfScope.length" class="scope-note">当前学年下暂无课程</span>
+      </div>
+    </div>
+    <div v-if="branchesOfScope.length" class="scope-row">
+      <span id="branch-label" class="scope-label">公共题库 / 班级</span>
+      <div class="scope-options" role="group" aria-labelledby="branch-label">
+        <button
+          v-for="branch in branchesOfScope"
+          :key="branch.id"
+          class="scope-button"
+          :class="{ empty: !branch.question_count }"
+          :aria-pressed="store.scope.branch_id === branch.id"
+          @click="setBranch(branch.id)"
+        >{{ branchLabel(branch) }} <span class="scope-count">{{ branch.question_count }}</span></button>
+      </div>
+    </div>
+    <div v-if="phasesOfScope.length" class="scope-row secondary-scope">
+      <span id="phase-label" class="scope-label">{{ currentBranch ? `考试范围 · ${branchLabel(currentBranch)}` : '考试范围' }}</span>
       <div class="scope-options phase-options" role="group" aria-labelledby="phase-label">
         <button
-          v-for="phase in phasesOfTerm"
+          v-for="phase in phasesOfScope"
           :key="phase.id"
           class="scope-button"
           :aria-pressed="store.scope.phase_id === phase.id"
@@ -110,7 +110,7 @@ const scopeLabel = computed(() =>
         >{{ phase.name }} <span class="scope-count">{{ phase.question_count }}</span></button>
       </div>
     </div>
-    <p v-if="!currentPhase" class="scope-note">先在「管理」里建好学校、科目、学期和阶段。</p>
+    <p v-if="!currentPhase" class="scope-note">先在「管理」里建好学校、学年、课程、公共题库或班级，再添加阶段。</p>
     </div>
   </section>
 </template>

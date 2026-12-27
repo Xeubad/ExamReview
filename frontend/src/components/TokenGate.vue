@@ -40,7 +40,7 @@ function switchMode(next) {
     <section class="gate-form-wrap">
       <p class="gate-kicker">复习 / 查找</p>
       <h1>{{ mode === 'login' ? '进入你的题库' : '注册一个账号' }}</h1>
-      <p class="gate-description">按科目复习，输入关键词查找题目和答案。每个人有自己的学习进度。</p>
+      <p class="gate-description">按课程复习，输入关键词查找题目和答案。每个人有自己的学习进度。</p>
       <form @submit.prevent="submit">
         <label for="account-name">名字</label>
         <input id="account-name" v-model="name" type="text" placeholder="你的名字" autocomplete="username" required :disabled="busy" />

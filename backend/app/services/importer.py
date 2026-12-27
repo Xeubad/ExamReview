@@ -24,7 +24,7 @@ import zipfile
 
 from openpyxl import load_workbook
 
-from ..db import ensure_subject, transaction
+from ..db import transaction
 from .questions import CHOICE_TYPES, QuestionError, check_scope, insert_question, normalize_question
 
 MAX_IMPORT_ROWS = 20000
@@ -319,8 +319,9 @@ def coerce_row(mapping: dict) -> dict:
     )
     hints = {}
     for key, aliases in (
-        ("subject", ("subject", "subject_name", "科目")),
-        ("term", ("term", "term_name", "学期")),
+        ("year", ("year", "year_name", "学年", "term", "term_name", "学期")),
+        ("course", ("course", "course_name", "课程", "subject", "subject_name", "科目")),
+        ("class", ("class", "class_name", "班级")),
         ("phase", ("phase", "phase_name", "阶段", "考试范围")),
     ):
         value = _first(mapping, *aliases)
@@ -409,8 +410,9 @@ def parse_xlsx(raw: bytes) -> list[dict]:
             "type": ("type", "题型"),
             "options": ("options", "选项"),
             "answer_ids": ("answer_ids", "答案ID", "answerOptionIds"),
-            "subject": ("subject", "subject_name", "科目"),
-            "term": ("term", "term_name", "学期"),
+            "year": ("year", "year_name", "学年", "term", "term_name", "学期"),
+            "course": ("course", "course_name", "课程", "subject", "subject_name", "科目"),
+            "class": ("class", "class_name", "班级"),
             "phase": ("phase", "phase_name", "阶段", "考试范围"),
         }
         index = {}
@@ -436,12 +438,12 @@ def parse_xlsx(raw: bytes) -> list[dict]:
 
 
 def import_rows(
-    conn: sqlite3.Connection, rows: list[dict], subject_id: int, term_id: int, phase_id: int
+    conn: sqlite3.Connection, rows: list[dict], branch_id: int, year_id: int, phase_id: int
 ) -> tuple[int, int, list[dict]]:
     """返回 (imported, skipped, skipped_items)。同范围重复题干跳过，不报错；非法题目整批失败。"""
     if len(rows) > MAX_IMPORT_ROWS:
         raise ValueError(f"单次导入不能超过 {MAX_IMPORT_ROWS} 条")
-    check_scope(conn, subject_id, term_id, phase_id)
+    check_scope(conn, branch_id, year_id, phase_id)
     normalized = []
     for row in rows:
         normalized.append(row if "stem_hash" in row else coerce_row(row))
@@ -449,7 +451,7 @@ def import_rows(
     skipped_items: list[dict] = []
     with transaction(conn):
         for index, row in enumerate(normalized, 1):
-            qid = insert_question(conn, row, subject_id, term_id, phase_id)
+            qid = insert_question(conn, row, branch_id, year_id, phase_id)
             if qid is None:
                 skipped += 1
                 skipped_items.append(
@@ -464,29 +466,84 @@ def import_rows(
     return imported, skipped, skipped_items
 
 
-def _ensure_node(conn: sqlite3.Connection, table: str, parent_column: str, parent_id: int, name: str) -> tuple[int, bool]:
+def _next_sort(conn: sqlite3.Connection, table: str, parent_column: str, parent_id: int) -> int:
+    return conn.execute(
+        f"SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table} WHERE {parent_column} = ?",
+        (parent_id,),
+    ).fetchone()[0]
+
+
+def _ensure_year(conn: sqlite3.Connection, school_id: int, name: str) -> tuple[int, bool]:
     row = conn.execute(
-        f"SELECT id FROM {table} WHERE {parent_column} = ? AND name = ?", (parent_id, name)
+        "SELECT id FROM years WHERE school_id = ? AND name = ?", (school_id, name)
     ).fetchone()
     if row:
         return row[0], False
     cur = conn.execute(
-        f"INSERT INTO {table}({parent_column}, name) VALUES (?, ?)"
-        f" ON CONFLICT({parent_column}, name) DO NOTHING",
-        (parent_id, name),
+        "INSERT INTO years(school_id, name, sort_order) VALUES (?, ?, ?)",
+        (school_id, name, _next_sort(conn, "years", "school_id", school_id)),
     )
-    if cur.rowcount:
-        return cur.lastrowid, True
+    return cur.lastrowid, True
+
+
+def _ensure_course(conn: sqlite3.Connection, year_id: int, name: str) -> tuple[int, bool]:
     row = conn.execute(
-        f"SELECT id FROM {table} WHERE {parent_column} = ? AND name = ?", (parent_id, name)
+        "SELECT id FROM courses WHERE year_id = ? AND name = ?", (year_id, name)
     ).fetchone()
-    return row[0], False
+    if row:
+        return row[0], False
+    cur = conn.execute(
+        "INSERT INTO courses(year_id, name, sort_order) VALUES (?, ?, ?)",
+        (year_id, name, _next_sort(conn, "courses", "year_id", year_id)),
+    )
+    return cur.lastrowid, True
+
+
+def _ensure_branch(
+    conn: sqlite3.Connection, course_id: int, class_id: int | None
+) -> tuple[int, bool]:
+    row = conn.execute(
+        "SELECT id FROM branches WHERE course_id = ? AND class_id IS ?",
+        (course_id, class_id),
+    ).fetchone()
+    if row:
+        return row[0], False
+    cur = conn.execute(
+        "INSERT INTO branches(course_id, class_id, sort_order) VALUES (?, ?, ?)",
+        (course_id, class_id, _next_sort(conn, "branches", "course_id", course_id)),
+    )
+    return cur.lastrowid, True
+
+
+def _ensure_phase(conn: sqlite3.Connection, branch_id: int, name: str) -> tuple[int, bool]:
+    row = conn.execute(
+        "SELECT id FROM phases WHERE branch_id = ? AND name = ?", (branch_id, name)
+    ).fetchone()
+    if row:
+        return row[0], False
+    cur = conn.execute(
+        "INSERT INTO phases(branch_id, name, sort_order) VALUES (?, ?, ?)",
+        (branch_id, name, _next_sort(conn, "phases", "branch_id", branch_id)),
+    )
+    return cur.lastrowid, True
+
+
+def _ensure_class(conn: sqlite3.Connection, school_id: int, name: str) -> tuple[int, bool]:
+    row = conn.execute(
+        "SELECT id FROM classes WHERE school_id = ? AND name = ?", (school_id, name)
+    ).fetchone()
+    if row:
+        return row[0], False
+    cur = conn.execute(
+        "INSERT INTO classes(school_id, name) VALUES (?, ?)", (school_id, name)
+    )
+    return cur.lastrowid, True
 
 
 def import_rows_school(
     conn: sqlite3.Connection, rows: list[dict], school_id: int, *, class_id: int | None = None
 ) -> tuple[int, int, list[dict], int]:
-    """按学校导入：每道题用自带的科目/学期/范围，缺失的分类自动新建。
+    """按学校导入：每道题用自带的学年/课程/班级/阶段，缺失的分类自动新建。
 
     返回 (imported, skipped, skipped_items, created_nodes)。
     """
@@ -498,15 +555,15 @@ def import_rows_school(
     for index, row in enumerate(rows, 1):
         item = row if "stem_hash" in row else coerce_row(row)
         hint = item.get("_scope_hint") or {}
-        missing = [key for key in ("subject", "term", "phase") if not hint.get(key)]
+        missing = [key for key in ("year", "course", "phase") if not hint.get(key)]
         if missing:
             raise ValueError(
-                f"第 {index} 条题目缺少 {' / '.join(missing)}，按学校导入需要每道题都带分类"
+                f"第 {index} 条题目缺少 {' / '.join(missing)}，按学校导入需要每道题都带学年、课程和阶段"
             )
-        normalized.append((item, (hint["subject"], hint["term"], hint["phase"])))
+        normalized.append((item, (hint["year"], hint["course"], hint.get("class"), hint["phase"])))
     imported = skipped = created = 0
     skipped_items: list[dict] = []
-    scopes: dict[tuple[str, str, str], tuple[int, int, int]] = {}
+    scopes: dict[tuple[str, str, int | None, str], tuple[int, int, int]] = {}
     with transaction(conn, immediate=True):
         if class_id is not None and not conn.execute(
             "SELECT 1 FROM classes WHERE school_id=? AND id=?", (school_id, class_id)
@@ -514,13 +571,21 @@ def import_rows_school(
             raise ValueError("该学校下不存在此班级")
         for index, (row, key) in enumerate(normalized, 1):
             if key not in scopes:
-                subject_id, made_subject = ensure_subject(conn, school_id, key[0], class_id)
-                term_id, made_term = _ensure_node(conn, "terms", "subject_id", subject_id, key[1])
-                phase_id, made_phase = _ensure_node(conn, "phases", "term_id", term_id, key[2])
-                scopes[key] = (subject_id, term_id, phase_id)
-                created += made_subject + made_term + made_phase
-            subject_id, term_id, phase_id = scopes[key]
-            qid = insert_question(conn, row, subject_id, term_id, phase_id)
+                year_name, course_name, class_name, phase_name = key
+                year_id, made_year = _ensure_year(conn, school_id, year_name)
+                course_id, made_course = _ensure_course(conn, year_id, course_name)
+                if class_name:
+                    target_class_id, made_class = _ensure_class(conn, school_id, class_name)
+                else:
+                    target_class_id, made_class = class_id, False
+                branch_id, made_branch = _ensure_branch(conn, course_id, target_class_id)
+                phase_id, made_phase = _ensure_phase(conn, branch_id, phase_name)
+                scopes[key] = (branch_id, year_id, phase_id)
+                created += (
+                    made_year + made_course + made_class + made_branch + made_phase
+                )
+            branch_id, year_id, phase_id = scopes[key]
+            qid = insert_question(conn, row, branch_id, year_id, phase_id)
             if qid is None:
                 skipped += 1
                 skipped_items.append(

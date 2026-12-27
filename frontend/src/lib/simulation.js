@@ -66,7 +66,7 @@ export function restoreDraft(raw) {
   try {
     const draft = JSON.parse(raw)
     if (!draft || !Array.isArray(draft.questions) || !draft.questions.length || draft.questions.length > 200) return null
-    if (!draft.scope || !['subject_id', 'term_id', 'phase_id'].every((key) => Number.isInteger(draft.scope[key]) && draft.scope[key] > 0)) return null
+    if (!draft.scope || !['branch_id', 'year_id', 'phase_id'].every((key) => Number.isInteger(draft.scope[key]) && draft.scope[key] > 0)) return null
     if (!Number.isFinite(draft.startedAt) || !Number.isFinite(draft.deadline) || draft.deadline <= draft.startedAt) return null
     if (!Number.isFinite(draft.minutes) || draft.minutes < 1 || draft.minutes > 180 || typeof draft.submissionId !== 'string') return null
     if (draft.questions.some((q) => !q || !Number.isInteger(q.id) || !SIMULATION_TYPES.includes(q.type) || !Array.isArray(q.options) || typeof q.revision !== 'string' || !q.revision)) return null
