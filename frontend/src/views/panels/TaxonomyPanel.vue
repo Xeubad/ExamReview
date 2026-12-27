@@ -383,6 +383,32 @@ function menuRemove() {
   if (item) remove({ ...item.node, kind: item.kind }, item.label)
 }
 
+async function clearPhaseQuestions(item) {
+  if (busy.value || item.kind !== 'phases') return
+  const count = item.node.question_count || 0
+  if (!count) {
+    notify(`${item.label} 下没有题目`)
+    return
+  }
+  if (!window.confirm(`清空「${item.label}」的全部 ${count} 道题目和练习进度？历史模拟快照仍保留题目文本。此操作不可恢复，请先导出备份。`)) return
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await api.clearQuestions(item.clearScope)
+    await loadTaxonomy()
+    notify(`已清空「${item.label}」的 ${result.deleted_questions} 道题目`)
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    busy.value = false
+  }
+}
+
+function menuClearQuestions() {
+  const item = takeMenu()
+  if (item) clearPhaseQuestions(item)
+}
+
 function openClassModal(school) {
   closeMenu()
   resetForms()
@@ -450,7 +476,8 @@ onBeforeUnmount(() => {
       <p class="search-help">
         层级：学校 → 学年 → 课程 → 公共题库/班级 → 阶段。每层都可以改名、删除和上下移动；
         课程、公共题库/班级和阶段还可以移动到同校的其他上级，题目与学习记录会随分类一起移动。
-        删除分类会移除其下全部题目，历史模拟快照仍保留题目文本。
+        删除分类会移除其下全部题目，历史模拟快照仍保留题目文本；阶段菜单的「清理题库」只清空该阶段题目，
+        保留阶段分类。
       </p>
 
       <div v-if="!schoolNodes.length" class="empty-state">
@@ -687,7 +714,7 @@ onBeforeUnmount(() => {
                                 aria-haspopup="menu"
                                 :aria-expanded="isMenuOpen('phases', phase.id)"
                                 :aria-label="`更多操作：${phase.name}`"
-                                @click.stop="openNodeMenu({ kind: 'phases', node: phase, label: phase.name, parentId: branch.id, index: phaseIndex, total: branch.phases.length, canMove: targetsFor('phases', branch.id, school).length > 0, canUp: phaseIndex > 0, canDown: phaseIndex < branch.phases.length - 1 }, $event)"
+                                @click.stop="openNodeMenu({ kind: 'phases', node: phase, label: phase.name, parentId: branch.id, index: phaseIndex, total: branch.phases.length, canMove: targetsFor('phases', branch.id, school).length > 0, canUp: phaseIndex > 0, canDown: phaseIndex < branch.phases.length - 1, clearScope: { branch_id: branch.id, year_id: year.id, phase_id: phase.id } }, $event)"
                               >···</button>
                             </div>
                           </div>
@@ -729,6 +756,7 @@ onBeforeUnmount(() => {
         <button type="button" class="tax-menu-item" role="menuitem" :disabled="busy || !menu.canUp" @click="menuOrder('up')">上移</button>
         <button type="button" class="tax-menu-item" role="menuitem" :disabled="busy || !menu.canDown" @click="menuOrder('down')">下移</button>
         <div class="tax-menu-sep" role="separator"></div>
+        <button v-if="menu.kind === 'phases'" type="button" class="tax-menu-item" role="menuitem" :disabled="busy || !menu.node.question_count" @click="menuClearQuestions">清理题库</button>
         <button type="button" class="tax-menu-item danger" role="menuitem" :disabled="busy" @click="menuRemove">删除</button>
       </div>
     </Teleport>
