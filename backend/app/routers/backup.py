@@ -22,6 +22,7 @@ from ..config import UPLOAD_MAX_MB
 from ..db import DEFAULT_SCHOOL_NAME, connect, get_db, transaction
 from ..services.backup_store import create_snapshot
 from ..services.importer import stem_hash
+from ..services.question_media import _path, read_media, store_media, validate_media_content
 from ..services.questions import normalize_question
 
 router = APIRouter(prefix="/api", tags=["backup"], dependencies=[Depends(require_user)])
@@ -41,7 +42,10 @@ BASE_COLUMNS = {
 OPTIONAL_TABLES = {"schools", "classes"}
 OPTIONAL_COLUMNS = {
     "subjects": (("school_id", None), ("class_id", None)),
-    "questions": (("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""), ("revision", None)),
+    "questions": (
+        ("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""),
+        ("revision", None), ("images", "[]"), ("tables", "[]"),
+    ),
 }
 # 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
 DELETE_ORDER = ("questions", "phases", "terms", "subjects", "classes", "schools")
@@ -58,10 +62,48 @@ def backup():
             destination = sqlite3.connect(path)
             try:
                 source.backup(destination)
+                # Media bytes are stored on disk, so embed the referenced files in
+                # the portable snapshot as well. Old restore code ignores this table.
+                destination.execute(
+                    "CREATE TABLE media_assets (id TEXT PRIMARY KEY,"
+                    " content BLOB NOT NULL, content_type TEXT NOT NULL)"
+                )
+                question_columns = {
+                    row[1] for row in destination.execute('PRAGMA table_info("questions")')
+                }
+                references = set()
+                if "images" in question_columns:
+                    for (raw_images,) in destination.execute(
+                        'SELECT images FROM "questions" WHERE images IS NOT NULL AND images != ""'
+                    ):
+                        try:
+                            images = json.loads(raw_images)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("题库中存在无效的图片引用") from exc
+                        if not isinstance(images, list):
+                            raise ValueError("题库中存在无效的图片引用")
+                        for item in images:
+                            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                                raise ValueError("题库中存在无效的图片引用")
+                            references.add(item["id"])
+                for media_id in sorted(references):
+                    try:
+                        content, content_type = read_media(media_id)
+                        validate_media_content(media_id, content, content_type)
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"题库引用的图片文件缺失或损坏：{media_id}") from exc
+                    destination.execute(
+                        "INSERT INTO media_assets (id, content, content_type) VALUES (?, ?, ?)",
+                        (media_id, content, content_type),
+                    )
+                destination.commit()
             finally:
                 destination.close()
         finally:
             source.close()
+    except ValueError as exc:
+        os.unlink(path)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
         os.unlink(path)
         raise
@@ -108,7 +150,32 @@ def _read_backup(source: sqlite3.Connection) -> tuple[dict, dict]:
     return columns, data
 
 
-def _validate(columns: dict, data: dict) -> None:
+def _read_backup_media(source: sqlite3.Connection) -> dict[str, tuple[bytes, str]]:
+    """Read and verify media embedded in a newer backup snapshot."""
+    table = source.execute(
+        "SELECT type FROM sqlite_master WHERE name = 'media_assets'"
+    ).fetchone()
+    if not table:
+        return {}
+    if table[0] != "table":
+        raise ValueError("备份媒体表结构不兼容")
+    columns = {row[1] for row in source.execute('PRAGMA table_info("media_assets")')}
+    if not {"id", "content", "content_type"}.issubset(columns):
+        raise ValueError("备份媒体表结构不兼容")
+    assets: dict[str, tuple[bytes, str]] = {}
+    for media_id, content, content_type in source.execute(
+        'SELECT id, content, content_type FROM "media_assets"'
+    ):
+        if not isinstance(content, (bytes, bytearray)):
+            raise ValueError("备份中的图片内容无效")
+        detected = validate_media_content(media_id, bytes(content), content_type)
+        if media_id in assets:
+            raise ValueError("备份中存在重复的图片")
+        assets[media_id] = (bytes(content), detected)
+    return assets
+
+
+def _validate(columns: dict, data: dict, media_assets: dict[str, tuple[bytes, str]] | None = None) -> None:
     school_ids = {r[0] for r in data["schools"]}
     if not school_ids:
         data["schools"] = [(1, DEFAULT_SCHOOL_NAME)]
@@ -143,13 +210,40 @@ def _validate(columns: dict, data: dict) -> None:
                 or row[6] != stem_hash(row[4])):
             raise ValueError("备份中的题目或分类不完整")
     # 旧备份没有版本标识，为每道题生成独立标识；新备份保留以便草稿匹配。
-    data["questions"] = [row[:-1] + (row[-1] or uuid.uuid4().hex,) for row in data["questions"]]
+    revision_index = columns["questions"].index("revision")
+    data["questions"] = [
+        row[:revision_index]
+        + (row[revision_index] or uuid.uuid4().hex,)
+        + row[revision_index + 1:]
+        for row in data["questions"]
+    ]
+    validated_questions = []
+    images_index = columns["questions"].index("images")
+    tables_index = columns["questions"].index("tables")
     for row in data["questions"]:
         question = dict(zip(columns["questions"], row))
-        normalize_question(stem=question["stem"], answer=question["answer"], type=question["type"],
-                           explanation=question["explanation"],
-                           options=json.loads(question["options"]) if question["options"] is not None else None,
-                           answer_ids=json.loads(question["answer_ids"]) if question["answer_ids"] is not None else None)
+        raw_images = question.get("images")
+        raw_tables = question.get("tables")
+        images = json.loads(raw_images) if raw_images is not None else None
+        tables = json.loads(raw_tables) if raw_tables is not None else None
+        normalized = normalize_question(
+            stem=question["stem"], answer=question["answer"], type=question["type"],
+            explanation=question["explanation"],
+            options=json.loads(question["options"]) if question["options"] is not None else None,
+            answer_ids=json.loads(question["answer_ids"]) if question["answer_ids"] is not None else None,
+            images=images, tables=tables,
+        )
+        for image in normalized["images"]:
+            if media_assets is None or image["id"] not in media_assets:
+                raise ValueError("备份缺少题目图片附件")
+        validated_questions.append(
+            row[:images_index]
+            + (json.dumps(normalized["images"], ensure_ascii=False),)
+            + row[images_index + 1:tables_index]
+            + (json.dumps(normalized["tables"], ensure_ascii=False),)
+            + row[tables_index + 1:]
+        )
+    data["questions"] = validated_questions
 
 
 @router.post("/restore", dependencies=[Depends(require_admin)])
@@ -170,9 +264,15 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
             if source.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("数据库完整性检查失败")
             columns, data = _read_backup(source)
+            media_assets = _read_backup_media(source)
         finally:
             source.close()
-        _validate(columns, data)
+        _validate(columns, data, media_assets)
+        written_media: list[str] = []
+        for media_id, (content, _) in media_assets.items():
+            if not _path(media_id).exists():
+                store_media(content, media_id)
+                written_media.append(media_id)
         # 恢复会删除备份里没有的题目，先保留一份当前数据库的一致快照。
         snapshot = create_snapshot("restore")
         try:
@@ -192,7 +292,13 @@ async def restore(file: UploadFile = File(...), conn=Depends(get_db)):
             "snapshot": snapshot.name if snapshot else None,
         }
     except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        for media_id in locals().get("written_media", []):
+            _path(media_id).unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="备份无效或不兼容") from exc
+    except Exception:
+        for media_id in locals().get("written_media", []):
+            _path(media_id).unlink(missing_ok=True)
+        raise
     finally:
         os.unlink(path)
 

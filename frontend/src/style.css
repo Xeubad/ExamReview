@@ -334,6 +334,7 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
 .user-name { font-size: 13px; color: var(--muted); max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .type-chip { display: inline-block; padding: 1px 7px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font: 12px var(--mono); letter-spacing: .04em; }
+.pending-chip { display: inline-block; padding: 1px 7px; border-radius: 4px; background: #fff1d6; color: #8a5a0a; font: 12px var(--mono); white-space: nowrap; }
 
 .search-form select { min-width: 110px; }
 .quiz-runner { display: flex; flex-direction: column; gap: 14px; }
@@ -492,6 +493,53 @@ button:hover:not(:disabled) { border-color: var(--accent); }
 .score-grid > div > strong { color: var(--accent); font: 700 23px var(--mono); }
 .score-grid > div > span { font-size: 13px; color: var(--muted); }
 .option-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.option-body { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 0; }
+.option-images { display: flex; flex-wrap: wrap; gap: 6px; }
+.option-images .question-image { max-width: min(100%, 360px); }
+.option-images .question-image img { max-height: 220px; width: auto; }
+.media-attachments { display: grid; gap: 10px; margin-top: 12px; }
+.media-image-list { display: grid; gap: 8px; }
+.question-image { display: block; max-width: 100%; }
+.question-image img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.media-loading, .media-error {
+  display: block;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.media-error { color: #9c2d24; border-color: #dfa89e; background: #fff4f1; }
+.table-attachment { max-width: 100%; }
+.table-scroll { max-width: 100%; overflow-x: auto; }
+.table-attachment table { width: max-content; min-width: min(100%, 420px); border-collapse: collapse; font-size: 14px; }
+.table-attachment th, .table-attachment td {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.table-attachment th { background: var(--accent-soft); font-weight: 600; }
+.table-fallback {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  font: 13px/1.6 var(--mono);
+  white-space: pre-wrap;
+}
 .option-editor { flex-direction: column; align-items: stretch; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
 .option-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .option-row > input[type='text'] { min-width: 0; width: 100%; }
@@ -814,3 +862,28 @@ select {
   .study-actions button { min-height: 44px; font-size: 15px; }
   .deck-done { padding: 14px 12px; gap: 10px; }
 }
+
+/* Word 导入预览与附件编辑 */
+.docx-preview { display: flex; flex-direction: column; gap: 12px; }
+.docx-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.docx-filter-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.docx-filter-button { min-height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 13px; color: var(--muted); }
+.docx-filter-button span { margin-left: 2px; font: 12px var(--mono); }
+.docx-filter-button.active { border-color: #9bbba7; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.docx-filter-button:hover:not(:disabled) { border-color: #9bbba7; }
+.docx-rows { display: flex; flex-direction: column; gap: 12px; }
+.docx-row-card { gap: 8px; padding: 12px 14px; }
+.docx-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.docx-row-head label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.docx-expand-button { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+.docx-row-summary { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.docx-row-summary strong { color: var(--ink); font-weight: 600; }
+.docx-confirm-bar { position: sticky; bottom: 0; z-index: 6; margin-top: 0; padding: 10px 0; border-top: 1px solid var(--line); background: var(--surface); }
+.docx-warnings { margin: 0; padding: 8px 12px 8px 28px; border: 1px solid #d8c58a; border-radius: 6px; background: #fff9e8; color: #684612; font-size: 13px; }
+.docx-attachments { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.docx-attachments h4 { margin: 0; font-size: 14px; }
+.docx-attachment-item { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
+.docx-attachment-item textarea { width: 100%; min-height: 96px; font: 13px/1.6 var(--mono); }
+.docx-attachment-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.docx-attachment-fields label, .docx-attachment-item > label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.docx-attachment-item .question-image img { max-height: 260px; width: auto; }

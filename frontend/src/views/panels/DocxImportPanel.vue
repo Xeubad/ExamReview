@@ -1,0 +1,581 @@
+<script setup>
+import { computed, nextTick, ref, watch } from 'vue'
+
+import { api } from '../../api.js'
+import { CHOICE_TYPES, TYPE_LABELS } from '../../lib/quiz.js'
+import { parseTableMarkdown } from '../../lib/questionMedia.js'
+import {
+  buildDocxPayload,
+  docxRowValidationIssue,
+  duplicateActionsFromPreview,
+  imagePayload,
+  normalizeDocxRow,
+  optionsPayload,
+  tablesPayload,
+} from '../../lib/docxImport.js'
+import { loadTaxonomy, notify, scopeReady, store } from '../../store'
+import StagedImage from '../../components/StagedImage.vue'
+import Pagination from '../../components/Pagination.vue'
+
+const fileInput = ref(null)
+const previewing = ref(false)
+const confirming = ref(false)
+const error = ref('')
+const preview = ref(null)
+const previewScope = ref(null)
+const rows = ref([])
+const duplicateActions = ref([])
+const result = ref(null)
+const previewFilter = ref('all')
+const previewPage = ref(1)
+const expandedRows = ref({})
+const rowIssue = ref(null)
+const PAGE_SIZE = 10
+
+const TYPES = Object.keys(TYPE_LABELS)
+const LETTERS = 'ABCDEFGH'
+const PLACEMENTS = [
+  { value: 'stem', label: '题干' },
+  { value: 'option', label: '选项' },
+  { value: 'answer', label: '答案' },
+  { value: 'explanation', label: '解析' },
+]
+const TABLE_PLACEMENTS = PLACEMENTS.filter((item) => item.value !== 'option')
+const PLACEMENT_LABELS = Object.fromEntries(PLACEMENTS.map((item) => [item.value, item.label]))
+
+const duplicateMap = computed(() => new Map(duplicateActions.value.map((item) => [item.index, item])))
+const newRows = computed(() => rows.value.filter((row) => !duplicateMap.value.has(row.index)))
+const includedNewRows = computed(() => newRows.value.filter((row) => row.include))
+const activeDuplicateActions = computed(() => duplicateActions.value.filter((item) => item.action !== 'skip'))
+const filters = computed(() => [
+  { value: 'all', label: '全部', count: rows.value.length },
+  { value: 'new', label: '新题', count: newRows.value.length },
+  { value: 'duplicate', label: '重复题', count: rows.value.filter((row) => duplicateMap.value.has(row.index)).length },
+  { value: 'warnings', label: '含警告', count: rows.value.filter((row) => row.warnings?.length).length },
+  { value: 'excluded', label: '已排除', count: newRows.value.filter((row) => !row.include).length },
+])
+const filteredRows = computed(() => {
+  if (previewFilter.value === 'new') return newRows.value
+  if (previewFilter.value === 'duplicate') return rows.value.filter((row) => duplicateMap.value.has(row.index))
+  if (previewFilter.value === 'warnings') return rows.value.filter((row) => row.warnings?.length)
+  if (previewFilter.value === 'excluded') return newRows.value.filter((row) => !row.include)
+  return rows.value
+})
+const previewPageCount = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / PAGE_SIZE)))
+const previewOffset = computed(() => (previewPage.value - 1) * PAGE_SIZE)
+const pagedRows = computed(() => filteredRows.value.slice(previewOffset.value, previewOffset.value + PAGE_SIZE))
+const pageAllExpanded = computed(() => pagedRows.value.length > 0 && pagedRows.value.every((row) => expandedRows.value[row.index]))
+
+watch(previewPageCount, (count) => {
+  if (previewPage.value > count) previewPage.value = count
+})
+
+function setPreviewFilter(value) {
+  previewFilter.value = value
+  previewPage.value = 1
+}
+
+function changePreviewPage(delta) {
+  previewPage.value = Math.min(Math.max(1, previewPage.value + delta), previewPageCount.value)
+}
+
+function isExpanded(index) {
+  return Boolean(expandedRows.value[index])
+}
+
+function toggleExpanded(index) {
+  expandedRows.value = { ...expandedRows.value, [index]: !expandedRows.value[index] }
+}
+
+function toggleExpandPage() {
+  const target = !pageAllExpanded.value
+  const next = { ...expandedRows.value }
+  for (const row of pagedRows.value) next[row.index] = target
+  expandedRows.value = next
+}
+
+function rowSnippet(text, max = 96) {
+  const clean = (text || '').replace(/\s+/g, ' ').trim()
+  if (!clean) return '（空题干）'
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
+function duplicateFor(index) {
+  return duplicateMap.value.get(index)
+}
+
+function imageIdLabel(image, index) {
+  return `${image.id}-${index}`
+}
+
+function resetResult() {
+  result.value = null
+}
+
+function clearPreview() {
+  preview.value = null
+  previewScope.value = null
+  rows.value = []
+  duplicateActions.value = []
+  error.value = ''
+  previewFilter.value = 'all'
+  previewPage.value = 1
+  expandedRows.value = {}
+  rowIssue.value = null
+}
+
+function resetPreview() {
+  clearPreview()
+  resetResult()
+  if (fileInput.value) fileInput.value.value = ''
+}
+
+async function onFile(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  error.value = ''
+  rowIssue.value = null
+  resetResult()
+  if (!scopeReady.value) {
+    error.value = '请先选择完整的科目、学期和阶段范围'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+  if (!/\.docx$/i.test(file.name)) {
+    error.value = '仅支持 .docx 文件'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+  previewing.value = true
+  try {
+    const { subject_id, term_id, phase_id } = store.scope
+    const scope = { subject_id, term_id, phase_id }
+    const data = await api.previewDocx(file, { subject_id, term_id, phase_id })
+    previewFilter.value = 'all'
+    previewPage.value = 1
+    expandedRows.value = {}
+    preview.value = data
+    previewScope.value = scope
+    rows.value = (data.rows || []).map((row) => normalizeDocxRow(row, scope))
+    duplicateActions.value = duplicateActionsFromPreview(data.duplicates)
+  } catch (err) {
+    clearPreview()
+    error.value = err.message
+  } finally {
+    previewing.value = false
+    if (fileInput.value) fileInput.value.value = ''
+  }
+}
+
+function nextOptionId(row) {
+  const used = new Set(row.options.map((option) => option.id))
+  return [...LETTERS].find((letter) => !used.has(letter)) || ''
+}
+
+function changeType(row) {
+  clearRowIssue(row)
+  if (!CHOICE_TYPES.includes(row.type)) {
+    row.options = []
+    row.answer_ids = []
+    return
+  }
+  if (row.type === 'judgment' && !row.options.length) {
+    row.options = [
+      { id: 'A', text: '对' },
+      { id: 'B', text: '错' },
+    ]
+  } else if (!row.options.length) {
+    row.options = [
+      { id: 'A', text: '' },
+      { id: 'B', text: '' },
+    ]
+  }
+  const ids = new Set(row.options.map((option) => option.id))
+  row.answer_ids = row.answer_ids.filter((id) => ids.has(id))
+  if (row.type !== 'multiple' && row.answer_ids.length > 1) row.answer_ids = row.answer_ids.slice(0, 1)
+}
+
+function termsForSubject(subjectId) {
+  return (store.taxonomy.terms || []).filter((term) => term.subject_id === subjectId)
+}
+
+function phasesForTerm(termId) {
+  return (store.taxonomy.phases || []).filter((phase) => phase.term_id === termId)
+}
+
+function changeScopeSubject(row) {
+  clearRowIssue(row)
+  const term = termsForSubject(row.subject_id)[0]
+  row.term_id = term?.id ?? null
+  row.phase_id = term ? phasesForTerm(term.id)[0]?.id ?? null : null
+}
+
+function changeScopeTerm(row) {
+  clearRowIssue(row)
+  row.phase_id = phasesForTerm(row.term_id)[0]?.id ?? null
+}
+
+function rowScopeValid(row) {
+  const subject = (store.taxonomy.subjects || []).find((item) => item.id === row.subject_id)
+  const term = (store.taxonomy.terms || []).find((item) => item.id === row.term_id)
+  const phase = (store.taxonomy.phases || []).find((item) => item.id === row.phase_id)
+  return Boolean(subject && term && phase && term.subject_id === subject.id && phase.term_id === term.id)
+}
+
+function clearRowIssue(row) {
+  if (rowIssue.value?.index === row.index) {
+    rowIssue.value = null
+    error.value = ''
+  }
+}
+
+function showRowIssue(row, issue) {
+  previewFilter.value = 'all'
+  expandedRows.value = { ...expandedRows.value, [row.index]: true }
+  const label = `候选 #${row.index + 1}`
+  rowIssue.value = { index: row.index, message: `${label}：${issue}` }
+  error.value = `${label}（${rowSnippet(row.stem, 40)}）：${issue}`
+  const position = filteredRows.value.findIndex((item) => item.index === row.index)
+  if (position >= 0) previewPage.value = Math.floor(position / PAGE_SIZE) + 1
+  nextTick(() => {
+    document.querySelector(`[data-docx-row="${row.index}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  })
+}
+
+function addOption(row) {
+  if (row.options.length >= 8) return
+  const id = nextOptionId(row)
+  if (!id) return
+  row.options.push({ id, text: '' })
+  clearRowIssue(row)
+}
+
+function removeOption(row, id) {
+  row.options = row.options.filter((option) => option.id !== id)
+  row.answer_ids = row.answer_ids.filter((answerId) => answerId !== id)
+  clearRowIssue(row)
+}
+
+function toggleAnswer(row, id) {
+  if (row.type === 'multiple') {
+    const next = new Set(row.answer_ids)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    row.answer_ids = [...next].sort()
+  } else {
+    row.answer_ids = [id]
+  }
+  clearRowIssue(row)
+}
+
+function removeImage(row, index) {
+  row.images.splice(index, 1)
+}
+
+function removeTable(row, index) {
+  row.tables.splice(index, 1)
+}
+
+function addTable(row) {
+  row.tables.push({ markdown: '', placement: 'stem', confidence: 'review' })
+}
+
+function isChoice(row) {
+  return CHOICE_TYPES.includes(row.type)
+}
+
+function buildPayload() {
+  return buildDocxPayload(preview.value, includedNewRows.value, activeDuplicateActions.value, rows.value)
+}
+
+async function confirmImport() {
+  if (!preview.value || confirming.value) return
+  if (!includedNewRows.value.length && !activeDuplicateActions.value.length) {
+    error.value = '没有需要导入的题目或附件操作'
+    return
+  }
+  for (const row of includedNewRows.value) {
+    if (!rowScopeValid(row)) {
+      showRowIssue(row, '请选择有效的科目、学期和阶段范围')
+      return
+    }
+    const issue = docxRowValidationIssue(row)
+    if (issue) {
+      showRowIssue(row, issue)
+      return
+    }
+  }
+  error.value = ''
+  rowIssue.value = null
+  confirming.value = true
+  try {
+    const data = await api.confirmDocx(buildPayload())
+    result.value = data
+    notify(`Word 导入完成：导入 ${data.imported} 题，更新附件 ${data.updated} 题`)
+    clearPreview()
+    await loadTaxonomy()
+  } catch (err) {
+    const match = /^候选 #(\d+)[：:]\s*(.+)$/.exec(err.message || '')
+    const row = match ? rows.value.find((item) => item.index === Number(match[1]) - 1) : null
+    if (row) showRowIssue(row, match[2])
+    else error.value = err.message
+  } finally {
+    confirming.value = false
+  }
+}
+</script>
+
+<template>
+  <section class="panel docx-import">
+    <h2 class="panel-title">导入 Word 文档（含图片与表格）</h2>
+    <p class="search-help">
+      上传 .docx 到当前范围后先预览，可修改题干、答案、题型、选项、图片位置与表格，再确认导入。
+      重复题默认跳过；可保留原题并补充或替换附件，学习记录不受影响。
+    </p>
+    <p v-if="!scopeReady" class="message error">请先在上方选择完整的科目、学期和阶段范围。</p>
+    <div class="form-actions">
+      <input
+        ref="fileInput"
+        type="file"
+        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        :disabled="previewing || confirming || !scopeReady"
+        @change="onFile"
+      />
+    </div>
+    <p v-if="previewing" class="state-message">正在解析 Word 文档…</p>
+    <p v-if="error" class="message error" role="alert">{{ error }}</p>
+
+    <div v-if="result" class="message ok" role="status">
+      导入完成：导入 {{ result.imported }} 题，更新附件 {{ result.updated }} 题，跳过 {{ result.skipped }} 条。
+    </div>
+
+    <div v-if="preview" class="docx-preview">
+      <div class="message ok" role="status">
+        解析完成：{{ preview.rows.length }} 条候选，识别 {{ preview.image_count }} 张图片、{{ preview.table_count }} 个表格；
+        其中 {{ preview.duplicates.length }} 条匹配到现有题目。
+      </div>
+      <ul v-if="preview.warnings?.length" class="docx-warnings">
+        <li v-for="(warning, index) in preview.warnings" :key="index">{{ warning }}</li>
+      </ul>
+
+      <div class="docx-preview-toolbar">
+        <div class="docx-filter-tabs" role="group" aria-label="筛选候选题目">
+          <button
+            v-for="filter in filters"
+            :key="filter.value"
+            type="button"
+            class="docx-filter-button"
+            :class="{ active: previewFilter === filter.value }"
+            :aria-pressed="previewFilter === filter.value"
+            :disabled="confirming"
+            @click="setPreviewFilter(filter.value)"
+          >
+            {{ filter.label }} <span>{{ filter.count }}</span>
+          </button>
+        </div>
+        <button type="button" class="text-button" :disabled="!pagedRows.length || confirming" @click="toggleExpandPage">
+          {{ pageAllExpanded ? '收起本页' : '展开本页' }}
+        </button>
+      </div>
+      <p class="search-help">
+        每页显示 {{ PAGE_SIZE }} 条，当前第 {{ previewOffset + 1 }}–{{ Math.min(previewOffset + PAGE_SIZE, filteredRows.length) }} 条，共 {{ filteredRows.length }} 条。
+        折叠时只展示摘要，点击“展开”编辑题干、答案和附件；切换页码或筛选不会丢失修改。
+      </p>
+      <Pagination
+        :total="filteredRows.length"
+        :limit="PAGE_SIZE"
+        :offset="previewOffset"
+        :busy="confirming"
+        unit="条"
+        @change="changePreviewPage"
+      />
+      <p v-if="!filteredRows.length" class="state-message">当前筛选下没有候选题目。</p>
+
+      <div v-if="filteredRows.length" class="docx-rows">
+        <article v-for="row in pagedRows" :key="row.index" class="editor-card docx-row-card" :data-docx-row="row.index">
+          <header class="docx-row-head">
+            <button
+              type="button"
+              class="secondary-button docx-expand-button"
+              :aria-expanded="isExpanded(row.index)"
+              :disabled="confirming"
+              @click="toggleExpanded(row.index)"
+            >
+              {{ isExpanded(row.index) ? '收起' : '展开' }}
+            </button>
+            <strong>候选 #{{ row.index + 1 }}</strong>
+            <span class="type-chip">{{ TYPE_LABELS[row.type] }}</span>
+            <span v-if="row.images.length" class="state-badge">图 {{ row.images.length }}</span>
+            <span v-if="row.tables.length" class="state-badge">表 {{ row.tables.length }}</span>
+            <span v-if="row.warnings?.length && !duplicateFor(row.index)" class="state-badge wrong">警告 {{ row.warnings.length }}</span>
+            <span v-if="row.confidence && !duplicateFor(row.index)" class="state-badge">置信度：{{ row.confidence }}</span>
+            <template v-if="duplicateFor(row.index)">
+              <span class="state-badge wrong">匹配现有题 #{{ duplicateFor(row.index).question_id }}</span>
+              <label>处理方式
+                <select v-model="duplicateFor(row.index).action" :disabled="confirming">
+                  <option value="skip">跳过（保留原题）</option>
+                  <option value="attach">补充本次附件</option>
+                  <option value="replace">替换原题附件</option>
+                </select>
+              </label>
+            </template>
+            <label v-else>
+              <input v-model="row.include" type="checkbox" :disabled="confirming" />
+              导入此题
+            </label>
+          </header>
+
+          <p v-if="rowIssue?.index === row.index" class="message error docx-row-error" role="alert">{{ rowIssue.message }}</p>
+
+          <p v-if="duplicateFor(row.index)" class="docx-row-summary">
+            <strong>预览：</strong>{{ rowSnippet(row.stem) }}<br />
+            <strong>现有：</strong>{{ rowSnippet(duplicateFor(row.index).stem) }}
+          </p>
+          <p v-else class="docx-row-summary">{{ rowSnippet(row.stem) }}</p>
+
+          <template v-if="isExpanded(row.index)">
+            <template v-if="duplicateFor(row.index)">
+              <p class="search-help">预览题干：{{ row.stem }}</p>
+              <p class="search-help">现有题干：{{ duplicateFor(row.index).stem }}</p>
+              <p v-if="duplicateFor(row.index).action !== 'skip'" class="search-help">
+                保留原题内容、题干、答案与学习记录，只处理下方附件。补充会去重追加，替换会覆盖原题全部附件。
+              </p>
+            </template>
+
+            <template v-else-if="row.include">
+              <label class="field">
+                <span>题干</span>
+                <textarea v-model="row.stem" rows="3" maxlength="5000" :disabled="confirming" @input="clearRowIssue(row)" />
+              </label>
+              <div class="editor-row">
+                <label class="field">
+                  <span>题型</span>
+                  <select v-model="row.type" :disabled="confirming" @change="changeType(row)">
+                    <option v-for="type in TYPES" :key="type" :value="type">{{ TYPE_LABELS[type] }}</option>
+                  </select>
+                </label>
+                <label v-if="row.role_guess" class="field">
+                  <span>Word 识别位置：{{ PLACEMENT_LABELS[row.role_guess] || row.role_guess }}</span>
+                </label>
+              </div>
+              <div class="editor-row">
+                <label class="field">
+                  <span>科目</span>
+                  <select v-model.number="row.subject_id" :disabled="confirming" @change="changeScopeSubject(row)">
+                    <option v-for="subject in store.taxonomy.subjects" :key="subject.id" :value="subject.id">{{ subject.name }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>学期</span>
+                  <select v-model.number="row.term_id" :disabled="confirming" @change="changeScopeTerm(row)">
+                    <option v-for="term in termsForSubject(row.subject_id)" :key="term.id" :value="term.id">{{ term.name }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>阶段</span>
+                  <select v-model.number="row.phase_id" :disabled="confirming" @change="clearRowIssue(row)">
+                    <option v-for="phase in phasesForTerm(row.term_id)" :key="phase.id" :value="phase.id">{{ phase.name }}</option>
+                  </select>
+                </label>
+              </div>
+
+              <template v-if="isChoice(row)">
+                <fieldset class="option-editor">
+                  <legend>选项与正确答案</legend>
+                  <div v-for="option in row.options" :key="option.id" class="option-row">
+                    <label class="pick bare">
+                      <input
+                        :type="row.type === 'multiple' ? 'checkbox' : 'radio'"
+                        :name="`docx-answer-${row.index}`"
+                        :checked="row.answer_ids.includes(option.id)"
+                        :disabled="confirming"
+                        @change="toggleAnswer(row, option.id)"
+                      />
+                      <span class="option-id">{{ option.id }}</span>
+                    </label>
+                    <input v-model="option.text" type="text" maxlength="500" :disabled="confirming" @input="clearRowIssue(row)" />
+                    <button type="button" class="text-button" :disabled="confirming || row.options.length <= 2" @click="removeOption(row, option.id)">删除</button>
+                  </div>
+                  <button type="button" class="secondary-button" :disabled="confirming || row.options.length >= 8" @click="addOption(row)">添加选项</button>
+                </fieldset>
+              </template>
+              <label v-else class="field">
+                <span>答案</span>
+                <textarea v-model="row.answer" rows="3" maxlength="5000" :disabled="confirming" />
+              </label>
+              <label class="field">
+                <span>解析</span>
+                <textarea v-model="row.explanation" rows="2" maxlength="5000" :disabled="confirming" />
+              </label>
+            </template>
+            <p v-else class="search-help">已勾选排除此题；如需修改，请先勾选“导入此题”。</p>
+
+            <ul v-if="row.warnings?.length && !duplicateFor(row.index)" class="docx-warnings">
+              <li v-for="(warning, index) in row.warnings" :key="index">{{ warning }}</li>
+            </ul>
+
+            <template v-if="!duplicateFor(row.index) || duplicateFor(row.index).action !== 'skip'">
+              <section v-if="row.images.length" class="docx-attachments">
+                <h4>图片（{{ row.images.length }}）</h4>
+                <div v-for="(image, imageIndex) in row.images" :key="imageIdLabel(image, imageIndex)" class="docx-attachment-item">
+                  <StagedImage :stage-id="preview.stage_id" :asset-id="image.id" :alt="image.alt || '题目配图'" />
+                  <div class="docx-attachment-fields">
+                    <label>位置
+                      <select v-model="image.placement" :disabled="confirming">
+                        <option v-for="placement in PLACEMENTS" :key="placement.value" :value="placement.value">{{ placement.label }}</option>
+                      </select>
+                    </label>
+                    <label v-if="image.placement === 'option'">选项
+                      <input v-model="image.option_id" type="text" maxlength="4" placeholder="如 A" :disabled="confirming" />
+                    </label>
+                    <label>说明
+                      <input v-model="image.alt" type="text" maxlength="300" :disabled="confirming" />
+                    </label>
+                    <button type="button" class="text-button" :disabled="confirming" @click="removeImage(row, imageIndex)">移除图片</button>
+                  </div>
+                  <p v-if="image.rotation || image.crop" class="search-help">
+                    <template v-if="image.rotation">旋转 {{ image.rotation }}°</template>
+                    <template v-if="image.crop"> 已按 Word 裁剪区域处理</template>
+                  </p>
+                </div>
+              </section>
+
+              <section v-if="row.tables.length" class="docx-attachments">
+                <h4>表格（{{ row.tables.length }}）</h4>
+                <div v-for="(table, tableIndex) in row.tables" :key="tableIndex" class="docx-attachment-item">
+                  <label>位置
+                    <select v-model="table.placement" :disabled="confirming">
+                      <option v-for="placement in TABLE_PLACEMENTS" :key="placement.value" :value="placement.value">{{ placement.label }}</option>
+                    </select>
+                  </label>
+                  <textarea v-model="table.markdown" rows="5" :disabled="confirming" placeholder="支持 Markdown 表格" />
+                  <div v-if="parseTableMarkdown(table.markdown).isTable" class="table-attachment">
+                    <div class="table-scroll" tabindex="0">
+                      <table>
+                        <thead><tr><th v-for="(cell, cellIndex) in parseTableMarkdown(table.markdown).headers" :key="cellIndex">{{ cell }}</th></tr></thead>
+                        <tbody>
+                          <tr v-for="(tableRow, rowIndex) in parseTableMarkdown(table.markdown).rows" :key="rowIndex">
+                            <td v-for="(cell, cellIndex) in tableRow" :key="cellIndex">{{ cell }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <button type="button" class="text-button" :disabled="confirming" @click="removeTable(row, tableIndex)">移除表格</button>
+                </div>
+                <button type="button" class="secondary-button" :disabled="confirming" @click="addTable(row)">添加表格</button>
+              </section>
+            </template>
+          </template>
+        </article>
+      </div>
+
+      <div class="form-actions docx-confirm-bar">
+        <button class="search-button" :disabled="confirming" @click="confirmImport">
+          {{ confirming ? '正在导入…' : `确认导入 ${includedNewRows.length} 题，处理 ${activeDuplicateActions.length} 个重复题附件操作` }}
+        </button>
+        <button class="secondary-button" :disabled="confirming" @click="resetPreview">取消</button>
+      </div>
+    </div>
+  </section>
+</template>

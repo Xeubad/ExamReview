@@ -5,7 +5,8 @@ import Pagination from './Pagination.vue'
 import QuestionEditor from './QuestionEditor.vue'
 import QuestionOptions from './QuestionOptions.vue'
 import { api } from '../api.js'
-import { TYPE_LABELS, shorten } from '../lib/quiz.js'
+import { CHOICE_TYPES, TYPE_LABELS, shorten } from '../lib/quiz.js'
+import { hasAnswerContent } from '../lib/questionMedia.js'
 import { subjectsOfSchool } from '../lib/scope.js'
 import { loadTaxonomy, notify, scopeReady, store } from '../store'
 
@@ -50,6 +51,10 @@ const types = [
   { value: '', label: '全部题型' },
   ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
 ]
+
+function isAnswerPending(question) {
+  return !CHOICE_TYPES.includes(question.type) && !hasAnswerContent(question)
+}
 
 let requestVersion = 0
 
@@ -302,6 +307,7 @@ defineExpose({ reload: load })
             />
           </label>
           <span class="type-chip">{{ TYPE_LABELS[question.type] }}</span>
+          <span v-if="isAnswerPending(question)" class="pending-chip">答案待补充</span>
           <span class="admin-stem">{{ shorten(question.stem, 60) }}</span>
         </div>
         <div class="admin-row-actions">

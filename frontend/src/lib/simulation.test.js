@@ -64,3 +64,34 @@ test('旧草稿缺少作答文本时不崩，也接受编程题以外的所有�
   const legacy = { ...draft, questions: [{ ...questions[0], type: 'code' }] }
   assert.equal(restoreDraft(JSON.stringify(legacy)), null)
 })
+
+test('考试草稿仅保留题干和选项媒体，答案与解析媒体不写入本地存储', () => {
+  const stemImage = { id: 'a'.repeat(64), placement: 'stem', alt: '题干图' }
+  const optionImage = { id: 'b'.repeat(64), placement: 'option', option_id: 'A' }
+  const answerImage = { id: 'c'.repeat(64), placement: 'answer' }
+  const explanationImage = { id: 'd'.repeat(64), placement: 'explanation' }
+  const question = {
+    ...questions[0],
+    id: 301,
+    answer: '标准答案',
+    explanation: '敏感解析',
+    answer_ids: ['A'],
+    images: [stemImage, optionImage, answerImage, explanationImage, { id: 'e'.repeat(64), placement: 'option', option_id: 'Z' }],
+    tables: [
+      { markdown: '| 表 |\n| --- |\n| 题干 |', placement: 'stem' },
+      { markdown: '| 表 |\n| --- |\n| 答案 |', placement: 'answer' },
+    ],
+  }
+  const draft = createDraft(scope, [question], 20, 1000, 'media')
+  const stored = JSON.parse(JSON.stringify(draft))
+  assert.equal('answer' in stored.questions[0], false)
+  assert.equal('explanation' in stored.questions[0], false)
+  assert.equal('answer_ids' in stored.questions[0], false)
+  assert.deepEqual(stored.questions[0].images.map((item) => item.id), [stemImage.id, optionImage.id])
+  assert.deepEqual(stored.questions[0].tables, [{ markdown: '| 表 |\n| --- |\n| 题干 |', placement: 'stem' }])
+  // 旧草稿若曾在本地包含答案媒体，恢复时也会被清除。
+  const raw = JSON.stringify({ ...draft, questions: [question] })
+  const restored = restoreDraft(raw)
+  assert.deepEqual(restored.questions[0].images.map((item) => item.id), [stemImage.id, optionImage.id])
+  assert.equal('answer' in restored.questions[0], false)
+})

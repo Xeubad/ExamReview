@@ -11,6 +11,7 @@ import TypePicker from '../components/TypePicker.vue'
 import { api, getToken } from '../api.js'
 import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { matchesFillAnswer, reviewPresentation } from '../lib/reviewAnswers.js'
+import { imagesAt, tablesAt } from '../lib/questionMedia.js'
 import { currentPhase, currentSubject, isAdmin, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -327,7 +328,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <span class="type-chip">{{ cardLabel }}</span>
           </div>
 
-          <QuestionText class="study-stem" :text="card.stem" />
+          <QuestionText class="study-stem" :text="card.stem" :images="imagesAt(card.images, 'stem')" :tables="tablesAt(card.tables, 'stem')" />
           <label v-if="!revealed && writtenCard" class="study-entry">
             <span>你的作答</span>
             <input
@@ -359,7 +360,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
           <div v-else-if="referenceOnly" class="study-answer">
             <strong>{{ presentation.kind === 'note' ? '教材出处' : '练习指引' }}</strong>
-            <QuestionText :text="card.answer" />
+            <QuestionText :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
           </div>
 
           <div v-else-if="revealed" class="study-answer">
@@ -385,15 +386,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                 </div>
                 <div class="study-reference">
                   <strong>参考答案</strong>
-                  <div v-if="presentation.kind === 'fill'" class="study-response-text">{{ card.answer }}</div>
-                  <QuestionText v-else :text="card.answer" />
+                  <QuestionText v-if="presentation.kind === 'fill'" class="study-response-text" :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
+                  <QuestionText v-else :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
                 </div>
               </div>
             </template>
-            <QuestionText v-else :text="card.answer" />
+            <QuestionText v-else :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
             <div v-if="presentation.explanation" class="study-explanation">
               <strong>解析</strong>
-              <QuestionText :text="presentation.explanation" />
+              <QuestionText :text="presentation.explanation" :images="imagesAt(card.images, 'explanation')" :tables="tablesAt(card.tables, 'explanation')" />
             </div>
             <div v-if="presentation.kind === 'open' && checked" class="study-self-rating" role="group" aria-label="本题自评">
               <span>对照后自评（不计成绩）</span>

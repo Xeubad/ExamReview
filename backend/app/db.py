@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS questions (
   options    TEXT,
   answer_ids TEXT,
   explanation TEXT NOT NULL DEFAULT '',
+  images     TEXT NOT NULL DEFAULT '[]',
+  tables     TEXT NOT NULL DEFAULT '[]',
   stem_hash  TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
@@ -138,6 +140,9 @@ CREATE TABLE IF NOT EXISTS simulation_items (
   answer_ids_given TEXT,
   answer          TEXT,
   given_text      TEXT,
+  explanation     TEXT NOT NULL DEFAULT '',
+  images          TEXT NOT NULL DEFAULT '[]',
+  tables          TEXT NOT NULL DEFAULT '[]',
   self_graded     INTEGER,
   is_correct      INTEGER NOT NULL
 );
@@ -151,6 +156,8 @@ QUESTION_EXTRA_COLUMNS = (
     ("options", "TEXT"),
     ("answer_ids", "TEXT"),
     ("explanation", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tables", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 # 模拟测试加入填空/问答自评：主观题需要快照参考答案与用户作答文本。
@@ -158,6 +165,9 @@ SIMULATION_ITEM_EXTRA_COLUMNS = (
     ("answer", "TEXT"),
     ("given_text", "TEXT"),
     ("self_graded", "INTEGER"),
+    ("explanation", "TEXT NOT NULL DEFAULT ''"),
+    ("images", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tables", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 # 学校维度：旧库 subjects.name 全局唯一，且无 school_id。

@@ -8,6 +8,7 @@ import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import { api } from '../api.js'
 import { TYPE_LABELS } from '../lib/quiz.js'
+import { imagesAt, tablesAt } from '../lib/questionMedia.js'
 import { currentPhase, currentSubject, scopeReady, store } from '../store'
 
 const PAGE_SIZE = 20
@@ -140,18 +141,21 @@ onMounted(() => load())
               {{ busyId === item.id ? '处理中…' : mastered ? '取消掌握' : '标记已掌握' }}
             </button>
           </div>
-          <QuestionText class="question-text" :text="item.stem" />
+          <QuestionText class="question-text" :text="item.stem" :images="imagesAt(item.images, 'stem')" :tables="tablesAt(item.tables, 'stem')" />
           <QuestionOptions
             v-if="item.options.length"
             mode="review"
             :question="item"
             :model-value="[]"
           />
-          <div v-if="!item.options.length || item.explanation" class="answer">
+          <div
+            v-if="!item.options.length || item.explanation || imagesAt(item.images, 'answer').length || tablesAt(item.tables, 'answer').length"
+            class="answer"
+          >
             <span class="answer-label">答案</span>
             <div>
-              <QuestionText v-if="!item.options.length" :text="item.answer" />
-              <QuestionText v-if="item.explanation" :text="item.explanation" />
+              <QuestionText :text="item.options.length ? '' : item.answer" :images="imagesAt(item.images, 'answer')" :tables="tablesAt(item.tables, 'answer')" />
+              <QuestionText v-if="item.explanation" :text="item.explanation" :images="imagesAt(item.images, 'explanation')" :tables="tablesAt(item.tables, 'explanation')" />
             </div>
           </div>
           <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}</p>

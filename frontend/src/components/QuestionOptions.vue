@@ -1,5 +1,7 @@
 <script setup>
 import { computed } from 'vue'
+import MediaImage from './MediaImage.vue'
+import { imagesAt } from '../lib/questionMedia.js'
 
 const props = defineProps({
   question: { type: Object, required: true },
@@ -44,7 +46,16 @@ function classes(option) {
       @click="choose(option.id)"
     >
       <span class="option-id" aria-hidden="true">{{ option.id }}</span>
-      <span class="option-text">{{ option.text }}</span>
+      <span class="option-body">
+        <span class="option-text">{{ option.text }}</span>
+        <span v-if="imagesAt(question.images, 'option', option.id).length" class="option-images">
+          <MediaImage
+            v-for="image in imagesAt(question.images, 'option', option.id)"
+            :key="image.id"
+            :image="image"
+          />
+        </span>
+      </span>
       <span v-if="mode === 'review' && classes(option).correct" class="option-flag">正确答案</span>
       <span v-else-if="mode === 'review' && classes(option).chosen" class="option-flag wrong-flag">你的选择</span>
     </button>

@@ -19,6 +19,8 @@ class QuestionIn(BaseModel):
     options: list[OptionIn] | None = None
     answer_ids: list[str] | None = None
     explanation: str = ""
+    images: list[dict] | None = None
+    tables: list[dict | str] | None = None
 
 
 class QuestionOut(BaseModel):
@@ -33,6 +35,8 @@ class QuestionOut(BaseModel):
     options: list[OptionIn]
     answer_ids: list[str]
     created_at: str
+    images: list[dict] = Field(default_factory=list)
+    tables: list[dict | str] = Field(default_factory=list)
 
 
 class ImportResult(BaseModel):

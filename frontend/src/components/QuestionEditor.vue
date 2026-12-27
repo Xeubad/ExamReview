@@ -95,8 +95,8 @@ function submit() {
     return
   }
   if (!isChoice.value) {
-    if (!form.answer.trim()) {
-      error.value = '请填写参考答案'
+    if (!form.answer.trim() && !form.explanation.trim()) {
+      error.value = '请填写参考答案或解析'
       return
     }
     emit('save', { stem, type: form.type, explanation: form.explanation.trim(), answer: form.answer.trim() })
@@ -175,7 +175,8 @@ function submit() {
     </template>
     <label v-else class="field">
       <span>答案</span>
-      <textarea v-model="form.answer" rows="3" placeholder="背题时显示的内容" />
+      <textarea v-model="form.answer" rows="3" placeholder="背题时显示的内容；可先留空，导入后补充" />
+      <span class="search-help">没有图片时答案可留空，但需保留解析；之后可在题目管理中补充答案。</span>
     </label>
 
     <label class="field">

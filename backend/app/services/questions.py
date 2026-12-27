@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 import sqlite3
 
 QUESTION_TYPES = ("qa", "single", "multiple", "judgment", "fill", "code")
@@ -81,6 +82,8 @@ def normalize_question(
     options: list[dict] | None = None,
     answer_ids: list[str] | None = None,
     explanation: str = "",
+    images: list[dict] | None = None,
+    tables: list | None = None,
 ) -> dict:
     """校验并返回可直接写库的字段，answer 由服务端派生。"""
     if not isinstance(stem, str) or not stem.strip():
@@ -88,6 +91,8 @@ def normalize_question(
     stem = stem.strip()
     if len(stem) > MAX_STEM:
         raise QuestionError(f"题目不能超过 {MAX_STEM} 字符")
+    clean_images = normalize_images(images)
+    clean_tables = normalize_tables(tables)
     qtype = (type or "qa").strip().lower()
     if qtype not in QUESTION_TYPES:
         raise QuestionError("未知题型")
@@ -96,16 +101,22 @@ def normalize_question(
     if qtype not in CHOICE_TYPES:
         if options or answer_ids:
             raise QuestionError("主观题不能带选项")
-        if not isinstance(answer, str) or not answer.strip():
-            raise QuestionError("主观题必须提供答案")
+        has_answer_media = any(
+            image["placement"] in {"answer", "explanation"} for image in clean_images
+        ) or any(table["placement"] in {"answer", "explanation"} for table in clean_tables)
+        has_explanation = isinstance(explanation, str) and bool(explanation.strip())
+        if (not isinstance(answer, str) or not answer.strip()) and not has_answer_media and not has_explanation:
+            raise QuestionError("主观题必须提供答案或解析")
         return {
             "stem": stem,
-            "answer": answer.strip(),
+            "answer": (answer or "").strip(),
             "type": qtype,
             "explanation": explanation.strip(),
             "options": None,
             "answer_ids": None,
             "stem_hash": None,  # 由调用方填
+            "images": clean_images,
+            "tables": clean_tables,
         }
 
     if qtype == "judgment" and not options:
@@ -125,7 +136,64 @@ def normalize_question(
         "options": json.dumps(cleaned_options, ensure_ascii=False),
         "answer_ids": json.dumps(cleaned_answers, ensure_ascii=False),
         "stem_hash": None,
+        "images": clean_images,
+        "tables": clean_tables,
     }
+
+
+def normalize_images(images: list[dict] | None) -> list[dict]:
+    if images is None:
+        return []
+    if not isinstance(images, list) or len(images) > 100:
+        raise QuestionError("图片附件格式不正确")
+    normalized = []
+    seen = set()
+    for item in images:
+        if not isinstance(item, dict):
+            raise QuestionError("图片附件格式不正确")
+        media_id = item.get("id")
+        placement = item.get("placement")
+        alt = item.get("alt", "")
+        option_id = item.get("option_id")
+        if not isinstance(media_id, str) or not re.fullmatch(r"[a-f0-9]{64}", media_id):
+            raise QuestionError("图片标识无效")
+        if placement not in {"stem", "option", "answer", "explanation"}:
+            raise QuestionError("图片位置无效")
+        if not isinstance(alt, str) or len(alt) > 300:
+            raise QuestionError("图片说明无效")
+        if placement == "option" and (not isinstance(option_id, str) or not option_id):
+            raise QuestionError("选项图片必须指定 option_id")
+        if placement != "option" and option_id is not None:
+            raise QuestionError("非选项图片不能指定 option_id")
+        key = (media_id, placement, option_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append({"id": media_id, "placement": placement, "alt": alt, **({"option_id": option_id} if option_id else {})})
+    return normalized
+
+
+def normalize_tables(tables: list | None) -> list[dict]:
+    if tables is None:
+        return []
+    if not isinstance(tables, list) or len(tables) > 50:
+        raise QuestionError("题目表格附件格式不正确")
+    normalized = []
+    for table in tables:
+        if isinstance(table, str):
+            markdown, placement = table, "stem"
+        elif isinstance(table, dict):
+            markdown = table.get("markdown", table.get("text"))
+            placement = table.get("placement", "stem")
+            if placement not in {"stem", "answer", "explanation"}:
+                raise QuestionError("表格位置无效")
+        else:
+            raise QuestionError("题目表格附件格式不正确")
+        if not isinstance(markdown, str) or len(markdown) > 20000:
+            raise QuestionError("题目表格附件内容无效")
+        if markdown.strip():
+            normalized.append({"markdown": markdown, "placement": placement})
+    return normalized
 
 
 def serialize_question(row) -> dict:
@@ -133,6 +201,16 @@ def serialize_question(row) -> dict:
     raw_options = data.get("options")
     raw_answers = data.get("answer_ids")
     data["type"] = data.get("type") or "qa"
+    raw_images = data.get("images")
+    try:
+        data["images"] = json.loads(raw_images) if raw_images else []
+    except (TypeError, ValueError):
+        data["images"] = []
+    raw_tables = data.get("tables")
+    try:
+        data["tables"] = json.loads(raw_tables) if raw_tables else []
+    except (TypeError, ValueError):
+        data["tables"] = []
     try:
         data["options"] = json.loads(raw_options) if raw_options else []
     except (TypeError, ValueError):
@@ -260,8 +338,8 @@ def insert_question(
 
     cur = conn.execute(
         "INSERT INTO questions"
-        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))"
+        " (subject_id, term_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision, images, tables)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?)"
         " ON CONFLICT(stem_hash, subject_id, term_id, phase_id) DO NOTHING",
         (
             subject_id,
@@ -274,6 +352,9 @@ def insert_question(
             normalized["answer_ids"],
             normalized["explanation"],
             stem_hash(normalized["stem"]),
+            normalized.get("images") if isinstance(normalized.get("images"), str)
+            else json.dumps(normalized.get("images", []), ensure_ascii=False),
+            json.dumps(normalized.get("tables", []), ensure_ascii=False),
         ),
     )
     return cur.lastrowid if cur.rowcount else None

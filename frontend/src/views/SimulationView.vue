@@ -10,6 +10,7 @@ import Pagination from '../components/Pagination.vue'
 import TypePicker from '../components/TypePicker.vue'
 import { TYPE_LABELS, formatDuration, hasOptions } from '../lib/quiz.js'
 import { MAX_TEXT_ANSWER, SIMULATION_TYPES, createDraft, restoreDraft, submissionPayload } from '../lib/simulation.js'
+import { imagesAt, tablesAt } from '../lib/questionMedia.js'
 
 const DRAFT_KEY = 'exam-simulation-draft'
 const typeOptions = SIMULATION_TYPES.map((value) => ({ value, label: TYPE_LABELS[value] }))
@@ -105,7 +106,7 @@ async function start() {
   const scope = { ...store.scope }
   const duration = minutes.value
   try {
-    const response = await api.quiz({ ...scope, types: types.value.join(','), count: count.value, mode: 'random' })
+    const response = await api.quiz({ ...scope, types: types.value.join(','), count: count.value, mode: 'random', hide_answers: '1' })
     if (!response.items.length) { error.value = '当前范围没有所选题型，请换个题型或考试范围。'; return }
     if (response.items.length < count.value) notify(`符合条件的题目共 ${response.items.length} 道，本次全部抽取`)
     if (!alive) return
@@ -220,7 +221,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
       <p class="muted">本场范围：{{ draftScopeLabel }}（以开考时为准）</p>
     </div>
     <nav ref="sheet" class="answer-sheet" aria-label="考试答题卡"><button v-for="(q, i) in draft.questions" :key="q.id" :disabled="busy" :class="{ current: i === draft.index, answered: hasAnswered(q) }" :aria-label="`第 ${i + 1} 题，${hasAnswered(q) ? '已答' : '未答'}`" :aria-current="i === draft.index ? 'step' : undefined" @click="go(i)">{{ i + 1 }}</button></nav>
-    <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span><QuestionText class="quiz-stem" :text="current.stem" />
+    <span class="type-chip">{{ TYPE_LABELS[current.type] }}</span><QuestionText class="quiz-stem" :text="current.stem" :images="imagesAt(current.images, 'stem')" :tables="tablesAt(current.tables, 'stem')" />
     <QuestionOptions v-if="hasOptions(current)" :question="current" :model-value="selected" :disabled="busy || !remaining" @update:model-value="choose" />
     <label v-else class="field">我的答案<textarea :key="current.id" v-model="currentText" :rows="current.type === 'fill' ? 2 : 5" :maxlength="MAX_TEXT_ANSWER" :readonly="busy || !remaining" spellcheck="false" placeholder="可在这里作答，交卷后对照参考答案自评" /></label>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
@@ -239,17 +240,22 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); window.removeEventL
           <span v-if="q.self_graded === false" class="muted">待自评</span>
           <span v-else :class="q.is_correct ? 'text-correct' : 'text-wrong'">{{ q.is_correct ? '答对' : (q.given_text || q.answer_ids_given.length) ? '答错' : '未答' }}</span>
         </div>
-        <QuestionText :text="q.stem" />
+        <QuestionText :text="q.stem" :images="imagesAt(q.images, 'stem')" :tables="tablesAt(q.tables, 'stem')" />
         <QuestionOptions v-if="hasOptions(q)" :question="q" :model-value="q.answer_ids_given" mode="review" />
-        <template v-else>
+        <div v-if="hasOptions(q) && (imagesAt(q.images, 'answer').length || tablesAt(q.tables, 'answer').length)" class="answer-box">
+          <strong>参考答案</strong>
+          <QuestionText :text="''" :images="imagesAt(q.images, 'answer')" :tables="tablesAt(q.tables, 'answer')" />
+        </div>
+        <template v-else-if="!hasOptions(q)">
           <div v-if="q.given_text" class="answer-box"><strong>你的作答</strong><QuestionText :text="q.given_text" /></div>
           <p v-else class="muted">这道题没有作答。</p>
-          <div class="answer-box"><strong>参考答案</strong><QuestionText :text="q.answer" /></div>
+          <div class="answer-box"><strong>参考答案</strong><QuestionText :text="q.answer" :images="imagesAt(q.images, 'answer')" :tables="tablesAt(q.tables, 'answer')" /></div>
           <div v-if="q.question_id" class="quiz-actions">
             <button v-if="!q.self_graded || !q.is_correct" :class="q.self_graded ? 'btn-text' : 'btn-primary'" :disabled="busy" @click="gradeItem(q, true)">{{ q.self_graded ? '改为答对' : '我答对了' }}</button>
             <button v-if="!q.self_graded || q.is_correct" :class="{ 'btn-text': q.self_graded }" :disabled="busy" @click="gradeItem(q, false)">{{ q.self_graded ? '改为答错' : '我答错了' }}</button>
           </div>
         </template>
+        <div v-if="q.explanation" class="answer-box"><strong>解析</strong><QuestionText :text="q.explanation" :images="imagesAt(q.images, 'explanation')" :tables="tablesAt(q.tables, 'explanation')" /></div>
       </article>
     </div>
   </section>

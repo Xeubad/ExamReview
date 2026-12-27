@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
 import { classesOfSchool, currentClass, currentSchool, currentSubject, currentTerm, currentPhase, loadTaxonomy, notify, scopeReady, setClass, setSchool, store } from '../../store'
+import DocxImportPanel from './DocxImportPanel.vue'
 
 const fileInput = ref(null)
 const uploading = ref(false)
@@ -250,6 +251,8 @@ async function restore(event) {
         <p><RouterLink class="secondary-button" to="/" @click="openImportedBranch">去背题</RouterLink></p>
       </div>
     </section>
+
+    <DocxImportPanel />
 
     <section class="panel">
       <h2 class="panel-title">粘贴 JSON / HTML / 文本导入</h2>

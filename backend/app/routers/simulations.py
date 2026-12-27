@@ -17,6 +17,14 @@ SUBJECTIVE_TYPES = ("fill", "qa")
 MAX_GIVEN_TEXT = 2000
 
 
+def _json_list(raw: str | None) -> list:
+    try:
+        value = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
 def _load_items(conn, simulation_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM simulation_items WHERE simulation_id = ? ORDER BY id ASC", (simulation_id,)
@@ -33,6 +41,9 @@ def _load_items(conn, simulation_id: int) -> list[dict]:
             "answer_ids_given": json.loads(row["answer_ids_given"] or "[]"),
             "answer": row["answer"] or "",
             "given_text": row["given_text"] or "",
+            "explanation": row["explanation"] or "",
+            "images": _json_list(row["images"]),
+            "tables": _json_list(row["tables"]),
             # 旧成绩没有 self_graded 列，按题型推断：客观题早已判分
             "self_graded": bool(graded) if graded is not None else row["type"] not in SUBJECTIVE_TYPES,
             "is_correct": bool(row["is_correct"]),
@@ -116,8 +127,8 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
             conn.execute(
                 "INSERT INTO simulation_items"
                 " (simulation_id, question_id, stem, type, options, answer_ids,"
-                "  answer_ids_given, answer, given_text, self_graded, is_correct)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  answer_ids_given, answer, given_text, explanation, images, tables, self_graded, is_correct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     simulation_id,
                     row["id"],
@@ -128,6 +139,9 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
                     json.dumps(given, ensure_ascii=False),
                     data["answer"],
                     given_text if subjective else "",
+                    data.get("explanation", ""),
+                    json.dumps(data.get("images", []), ensure_ascii=False),
+                    json.dumps(data.get("tables", []), ensure_ascii=False),
                     0 if subjective else 1,
                     int(is_correct),
                 ),

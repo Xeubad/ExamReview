@@ -6,6 +6,7 @@ import { createSSRApp } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { RouterLink } from 'vue-router'
 import { TYPE_LABELS } from './lib/quiz.js'
+import { imagesAt, tablesAt } from './lib/questionMedia.js'
 
 test('错题卡片只显示一次参考答案，解析留在同一内容栏', async (t) => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -36,7 +37,8 @@ test('错题卡片只显示一次参考答案，解析留在同一内容栏', as
             answer: '示例参考答案\n第二行', explanation: '示例解析' },
           { id: 2, type: 'multiple', wrong_count: 1, stem: '选择题题干',
             options: [{ id: 'A', text: '第一个正确选项' }, { id: 'B', text: '错误选项' }, { id: 'C', text: '第二个正确选项' }],
-            answer_ids: ['A', 'C'], answer: 'A. 第一个正确选项；C. 第二个正确选项', explanation: '' },
+            answer_ids: ['A', 'C'], answer: 'A. 第一个正确选项；C. 第二个正确选项', explanation: '',
+            tables: [{ markdown: '| 答案表格 |\n| --- |\n| 内容 |', placement: 'answer' }] },
         ],
         mastered: true,
         summary: null,
@@ -51,6 +53,8 @@ test('错题卡片只显示一次参考答案，解析留在同一内容栏', as
         PAGE_SIZE: 20,
         master: () => {},
         TYPE_LABELS,
+        imagesAt,
+        tablesAt,
       }),
     })
     app.component('RouterLink', RouterLink)
@@ -59,6 +63,7 @@ test('错题卡片只显示一次参考答案，解析留在同一内容栏', as
     assert.match(html, /答案<\/span>\s*<div[^>]*>\s*<div class="readable-text">[\s\S]*示例参考答案\s+第二行[\s\S]*<\/div>\s*<div class="readable-text">[\s\S]*示例解析[\s\S]*<\/div>\s*<\/div>/)
     assert.equal(html.split('第一个正确选项').length - 1, 1, '选择题答案只在选项中展示')
     assert.equal(html.split('class="option-flag">正确答案').length - 1, 2)
+    assert.match(html, /答案表格/, '选择题的答案附件仍应显示在答案区域')
   } finally {
     await vite.close()
   }

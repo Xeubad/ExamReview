@@ -1,5 +1,6 @@
 """题目检索、增删改、抽题、导出与分类树。"""
 
+import base64
 import json
 import sqlite3
 
@@ -25,6 +26,7 @@ from ..services.questions import (
     normalize_question,
     serialize_question,
 )
+from ..services.question_media import read_media, validate_media_content, validate_media_references
 
 router = APIRouter(prefix="/api", tags=["questions"], dependencies=[Depends(require_user)])
 
@@ -279,8 +281,13 @@ def add_question(
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
             explanation=body.explanation,
+            images=body.images,
+            tables=body.tables,
         )
+        validate_media_references(normalized["images"])
     except QuestionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         with transaction(conn):
@@ -318,16 +325,21 @@ def copy_questions(body: CopyQuestionsIn, conn=Depends(get_db)):
     normalized_rows = []
     for qid in ids:
         row = rows[qid]
-        normalized_rows.append(
-            normalize_question(
+        normalized = normalize_question(
                 stem=row["stem"],
                 answer=row["answer"],
                 type=row["type"],
                 options=json.loads(row["options"]) if row["options"] else None,
                 explanation=row["explanation"],
                 answer_ids=json.loads(row["answer_ids"]) if row["answer_ids"] else None,
+                images=json.loads(row["images"]) if row["images"] else [],
+                tables=json.loads(row["tables"]) if row["tables"] else [],
             )
-        )
+        try:
+            validate_media_references(normalized["images"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        normalized_rows.append(normalized)
     copied = 0
     skipped_items: list[dict] = []
     with transaction(conn):
@@ -355,6 +367,14 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
     existing = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
     if not existing:
         raise HTTPException(status_code=404, detail="题目不存在")
+    def _existing_list(raw: str | None) -> list:
+        try:
+            value = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            return []
+        return value if isinstance(value, list) else []
+    images = _existing_list(existing["images"]) if body.images is None else body.images
+    tables = _existing_list(existing["tables"]) if body.tables is None else body.tables
     try:
         normalized = normalize_question(
             stem=body.stem,
@@ -363,13 +383,16 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
             explanation=body.explanation,
+            images=images,
+            tables=tables,
         )
+        validate_media_references(normalized["images"])
         from ..services.importer import stem_hash
 
         with transaction(conn):
             conn.execute(
                 "UPDATE questions SET stem = ?, answer = ?, type = ?, options = ?,"
-                " answer_ids = ?, explanation = ?, stem_hash = ?, revision = lower(hex(randomblob(16))) WHERE id = ?",
+                " answer_ids = ?, explanation = ?, stem_hash = ?, images = ?, tables = ?, revision = lower(hex(randomblob(16))) WHERE id = ?",
                 (
                     normalized["stem"],
                     normalized["answer"],
@@ -378,10 +401,14 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
                     normalized["answer_ids"],
                     normalized["explanation"],
                     stem_hash(normalized["stem"]),
+                    json.dumps(normalized["images"], ensure_ascii=False),
+                    json.dumps(normalized["tables"], ensure_ascii=False),
                     question_id,
                 ),
             )
     except QuestionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="题干已存在（去重命中）") from exc
@@ -441,6 +468,7 @@ def quiz(
     all_questions: bool = Query(False),
     mode: str = Query("random", description=" / ".join(QUIZ_MODES)),
     question_ids: str = Query("", max_length=4000, description="指定题目 id，逗号分隔；用于重刷本轮错题"),
+    hide_answers: bool = Query(False, description="模拟考试抽题时隐藏答案、解析及其图片/表格附件"),
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
@@ -474,12 +502,43 @@ def quiz(
         limit, limit_params = ("", []) if all_questions else (" LIMIT ?", [count])
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
     rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params), user["id"])
+    if hide_answers:
+        rows = [_redact_exam_question(item) for item in rows]
     return {
         "items": rows,
         "available": available,
         "mode": "custom" if ids else mode,
         "types": sorted({row["type"] for row in rows}) if ids else selected,
     }
+
+
+def _redact_exam_question(item: dict) -> dict:
+    """模拟考试开考响应只保留题干/选项及其附件，答案媒体不提前下发。"""
+    options = item.get("options") if isinstance(item.get("options"), list) else []
+    option_ids = {option.get("id") for option in options if isinstance(option, dict)}
+    images = []
+    for image in item.get("images") or []:
+        if not isinstance(image, dict):
+            continue
+        placement = image.get("placement")
+        if placement == "stem" or (placement == "option" and image.get("option_id") in option_ids):
+            images.append(image)
+    tables = [
+        table for table in (item.get("tables") or [])
+        if isinstance(table, dict) and table.get("placement") == "stem"
+    ]
+    data = {
+        "id": item.get("id"),
+        "revision": item.get("revision"),
+        "type": item.get("type"),
+        "stem": item.get("stem", ""),
+        "options": options,
+        "images": images,
+        "tables": tables,
+    }
+    if "state" in item:
+        data["state"] = item["state"]
+    return data
 
 
 def _export_row(row) -> dict:
@@ -494,6 +553,10 @@ def _export_row(row) -> dict:
     item["subject"] = data.get("subject_name")
     item["term"] = data.get("term_name")
     item["phase"] = data.get("phase_name")
+    if data["images"]:
+        item["images"] = data["images"]
+    if data["tables"]:
+        item["tables"] = data["tables"]
     return item
 
 
@@ -542,7 +605,26 @@ def export_questions(
     else:
         sql += " WHERE s.class_id IS NULL"
     sql += " ORDER BY q.id ASC"
-    payload = {"questions": [_export_row(r) for r in conn.execute(sql, params)]}
+    questions = [_export_row(r) for r in conn.execute(sql, params)]
+    media: dict[str, dict] = {}
+    for item in questions:
+        for image in item.get("images", []):
+            media_id = image["id"]
+            if media_id in media:
+                continue
+            try:
+                content, content_type = read_media(media_id)
+                detected = validate_media_content(media_id, content, content_type)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=f"题库引用的图片文件缺失或损坏：{media_id}") from exc
+            media[media_id] = {
+                "id": media_id,
+                "content": base64.b64encode(content).decode("ascii"),
+                "content_type": detected,
+            }
+    payload = {"questions": questions}
+    if media:
+        payload["media"] = list(media.values())
     if school_name is not None:
         payload["school"] = school_name
     return Response(

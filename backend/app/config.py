@@ -21,6 +21,12 @@ USERS_FILE = DATABASE_PATH.parent / "users.json"
 # 上传文件大小上限（MB）
 UPLOAD_MAX_MB = int(os.getenv("UPLOAD_MAX_MB", "10"))
 
+# Private question media storage and bounded parsing/image normalization.
+MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", DATABASE_PATH.parent / "media"))
+MEDIA_MAX_MB = int(os.getenv("MEDIA_MAX_MB", "10"))
+MEDIA_MAX_PIXELS = int(os.getenv("MEDIA_MAX_PIXELS", "20000000"))
+DOCX_MAX_EXPANDED_MB = int(os.getenv("DOCX_MAX_EXPANDED_MB", "50"))
+
 # 检索默认返回条数
 SEARCH_LIMIT = int(os.getenv("SEARCH_LIMIT", "50"))
 

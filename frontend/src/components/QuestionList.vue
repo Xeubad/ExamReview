@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import QuestionOptions from './QuestionOptions.vue'
 import QuestionText from './QuestionText.vue'
 import { TYPE_LABELS, stateBadges } from '../lib/quiz.js'
+import { imagesAt, tablesAt } from '../lib/questionMedia.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -35,8 +36,8 @@ function toggle(id) {
           @click="toggle(question.id)"
         >{{ open.has(question.id) ? '收起答案' : '查看答案' }}</button>
       </div>
-      <QuestionText class="question-text" :text="question.stem" :query="query" />
-      <div v-show="!hideAnswers || open.has(question.id)" :id="`answer-${question.id}`" class="answer">
+      <QuestionText class="question-text" :text="question.stem" :query="query" :images="imagesAt(question.images, 'stem')" :tables="tablesAt(question.tables, 'stem')" />
+      <div v-if="!hideAnswers || open.has(question.id)" :id="`answer-${question.id}`" class="answer">
         <span class="answer-label">
           <span v-if="question.type !== 'qa'" class="type-chip">{{ TYPE_LABELS[question.type] }}</span>
           答案
@@ -48,8 +49,8 @@ function toggle(id) {
             :question="question"
             :model-value="[]"
           />
-          <QuestionText :text="question.answer" :query="query" />
-          <QuestionText v-if="question.explanation" :text="question.explanation" />
+          <QuestionText :text="question.answer" :query="query" :images="imagesAt(question.images, 'answer')" :tables="tablesAt(question.tables, 'answer')" />
+          <QuestionText v-if="question.explanation" :text="question.explanation" :images="imagesAt(question.images, 'explanation')" :tables="tablesAt(question.tables, 'explanation')" />
         </div>
       </div>
     </article>

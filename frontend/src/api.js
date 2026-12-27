@@ -74,9 +74,12 @@ async function fetchWithAuth(path) {
   return res
 }
 
-async function upload(path, file) {
+async function upload(path, file, fields) {
   const fd = new FormData()
   fd.append('file', file)
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (value !== undefined && value !== null) fd.append(key, String(value))
+  }
   const res = await timedFetch(path, { method: 'POST', headers: authHeaders(), body: fd })
   if (!res.ok) await parseError(res)
   return res.json()
@@ -134,6 +137,16 @@ export const api = {
   stats: () => req('/api/stats'),
 
   importFile: (file, params) => upload('/api/import?' + new URLSearchParams(params), file),
+  previewDocx: (file, params) => upload('/api/import/docx/preview', file, params),
+  confirmDocx: (body) => req('/api/import/docx/confirm', json('POST', body)),
+  stagedAsset: async (stageId, assetId) => {
+    const res = await fetchWithAuth(`/api/import/docx/stage/${encodeURIComponent(stageId)}/asset/${encodeURIComponent(assetId)}`)
+    return res.blob()
+  },
+  media: async (id) => {
+    const res = await fetchWithAuth(`/api/media/${encodeURIComponent(id)}`)
+    return res.blob()
+  },
   backup: async () => {
     const res = await timedFetch('/api/backup', { headers: authHeaders() })
     if (!res.ok) await parseError(res)

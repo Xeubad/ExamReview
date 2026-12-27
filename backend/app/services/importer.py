@@ -50,6 +50,26 @@ def stem_hash(stem: str) -> str:
     return hashlib.sha256(normalize_stem(stem).encode("utf-8")).hexdigest()
 
 
+_PREFIX_TAG_RE = re.compile(r"^\s*(?:【[^】]*】|\[[^\]]*\])\s*")
+_TEACHER_REF_RE = re.compile(r"[（(]\s*(?:书本|教材)\s*[^）)]*[）)]")
+_EMPTY_CHOICE_RE = re.compile(r"[（(]\s*[A-H]?\s*[）)]")
+
+
+def canonical_stem(stem: str) -> str:
+    """跨来源比对用：去掉编号、来源标签、空括号与教材出处，再走常规归一化。"""
+    text = stem or ""
+    text = _PREFIX_TAG_RE.sub("", text)
+    text = _TEACHER_REF_RE.sub("", text)
+    text = _EMPTY_CHOICE_RE.sub("", text)
+    text = re.sub(r"^\s*(?:第\s*)?\d{1,4}\s*[.、．)]\s*", "", text)
+    text = re.sub(r"^\s*[一二三四五六七八九十]+\s*[、.．)]\s*", "", text)
+    return normalize_stem(text)
+
+
+def stem_match_key(stem: str) -> str:
+    return hashlib.sha256(canonical_stem(stem).encode("utf-8")).hexdigest()
+
+
 _TYPE_ALIASES = {
     "single": "single", "单选": "single", "单选题": "single", "单项选择": "single",
     "multiple": "multiple", "多选": "multiple", "多选题": "multiple", "多项选择": "multiple",
@@ -294,6 +314,8 @@ def coerce_row(mapping: dict) -> dict:
         type=qtype,
         options=options or None,
         answer_ids=answer_ids or None,
+        images=_first(mapping, "images") or [],
+        tables=_first(mapping, "tables", "表格") or [],
     )
     hints = {}
     for key, aliases in (

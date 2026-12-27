@@ -30,7 +30,7 @@ from .auth import (
 )
 from .config import ADMIN_NAME, BASE_DIR
 from .db import get_db, init_db
-from .routers import backup, import_, progress, questions, simulations, update
+from .routers import backup, import_, media, progress, questions, simulations, update
 from .schemas import CredentialsIn, RegisterIn
 from .version import APP_VERSION
 
@@ -55,6 +55,7 @@ app.add_middleware(
 
 app.include_router(questions.router)
 app.include_router(import_.router)
+app.include_router(media.router)
 app.include_router(progress.router)
 app.include_router(simulations.router)
 app.include_router(backup.router)

@@ -8,6 +8,7 @@ import QuestionText from '../components/QuestionText.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
 import TypePicker from '../components/TypePicker.vue'
 import { TYPE_LABELS, hasOptions, formatDuration, accuracy, stateBadges } from '../lib/quiz.js'
+import { imagesAt, tablesAt } from '../lib/questionMedia.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -254,7 +255,12 @@ const singleTypeQuery = computed(() =>
         <span v-for="badge in stateBadges(current.state)" :key="badge.key" class="state-badge" :class="badge.key">{{ badge.label }}</span>
       </span>
     </div>
-    <QuestionText :text="current.stem" class="quiz-stem" />
+    <QuestionText
+      :text="current.stem"
+      :images="imagesAt(current.images, 'stem')"
+      :tables="tablesAt(current.tables, 'stem')"
+      class="quiz-stem"
+    />
     <QuestionOptions v-if="isChoice" :question="current" :model-value="selected" :mode="result ? 'review' : 'select'" :disabled="busy" @update:model-value="choose" />
     <label v-else class="field">
       我的答案
@@ -266,11 +272,11 @@ const singleTypeQuery = computed(() =>
         placeholder="可在这里作答，草稿仅保留在本轮练习中"
       />
     </label>
-    <div v-if="!isChoice && (shown[current.id] || result)" class="answer-box"><strong>参考答案</strong><QuestionText :text="current.answer" /></div>
-    <div v-if="result" class="feedback" :class="result.correct ? 'is-correct' : 'is-wrong'" aria-live="polite"><strong>{{ result.correct ? '答对了' : '已加入错题本' }}</strong><QuestionText v-if="isChoice" :text="current.answer" /></div>
+    <div v-if="!isChoice && (shown[current.id] || result)" class="answer-box"><strong>参考答案</strong><QuestionText :text="current.answer" :images="imagesAt(current.images, 'answer')" :tables="tablesAt(current.tables, 'answer')" /></div>
+    <div v-if="result" class="feedback" :class="result.correct ? 'is-correct' : 'is-wrong'" aria-live="polite"><strong>{{ result.correct ? '答对了' : '已加入错题本' }}</strong><QuestionText v-if="isChoice" :text="current.answer" :images="imagesAt(current.images, 'answer')" :tables="tablesAt(current.tables, 'answer')" /></div>
     <div v-if="(shown[current.id] || result) && current.explanation" class="answer-box">
       <strong>解析与来源</strong>
-      <QuestionText :text="current.explanation" />
+      <QuestionText :text="current.explanation" :images="imagesAt(current.images, 'explanation')" :tables="tablesAt(current.tables, 'explanation')" />
     </div>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
     <div class="quiz-actions">
@@ -284,10 +290,10 @@ const singleTypeQuery = computed(() =>
   </section>
   <section v-else class="panel result-panel"><p class="eyebrow">PRACTICE COMPLETE</p><h1>本轮练习完成</h1>
     <div class="score-grid"><div><strong>{{ answered }}</strong><span>已作答 / {{ questions.length }}</span></div><div><strong>{{ correct }}</strong><span>答对</span></div><div><strong>{{ answered - correct }}</strong><span>答错</span></div><div><strong>{{ accuracy(correct, answered) }}%</strong><span>正确率</span></div></div><p class="muted">用时 {{ formatDuration(elapsed) }}</p>
-    <div v-if="wrongItems.length" class="review-list"><h2>本轮错题</h2><article v-for="q in wrongItems" :key="q.id" class="review-item"><QuestionText :text="q.stem" /><QuestionOptions v-if="hasOptions(q)" :question="q" :model-value="results[q.id].selected" mode="review" />
+    <div v-if="wrongItems.length" class="review-list"><h2>本轮错题</h2><article v-for="q in wrongItems" :key="q.id" class="review-item"><QuestionText :text="q.stem" :images="imagesAt(q.images, 'stem')" :tables="tablesAt(q.tables, 'stem')" /><QuestionOptions v-if="hasOptions(q)" :question="q" :model-value="results[q.id].selected" mode="review" />
       <div v-else-if="drafts[q.id]"><strong>我的答案</strong><QuestionText :text="drafts[q.id]" /></div>
-      <div class="answer-box"><strong>参考答案</strong><QuestionText :text="q.answer" />
-        <QuestionText v-if="q.explanation" :text="q.explanation" />
+      <div class="answer-box"><strong>参考答案</strong><QuestionText :text="q.answer" :images="imagesAt(q.images, 'answer')" :tables="tablesAt(q.tables, 'answer')" />
+        <QuestionText v-if="q.explanation" :text="q.explanation" :images="imagesAt(q.images, 'explanation')" :tables="tablesAt(q.tables, 'explanation')" />
       </div></article></div>
     <div class="quiz-actions">
       <button v-if="wrongItems.length" class="btn-primary" :disabled="busy" @click="redrillWrong">重刷本轮错题（{{ wrongItems.length }}）</button>
