@@ -509,7 +509,7 @@ function classCourseCount(node) {
                           :aria-label="`${isCollapsed(`branch:${branch.id}`) ? '展开' : '收起'}分支「${branchLabel(branch)}」`"
                           @click="toggle(`branch:${branch.id}`)"
                         >{{ isCollapsed(`branch:${branch.id}`) ? '▸' : '▾' }}</button>
-                        <span class="tax-level">班级</span>
+                        <span class="tax-level">{{ branch.class_id == null ? '公共题库' : '班级' }}</span>
                         <strong class="tax-name">{{ branchLabel(branch) }}</strong>
                         <span class="tax-count">{{ branch.question_count }} 题</span>
                         <div class="tax-actions">

@@ -154,4 +154,5 @@ def spa(full_path: str):
         candidate = (_frontend / full_path).resolve()
         if candidate.is_file() and _frontend.resolve() in candidate.parents:
             return FileResponse(candidate)
-    return FileResponse(index)
+    # 入口页每次更新后必须重新校验，避免旧页面继续引用已删除的哈希资源。
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})

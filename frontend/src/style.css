@@ -416,13 +416,25 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
 .tax-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
 .tax-actions .text-button { min-height: 34px; padding: 4px 6px; font-size: 13px; }
 .tax-school-body { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; }
-.tax-subject { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); overflow: hidden; }
+.tax-class-pool { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 6px; background: var(--paper); }
+.tax-class-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px 4px 2px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 13px; }
+.tax-class-chip .tax-count { margin-left: 0; }
+.tax-class-chip .text-button { min-height: 28px; padding: 2px 5px; font-size: 12px; }
+.tax-year { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); overflow: hidden; }
+.tax-year-row { background: var(--paper); border-bottom: 1px solid var(--line); }
+.tax-courses { display: flex; flex-direction: column; }
+.tax-course { border-top: 1px solid #edf1ee; }
+.tax-course:first-child { border-top: 0; }
+.tax-course-row { padding-left: 28px; }
+.tax-branches { display: flex; flex-direction: column; border-top: 1px solid #edf1ee; background: var(--paper); }
+.tax-branch { border-top: 1px solid #eef3ef; }
+.tax-branch:first-child { border-top: 0; }
+.tax-branch-row { padding-left: 48px; }
+.tax-year > .tax-add-child { margin-left: 28px; }
+.tax-course > .tax-add-child { margin-left: 48px; }
+.tax-branch > .tax-add-child { margin-left: 60px; }
 .tax-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
-.tax-terms { display: flex; flex-direction: column; border-top: 1px solid var(--line); background: var(--paper); }
-.tax-term { border-top: 1px solid #edf1ee; }
-.tax-term:first-child { border-top: 0; }
-.tax-term-row { padding: 6px 12px 6px 20px; }
-.tax-phases { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 12px 10px 48px; }
+.tax-branches .tax-phases { padding-left: 72px; }
 .tax-phase { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); }
 .tax-phase-name { font-size: 14px; }
 .tax-phase .tax-count { margin-left: 0; }
@@ -729,8 +741,12 @@ select {
   .rename-input { flex: 1 1 100%; max-width: none; }
   .tax-school-body { padding: 8px; gap: 6px; }
   .tax-add-child { margin: 0 10px 10px; }
-  .tax-phases { padding-left: 20px; }
-  .tax-term-row { padding-left: 12px; }
+  .tax-course-row { padding-left: 18px; }
+  .tax-branch-row { padding-left: 28px; }
+  .tax-branches .tax-phases { padding-left: 38px; }
+  .tax-year > .tax-add-child { margin-left: 18px; }
+  .tax-course > .tax-add-child { margin-left: 28px; }
+  .tax-branch > .tax-add-child { margin-left: 38px; }
   .tax-actions .text-button { min-height: 40px; }
   .results-heading { flex-wrap: wrap; }
   .heading-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
