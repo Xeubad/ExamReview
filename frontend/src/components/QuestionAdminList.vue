@@ -5,7 +5,14 @@ import Pagination from './Pagination.vue'
 import QuestionEditor from './QuestionEditor.vue'
 import QuestionOptions from './QuestionOptions.vue'
 import { api } from '../api.js'
-import { CHOICE_TYPES, TYPE_LABELS, shorten } from '../lib/quiz.js'
+import { CHOICE_TYPES, shorten } from '../lib/quiz.js'
+import {
+  MAIN_TYPES,
+  TYPE_LABELS,
+  getAllowedSubtypes,
+  getLanguageLabel,
+  getSubtypeLabel,
+} from '../lib/questionTypes.js'
 import { hasAnswerContent } from '../lib/questionMedia.js'
 import { branchesOfCourse, coursesOfYear, phasesOfBranch, yearsOfSchool, branchLabel } from '../lib/scope.js'
 import { loadTaxonomy, notify, scopeReady, store } from '../store'
@@ -17,6 +24,9 @@ const offset = ref(0)
 const keyword = ref('')
 const appliedKeyword = ref('')
 const type = ref('')
+const subtype = ref('')
+const section = ref('')
+const sections = ref([])
 const loading = ref(false)
 const error = ref('')
 const editing = ref(null)
@@ -40,8 +50,9 @@ const copyReady = computed(() =>
 
 const types = [
   { value: '', label: '全部题型' },
-  ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
+  ...MAIN_TYPES.map((value) => ({ value, label: TYPE_LABELS[value] })),
 ]
+const allowedSubtypes = computed(() => getAllowedSubtypes(type.value))
 
 function isAnswerPending(question) {
   return !CHOICE_TYPES.includes(question.type) && !hasAnswerContent(question)
@@ -125,6 +136,8 @@ async function load(reset = true) {
       ...store.scope,
       q: appliedKeyword.value,
       type: type.value,
+      subtype: subtype.value,
+      section: section.value,
       limit: PAGE_SIZE,
       offset: offset.value,
     })
@@ -191,12 +204,25 @@ async function clearScope() {
   finally { saving.value = false }
 }
 
-watch(type, () => load())
+watch(type, (nextType) => {
+  if (!getAllowedSubtypes(nextType).includes(subtype.value)) subtype.value = ''
+  load()
+})
+watch(subtype, () => load())
+watch(section, () => load())
+async function loadSections() {
+  if (!scopeReady.value) return
+  try {
+    const data = await api.questionSections(store.scope)
+    sections.value = data.items || []
+    if (section.value && !sections.value.some((item) => item.section === section.value)) section.value = ''
+  } catch { sections.value = [] }
+}
 watch(
   () => [store.scope.branch_id, store.scope.year_id, store.scope.phase_id],
-  () => { editing.value = null; creating.value = false; load() },
+  () => { editing.value = null; creating.value = false; section.value = ''; load(); loadSections() },
 )
-onMounted(() => load())
+onMounted(() => { load(); loadSections() })
 
 defineExpose({ reload: load })
 </script>
@@ -216,6 +242,14 @@ defineExpose({ reload: load })
       <input id="manage-keyword" v-model="keyword" type="search" maxlength="500" placeholder="搜索题目、答案或选项" />
       <select v-model="type" class="filter-select" aria-label="题型过滤">
         <option v-for="item in types" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>
+      <select v-if="allowedSubtypes.length" v-model="subtype" class="filter-select" aria-label="细分题型过滤">
+        <option value="">全部子型</option>
+        <option v-for="item in allowedSubtypes" :key="item" :value="item">{{ getSubtypeLabel(item, type) }}</option>
+      </select>
+      <select v-model="section" class="filter-select" aria-label="章节过滤">
+        <option value="">全部章节</option>
+        <option v-for="item in sections" :key="item.section" :value="item.section">{{ item.section }}（{{ item.count }}）</option>
       </select>
       <button class="search-button">搜索</button>
       <button type="button" class="secondary-button" :disabled="saving || !scopeReady" @click="creating = true; editing = null">新增题目</button>
@@ -286,6 +320,8 @@ defineExpose({ reload: load })
             />
           </label>
           <span class="type-chip">{{ TYPE_LABELS[question.type] }}</span>
+          <span v-if="question.subtype" class="state-badge">{{ getSubtypeLabel(question.subtype, question.type) }}</span>
+          <span v-if="question.language && question.language !== 'text'" class="state-badge">{{ getLanguageLabel(question.language) }}</span>
           <span v-if="isAnswerPending(question)" class="pending-chip">答案待补充</span>
           <span class="admin-stem">{{ shorten(question.stem, 60) }}</span>
         </div>

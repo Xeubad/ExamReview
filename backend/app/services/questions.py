@@ -10,6 +10,15 @@ import sqlite3
 
 QUESTION_TYPES = ("qa", "single", "multiple", "judgment", "fill", "code")
 CHOICE_TYPES = ("single", "multiple", "judgment")
+ALLOWED_SUBTYPES: dict[str, tuple[str, ...]] = {
+    "code": ("program_reading", "programming", "code_general"),
+    "qa": ("sql_query", "calculation", "application", "short_answer", "general"),
+    "single": (),
+    "multiple": (),
+    "judgment": (),
+    "fill": (),
+}
+ALLOWED_LANGUAGES: tuple[str, ...] = ("c", "sql", "html", "css", "text")
 MAX_OPTIONS = 8
 MAX_OPTION_TEXT = 500
 MAX_STEM = 5000
@@ -17,6 +26,78 @@ MAX_STEM = 5000
 
 class QuestionError(ValueError):
     """题目数据不合法，路由层转为 400。"""
+
+
+def infer_subtype(qtype: str, section: str = "") -> str:
+    """按明确章节名称推断细分题型；不做题干正文模糊匹配。"""
+    main_type = (qtype or "qa").strip().lower()
+    sec = (section or "").strip()
+    if main_type == "code":
+        if "程序阅读" in sec:
+            return "program_reading"
+        if "编程" in sec:
+            return "programming"
+        return "code_general"
+    if main_type == "qa":
+        if "查询分析" in sec or "sql" in sec.lower():
+            return "sql_query"
+        if "计算" in sec:
+            return "calculation"
+        if "应用" in sec or "综合" in sec:
+            return "application"
+        if "简答" in sec:
+            return "short_answer"
+        return "general"
+    return ""
+
+
+def infer_language(qtype: str, subtype: str = "", section: str = "") -> str:
+    """推断默认语言提示；sql_query 默认 sql，其他无明确语言提示时按 text。"""
+    if (subtype or "").strip().lower() == "sql_query":
+        return "sql"
+    return "text"
+
+
+def normalize_subtype_language(
+    qtype: str,
+    subtype: str | None = None,
+    language: str | None = None,
+    section: str = "",
+) -> tuple[str, str]:
+    """校验并归一化 subtype 与 language；非法值抛 QuestionError（400）。"""
+    main_type = (qtype or "qa").strip().lower()
+    if subtype is None:
+        raw_sub = ""
+    elif not isinstance(subtype, str):
+        raise QuestionError("细分题型必须是文本")
+    else:
+        raw_sub = subtype.strip().lower()
+
+    if not raw_sub:
+        clean_sub = infer_subtype(main_type, section)
+    else:
+        allowed = ALLOWED_SUBTYPES.get(main_type, ())
+        if raw_sub not in allowed:
+            if not allowed:
+                raise QuestionError(f"题型 {main_type} 不能设置细分题型 {raw_sub}")
+            raise QuestionError(f"细分题型 {raw_sub} 与主题型 {main_type} 不匹配")
+        clean_sub = raw_sub
+
+    if language is None:
+        raw_lang = ""
+    elif not isinstance(language, str):
+        raise QuestionError("语言必须是文本")
+    else:
+        raw_lang = language.strip().lower()
+
+    if not raw_lang:
+        clean_lang = infer_language(main_type, clean_sub, section)
+    else:
+        if raw_lang not in ALLOWED_LANGUAGES:
+            raise QuestionError(f"不支持的语言：{raw_lang}")
+        clean_lang = raw_lang
+
+    return clean_sub, clean_lang
 
 
 def _clean_option(raw, index: int) -> tuple[str, str]:
@@ -82,8 +163,12 @@ def normalize_question(
     options: list[dict] | None = None,
     answer_ids: list[str] | None = None,
     explanation: str = "",
+    section: str = "",
+    source_location: str = "",
     images: list[dict] | None = None,
     tables: list | None = None,
+    subtype: str = "",
+    language: str = "",
 ) -> dict:
     """校验并返回可直接写库的字段，answer 由服务端派生。"""
     if not isinstance(stem, str) or not stem.strip():
@@ -98,6 +183,11 @@ def normalize_question(
         raise QuestionError("未知题型")
     if not isinstance(explanation, str):
         raise QuestionError("解析必须是文本")
+    clean_section = (section or "").strip()
+    clean_source_location = (source_location or "").strip()
+    clean_subtype, clean_language = normalize_subtype_language(
+        qtype, subtype, language, clean_section
+    )
     if qtype not in CHOICE_TYPES:
         if options or answer_ids:
             raise QuestionError("主观题不能带选项")
@@ -111,7 +201,11 @@ def normalize_question(
             "stem": stem,
             "answer": (answer or "").strip(),
             "type": qtype,
+            "subtype": clean_subtype,
+            "language": clean_language,
             "explanation": explanation.strip(),
+            "section": clean_section,
+            "source_location": clean_source_location,
             "options": None,
             "answer_ids": None,
             "stem_hash": None,  # 由调用方填
@@ -132,7 +226,11 @@ def normalize_question(
         "stem": stem,
         "answer": derived,
         "explanation": explanation.strip(),
+        "section": clean_section,
+        "source_location": clean_source_location,
         "type": qtype,
+        "subtype": clean_subtype,
+        "language": clean_language,
         "options": json.dumps(cleaned_options, ensure_ascii=False),
         "answer_ids": json.dumps(cleaned_answers, ensure_ascii=False),
         "stem_hash": None,
@@ -221,6 +319,23 @@ def serialize_question(row) -> dict:
         data["answer_ids"] = []
     if not data["type"]:
         data["type"] = "qa"
+    qtype = (data["type"] or "qa").strip().lower()
+    section = data.get("section") or ""
+    raw_subtype = data.get("subtype")
+    sub = raw_subtype.strip().lower() if isinstance(raw_subtype, str) else ""
+    allowed = ALLOWED_SUBTYPES.get(qtype, ())
+    if not allowed:
+        data["subtype"] = ""
+    elif sub not in allowed:
+        data["subtype"] = infer_subtype(qtype, section)
+    else:
+        data["subtype"] = sub
+    raw_language = data.get("language")
+    lang = raw_language.strip().lower() if isinstance(raw_language, str) else ""
+    if lang not in ALLOWED_LANGUAGES:
+        data["language"] = infer_language(qtype, data["subtype"], section)
+    else:
+        data["language"] = lang
     return data
 
 
@@ -263,6 +378,7 @@ def progress_dict(row=None) -> dict:
         "flagged": False,
         "last_answered_at": None,
         "last_reviewed_at": None,
+        "last_given_text": "",
     }
     if row is None:
         return data
@@ -275,6 +391,7 @@ def progress_dict(row=None) -> dict:
     data["flagged"] = bool(row["flagged"])
     data["last_answered_at"] = row["last_answered_at"]
     data["last_reviewed_at"] = row["last_reviewed_at"]
+    data["last_given_text"] = row["last_given_text"] if "last_given_text" in row.keys() and row["last_given_text"] else ""
     return data
 
 
@@ -331,6 +448,24 @@ def attach_progress(conn: sqlite3.Connection, rows, user_id: int) -> list[dict]:
     return items
 
 
+def write_question_update(conn: sqlite3.Connection, question_id: int, normalized: dict) -> None:
+    """Update content in place inside the caller's transaction."""
+    from .importer import stem_hash
+
+    conn.execute(
+        "UPDATE questions SET stem=?, answer=?, type=?, subtype=?, language=?, options=?, answer_ids=?, explanation=?,"
+        " stem_hash=?, images=?, tables=?, section=?, source_location=?,"
+        " revision=lower(hex(randomblob(16))) WHERE id=?",
+        (normalized["stem"], normalized["answer"], normalized["type"],
+         normalized.get("subtype", ""), normalized.get("language", ""),
+         normalized["options"],
+         normalized["answer_ids"], normalized["explanation"], stem_hash(normalized["stem"]),
+         json.dumps(normalized["images"], ensure_ascii=False),
+         json.dumps(normalized["tables"], ensure_ascii=False), normalized["section"],
+         normalized["source_location"], question_id),
+    )
+
+
 def insert_question(
     conn: sqlite3.Connection, normalized: dict, branch_id: int, year_id: int, phase_id: int
 ) -> int | None:
@@ -339,8 +474,8 @@ def insert_question(
 
     cur = conn.execute(
         "INSERT INTO questions"
-        " (branch_id, year_id, phase_id, stem, answer, type, options, answer_ids, explanation, stem_hash, revision, images, tables)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?)"
+        " (branch_id, year_id, phase_id, stem, answer, type, subtype, language, options, answer_ids, explanation, stem_hash, revision, images, tables, section, source_location)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?, ?, ?)"
         " ON CONFLICT(stem_hash, branch_id, year_id, phase_id) DO NOTHING",
         (
             branch_id,
@@ -349,6 +484,8 @@ def insert_question(
             normalized["stem"],
             normalized["answer"],
             normalized["type"],
+            normalized.get("subtype", ""),
+            normalized.get("language", ""),
             normalized["options"],
             normalized["answer_ids"],
             normalized["explanation"],
@@ -356,6 +493,8 @@ def insert_question(
             normalized.get("images") if isinstance(normalized.get("images"), str)
             else json.dumps(normalized.get("images", []), ensure_ascii=False),
             json.dumps(normalized.get("tables", []), ensure_ascii=False),
+            normalized.get("section", ""),
+            normalized.get("source_location", ""),
         ),
     )
     return cur.lastrowid if cur.rowcount else None

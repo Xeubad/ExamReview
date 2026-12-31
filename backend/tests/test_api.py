@@ -405,8 +405,12 @@ def test_register_writes_accounts_file():
         headers = {"Authorization": f"Bearer {body['token']}"}
         assert c.get("/api/auth/me", headers=headers).json()["user"]["name"] == name
 
-        # 写回账号文件，之后可以直接用密码登录
-        assert load_accounts()[name] == password
+        # 写回账号文件（哈希存储），之后可以直接用密码登录
+        from app.auth import is_password_hashed, verify_password
+
+        stored = load_accounts()[name]
+        assert is_password_hashed(stored)
+        assert verify_password(password, stored)
         assert c.post("/api/auth/login", json={"name": name, "password": password}).status_code == 200
 
         assert c.post("/api/auth/register", json={"name": name, "password": password}).status_code == 409

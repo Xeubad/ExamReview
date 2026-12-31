@@ -4,6 +4,7 @@ import io
 import base64
 import hashlib
 import json
+import sqlite3
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
@@ -23,9 +24,10 @@ from ..services.importer import (
     strip_json_fence,
 )
 from ..services.docx_importer import parse_docx
-from ..services.import_stages import clear_stage, complete_stage, completed_result, create_stage, read_stage
+from ..services.import_stages import clear_stage, complete_stage, completed_result, create_stage, read_stage, stage_replacement
+from ..services.question_media import normalize_media
 from ..services.question_media import _path, store_media, validate_media_content
-from ..services.questions import check_scope, insert_question, normalize_images, normalize_question, normalize_tables
+from ..services.questions import check_scope, insert_question, normalize_images, normalize_question, normalize_tables, write_question_update
 from ..db import transaction
 
 router = APIRouter(prefix="/api", tags=["import"], dependencies=[Depends(require_user)])
@@ -36,12 +38,16 @@ class DocxRowIn(BaseModel):
     stem: str = Field(min_length=1, max_length=5000)
     answer: str = Field(default="", max_length=5000)
     type: str = "qa"
+    subtype: str | None = Field(default=None, max_length=40)
+    language: str | None = Field(default=None, max_length=20)
     branch_id: int | None = Field(default=None, gt=0)
     year_id: int | None = Field(default=None, gt=0)
     phase_id: int | None = Field(default=None, gt=0)
     options: list[dict] = Field(default_factory=list)
     answer_ids: list[str] = Field(default_factory=list)
     explanation: str = ""
+    section: str | None = Field(default=None, max_length=200)
+    source_location: str | None = Field(default=None, max_length=300)
     images: list[dict] | None = None
     tables: list | None = None
 
@@ -51,6 +57,8 @@ class DuplicateActionIn(BaseModel):
     action: str
     images: list[dict] | None = None
     tables: list | None = None
+    index: int | None = Field(default=None, ge=0)
+    row: DocxRowIn | None = None
 
 
 class DocxConfirmIn(BaseModel):
@@ -154,6 +162,14 @@ async def preview_docx(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     staged_rows = []
     duplicates = []
+    existing_rows = conn.execute(
+        "SELECT id, stem, stem_hash, revision FROM questions WHERE branch_id=? AND year_id=? AND phase_id=? ORDER BY id",
+        (branch_id, year_id, phase_id),
+    ).fetchall()
+    exact = {item["stem_hash"]: item for item in existing_rows}
+    similar = {}
+    for item in existing_rows:
+        similar.setdefault(stem_match_key(item["stem"]), []).append(item)
     for index, row in enumerate(preview.rows):
         assets = []
         for asset in row.images:
@@ -173,6 +189,8 @@ async def preview_docx(
             "stem": row.stem,
             "answer": row.answer,
             "type_guess": row.type_guess,
+            "subtype": row.subtype,
+            "language": row.language,
             "options": row.options,
             "answer_ids": row.answer_ids,
             "explanation": row.explanation,
@@ -184,34 +202,25 @@ async def preview_docx(
                 for table in row.tables
             ],
             "warnings": row.warnings,
+            "section": row.section,
+            "source_location": row.source_location,
+            "original_number": row.original_number,
+            "answer_source": row.answer_source,
+            "blocking_issues": row.blocking_issues,
+            "attachment_issues": row.attachment_issues,
         })
         if not row.stem:
             continue
-        existing = conn.execute(
-            "SELECT id, stem FROM questions WHERE stem_hash=? AND branch_id=? AND year_id=? AND phase_id=?",
-            (stem_hash(row.stem), branch_id, year_id, phase_id),
-        ).fetchone()
-        if existing:
-            duplicates.append({
-                "index": index,
-                "question_id": existing["id"],
-                "stem": existing["stem"],
-                "match_type": "exact",
-                "assets": [_public_image(a) for a in assets],
-            })
-            continue
-        # 跨来源题干比对：忽略来源标签、编号、空括号与教材出处。
-        all_existing = conn.execute(
-            "SELECT id, stem FROM questions WHERE branch_id=? AND year_id=? AND phase_id=?",
-            (branch_id, year_id, phase_id),
-        ).fetchall()
-        match = next((item for item in all_existing if stem_match_key(item["stem"]) == stem_match_key(row.stem)), None)
-        if match:
+        existing = exact.get(stem_hash(row.stem))
+        key = stem_match_key(row.stem)
+        matches = [existing] if existing else similar.get(key, []) if key else []
+        for match in matches:
             duplicates.append({
                 "index": index,
                 "question_id": match["id"],
                 "stem": match["stem"],
-                "match_type": "normalized",
+                "match_type": "exact" if existing else "normalized",
+                "revision": match["revision"],
                 "assets": [_public_image(a) for a in assets],
             })
     stage_id = create_stage({"scope": [branch_id, year_id, phase_id], "rows": staged_rows, "duplicates": duplicates})
@@ -244,6 +253,25 @@ def staged_asset(stage_id: str, asset_id: str):
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
     raise HTTPException(status_code=404, detail="预览图片不存在")
+
+
+@router.post("/import/docx/stage/{stage_id}/row/{index}/attachment/{issue_id}", dependencies=[Depends(require_admin)])
+async def replace_staged_attachment(stage_id: str, index: int, issue_id: str, file: UploadFile = File(...)):
+    content_type = (file.content_type or "").lower()
+    if content_type not in {"image/png", "image/jpeg"}:
+        raise HTTPException(status_code=415, detail="补图仅支持 PNG 或 JPEG")
+    raw = await file.read(10 * 1024 * 1024 + 1)
+    try:
+        normalized = normalize_media(raw, content_type)
+        asset = stage_replacement(stage_id, index, issue_id, {
+            "content": base64.b64encode(normalized.content).decode("ascii"),
+            "content_type": normalized.content_type,
+        })
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="导入预览已过期或不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _public_image(asset)
 
 
 @router.post("/import/docx/confirm", dependencies=[Depends(require_admin)])
@@ -285,13 +313,37 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
             )
             _scope_or_400(conn, *row_scope)
             source = stage_rows[row.index]
+            supplied = row.images if row.images is not None else source["images"]
+            supplied_ids = {ref.get("id") for ref in supplied if isinstance(ref, dict)}
+            replaced = {item["replaces"] for item in source["images"] if item.get("replaces") and item["id"] in supplied_ids}
+            missing_issues = [issue["message"] for issue in source.get("attachment_issues", []) if issue["id"] not in replaced]
+            if missing_issues:
+                raise ValueError(f"{label}：{missing_issues[0]}")
             try:
                 resolved_images = _resolve_images(row.images, source["images"])
                 chosen_tables = _resolve_tables(row.tables, source["tables"])
+                row_section = row.section if row.section is not None else source.get("section", "")
+                row_source_location = row.source_location if row.source_location is not None else source.get("source_location", "")
+                if row.subtype is not None:
+                    row_subtype = row.subtype
+                elif row.type == source.get("type_guess"):
+                    row_subtype = source.get("subtype", "")
+                else:
+                    row_subtype = ""
+                if row.language is not None:
+                    row_language = row.language
+                elif row.type == source.get("type_guess"):
+                    row_language = source.get("language", "")
+                else:
+                    row_language = ""
                 normalized = normalize_question(
                     row.stem, row.answer, row.type,
                     [item if isinstance(item, dict) else {} for item in row.options] or None,
                     row.answer_ids or None, row.explanation,
+                    section=row_section,
+                    source_location=row_source_location,
+                    subtype=row_subtype,
+                    language=row_language,
                     images=[item[0] for item in resolved_images],
                     tables=chosen_tables,
                 )
@@ -312,18 +364,58 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
                 media_files[media_id] = content
         duplicate_updates = []
         for action in body.duplicate_actions:
-            if action.action not in {"skip", "attach", "replace"}:
-                raise ValueError("重复题只允许跳过、补充或替换附件")
+            if action.action not in {"skip", "attach", "replace", "update"}:
+                raise ValueError("重复题只允许跳过、补充或替换附件、原位更新")
             if action.action == "skip":
                 continue
-            match = next(item for item in stage["duplicates"] if item["question_id"] == action.question_id)
+            index = action.row.index if action.action == "update" and action.row else action.index
+            matches = [item for item in stage["duplicates"] if item["question_id"] == action.question_id
+                       and (index is None or item["index"] == index)]
+            if len(matches) != 1:
+                raise ValueError("请选择与原题匹配的本次预览候选")
+            match = matches[0]
             source = stage_rows[match["index"]]
-            resolved_images = _resolve_images(action.images, source["images"])
-            chosen_tables = _resolve_tables(action.tables, source["tables"])
+            row = action.row if action.action == "update" else None
+            if action.action == "update" and (row is None or not match.get("revision")):
+                raise ValueError("原位更新需要有效的预览与候选内容，请重新预览")
+            if row and (row.branch_id, row.year_id, row.phase_id) not in {(None, None, None), (branch_id, year_id, phase_id)}:
+                raise ValueError("原位更新不能更改题目范围")
+            resolved_images = _resolve_images(row.images if row else action.images, source["images"])
+            chosen_tables = _resolve_tables(row.tables if row else action.tables, source["tables"])
             images = normalize_images([item[0] for item in resolved_images])
+            normalized = None
+            if row:
+                selected = None if row.images is None else {item.get("id") for item in row.images}
+                replaced = {item.get("replaces") for item in source["images"]
+                            if selected is None or item["id"] in selected}
+                for issue in source.get("attachment_issues", []):
+                    if issue["id"] not in replaced:
+                        raise ValueError(issue["message"])
+                row_section = row.section if row.section is not None else source.get("section", "")
+                row_source_location = row.source_location if row.source_location is not None else source.get("source_location", "")
+                if row.subtype is not None:
+                    row_subtype = row.subtype
+                elif row.type == source.get("type_guess"):
+                    row_subtype = source.get("subtype", "")
+                else:
+                    row_subtype = ""
+                if row.language is not None:
+                    row_language = row.language
+                elif row.type == source.get("type_guess"):
+                    row_language = source.get("language", "")
+                else:
+                    row_language = ""
+                normalized = normalize_question(
+                    row.stem, row.answer, row.type, row.options or None, row.answer_ids or None, row.explanation,
+                    section=row_section,
+                    source_location=row_source_location,
+                    subtype=row_subtype,
+                    language=row_language,
+                    images=images, tables=chosen_tables,
+                )
             for _, content, media_id in resolved_images:
                 media_files[media_id] = content
-            duplicate_updates.append((action, images, chosen_tables))
+            duplicate_updates.append((action, images, chosen_tables, normalized, match))
         imported_ids = []
         updated = 0
         newly_written = []
@@ -339,13 +431,22 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
                 qid = insert_question(conn, normalized, *row_scope)
                 if qid:
                     imported_ids.append(qid)
-            for action, images, tables in duplicate_updates:
+            for action, images, tables, normalized, match in duplicate_updates:
                 record = conn.execute(
-                    "SELECT images, tables, branch_id, year_id, phase_id FROM questions WHERE id=?",
+                    "SELECT images, tables, branch_id, year_id, phase_id, revision FROM questions WHERE id=?",
                     (action.question_id,),
                 ).fetchone()
                 if not record or (record["branch_id"], record["year_id"], record["phase_id"]) != (branch_id, year_id, phase_id):
                     raise ValueError("重复题已不存在")
+                if normalized is not None:
+                    if record["revision"] != match["revision"]:
+                        raise ValueError("原题已修改，请重新预览")
+                    try:
+                        write_question_update(conn, action.question_id, normalized)
+                    except sqlite3.IntegrityError as exc:
+                        raise ValueError("原位更新后的题干与同范围其他题重复") from exc
+                    updated += 1
+                    continue
                 if action.action == "replace":
                     current = images
                     current_tables = tables

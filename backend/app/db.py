@@ -35,9 +35,13 @@ CREATE TABLE IF NOT EXISTS {table} (
   stem       TEXT NOT NULL,
   answer     TEXT NOT NULL,
   type       TEXT NOT NULL DEFAULT 'qa',
+  subtype    TEXT NOT NULL DEFAULT '',
+  language   TEXT NOT NULL DEFAULT '',
   options    TEXT,
   answer_ids TEXT,
   explanation TEXT NOT NULL DEFAULT '',
+  section     TEXT NOT NULL DEFAULT '',
+  source_location TEXT NOT NULL DEFAULT '',
   images     TEXT NOT NULL DEFAULT '[]',
   tables     TEXT NOT NULL DEFAULT '[]',
   stem_hash  TEXT,
@@ -150,6 +154,7 @@ CREATE TABLE IF NOT EXISTS question_progress (
   known            INTEGER,
   flagged          INTEGER NOT NULL DEFAULT 0,
   last_reviewed_at TEXT,
+  last_given_text  TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (user_id, question_id)
 );
 
@@ -166,6 +171,8 @@ CREATE TABLE IF NOT EXISTS simulation_items (
   question_id     INTEGER REFERENCES questions(id) ON DELETE SET NULL,
   stem            TEXT NOT NULL,
   type            TEXT NOT NULL DEFAULT 'qa',
+  subtype         TEXT NOT NULL DEFAULT '',
+  language        TEXT NOT NULL DEFAULT '',
   options         TEXT,
   answer_ids      TEXT,
   answer_ids_given TEXT,
@@ -187,15 +194,21 @@ CREATE TABLE IF NOT EXISTS simulation_items (
 # 旧库升级：CREATE TABLE IF NOT EXISTS 不会补列，逐列 ALTER，幂等。
 QUESTION_EXTRA_COLUMNS = (
     ("type", "TEXT NOT NULL DEFAULT 'qa'"),
+    ("subtype", "TEXT NOT NULL DEFAULT ''"),
+    ("language", "TEXT NOT NULL DEFAULT ''"),
     ("options", "TEXT"),
     ("answer_ids", "TEXT"),
     ("explanation", "TEXT NOT NULL DEFAULT ''"),
+    ("section", "TEXT NOT NULL DEFAULT ''"),
+    ("source_location", "TEXT NOT NULL DEFAULT ''"),
     ("images", "TEXT NOT NULL DEFAULT '[]'"),
     ("tables", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 # 模拟测试加入填空/问答自评：主观题需要快照参考答案与用户作答文本。
 SIMULATION_ITEM_EXTRA_COLUMNS = (
+    ("subtype", "TEXT NOT NULL DEFAULT ''"),
+    ("language", "TEXT NOT NULL DEFAULT ''"),
     ("answer", "TEXT"),
     ("given_text", "TEXT"),
     ("self_graded", "INTEGER"),
@@ -456,8 +469,8 @@ def _migrate_taxonomy(conn: sqlite3.Connection) -> None:
         conn.execute("DROP TABLE IF EXISTS questions_new")
         conn.execute(_questions_ddl("questions_new"))
         old_questions = conn.execute(
-            "SELECT id, subject_id, term_id, phase_id, stem, answer, type, options,"
-            " answer_ids, explanation, images, tables, stem_hash, created_at, revision"
+            "SELECT id, subject_id, term_id, phase_id, stem, answer, type, subtype, language, options,"
+            " answer_ids, explanation, section, source_location, images, tables, stem_hash, created_at, revision"
             " FROM questions ORDER BY id"
         ).fetchall()
         for row in old_questions:
@@ -466,13 +479,15 @@ def _migrate_taxonomy(conn: sqlite3.Connection) -> None:
                 raise sqlite3.IntegrityError(f"题目 {row['id']} 的分类引用不完整，无法升级")
             conn.execute(
                 "INSERT INTO questions_new"
-                " (id, branch_id, year_id, phase_id, stem, answer, type, options,"
-                " answer_ids, explanation, images, tables, stem_hash, created_at, revision)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " (id, branch_id, year_id, phase_id, stem, answer, type, subtype, language, options,"
+                " answer_ids, explanation, section, source_location, images, tables, stem_hash, created_at, revision)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     row["id"], mapped[0], mapped[1], row["phase_id"], row["stem"],
-                    row["answer"], row["type"], row["options"], row["answer_ids"],
-                    row["explanation"], row["images"], row["tables"], row["stem_hash"],
+                    row["answer"], row["type"], row["subtype"], row["language"],
+                    row["options"], row["answer_ids"],
+                    row["explanation"], row["section"], row["source_location"],
+                    row["images"], row["tables"], row["stem_hash"],
                     row["created_at"], row["revision"],
                 ),
             )
@@ -550,6 +565,7 @@ PROGRESS_EXTRA_COLUMNS = (
     ("known", "INTEGER"),
     ("flagged", "INTEGER NOT NULL DEFAULT 0"),
     ("last_reviewed_at", "TEXT"),
+    ("last_given_text", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # 多用户：进度、每日统计改为按人，模拟成绩补 user_id。
@@ -567,6 +583,7 @@ CREATE TABLE question_progress_new (
   known            INTEGER,
   flagged          INTEGER NOT NULL DEFAULT 0,
   last_reviewed_at TEXT,
+  last_given_text  TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (user_id, question_id)
 )
 """
@@ -649,6 +666,48 @@ def _rebuild_practice_daily_for_user(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _backfill_subtype_language(conn: sqlite3.Connection) -> None:
+    """幂等回填 questions 与 simulation_items 的缺失 subtype/language。
+
+    - questions：只填缺失列（空串或 NULL），绝不覆盖人工设置；仅按明确章节推断。
+    - simulation_items：仅按快照自身字段（type/subtype/language）回退，绝不回读实时 questions 表。
+    """
+    from .services.questions import infer_language, infer_subtype
+
+    rows = conn.execute(
+        "SELECT id, type, subtype, language, section FROM questions"
+        " WHERE subtype IS NULL OR TRIM(subtype) = '' OR language IS NULL OR TRIM(language) = ''"
+    ).fetchall()
+    for row in rows:
+        qtype = (row["type"] or "qa").strip().lower()
+        section = row["section"] or ""
+        cur_sub = (row["subtype"] or "").strip()
+        cur_lang = (row["language"] or "").strip()
+        new_sub = cur_sub if cur_sub else infer_subtype(qtype, section)
+        new_lang = cur_lang if cur_lang else infer_language(qtype, new_sub, section)
+        if new_sub != (row["subtype"] or "") or new_lang != (row["language"] or ""):
+            conn.execute(
+                "UPDATE questions SET subtype = ?, language = ? WHERE id = ?",
+                (new_sub, new_lang, row["id"]),
+            )
+
+    sim_rows = conn.execute(
+        "SELECT id, type, subtype, language FROM simulation_items"
+        " WHERE subtype IS NULL OR TRIM(subtype) = '' OR language IS NULL OR TRIM(language) = ''"
+    ).fetchall()
+    for row in sim_rows:
+        qtype = (row["type"] or "qa").strip().lower()
+        cur_sub = (row["subtype"] or "").strip()
+        cur_lang = (row["language"] or "").strip()
+        new_sub = cur_sub if cur_sub else infer_subtype(qtype, "")
+        new_lang = cur_lang if cur_lang else infer_language(qtype, new_sub, "")
+        if new_sub != (row["subtype"] or "") or new_lang != (row["language"] or ""):
+            conn.execute(
+                "UPDATE simulation_items SET subtype = ?, language = ? WHERE id = ?",
+                (new_sub, new_lang, row["id"]),
+            )
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     columns = _columns(conn, "questions")
     for name, ddl in QUESTION_EXTRA_COLUMNS:
@@ -686,6 +745,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in SIMULATION_ITEM_EXTRA_COLUMNS:
         if name not in sim_item_columns:
             conn.execute(f"ALTER TABLE simulation_items ADD COLUMN {name} {ddl}")
+    _backfill_subtype_language(conn)
     # 依赖新列的索引必须等 ALTER/重建之后再建，否则旧库启动即报 no such column
     conn.execute("CREATE INDEX IF NOT EXISTS idx_question_type ON questions(type)")
     conn.execute(

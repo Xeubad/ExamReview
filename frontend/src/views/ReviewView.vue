@@ -6,12 +6,20 @@ import Pagination from '../components/Pagination.vue'
 import QuestionList from '../components/QuestionList.vue'
 import QuestionOptions from '../components/QuestionOptions.vue'
 import QuestionText from '../components/QuestionText.vue'
+import QuestionWorkbench from '../components/QuestionWorkbench.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import TypePicker from '../components/TypePicker.vue'
 import { api, getToken } from '../api.js'
 import { TYPE_LABELS, gradeAnswer } from '../lib/quiz.js'
 import { matchesFillAnswer, reviewPresentation } from '../lib/reviewAnswers.js'
 import { imagesAt, tablesAt } from '../lib/questionMedia.js'
+import { buildStaticPreview, staticPreviewUnavailableReason } from '../lib/codePreview.js'
+import { canStaticPreview, getSubtypeLabel, normalizeSubtype } from '../lib/questionTypes.js'
+import {
+  formatWorkbenchAnswerForDisplay,
+  loadDraft,
+  saveDraft,
+} from '../lib/workbench.js'
 import { currentBranch, currentPhase, isAdmin, scopeReady, store } from '../store'
 import { branchLabel } from '../lib/scope.js'
 
@@ -24,6 +32,7 @@ const tab = ref(route.query.tab === 'list' ? 'list' : 'cards')
 
 /* ---------- 卡片流 ---------- */
 const cardType = ref(initialType)
+const cardSubtypes = ref([])
 const cards = ref([])
 const available = ref(0)
 const cardIndex = ref(0)
@@ -35,6 +44,8 @@ const selfRating = ref(null)
 const cardLoading = ref(false)
 const cardError = ref('')
 const finished = ref(false)
+const storageNotice = ref('')
+const draftLimitError = ref('')
 let cardVersion = 0
 let cardsStale = false
 
@@ -42,10 +53,25 @@ const card = computed(() => cards.value[cardIndex.value] || null)
 const presentation = computed(() => reviewPresentation(card.value))
 const writtenCard = computed(() => ['fill', 'open'].includes(presentation.value.kind))
 const referenceOnly = computed(() => ['note', 'exercise'].includes(presentation.value.kind))
+const cardSubtype = computed(() => {
+  if (!card.value) return ''
+  if (card.value.type === 'fill') return 'fill'
+  return normalizeSubtype(card.value.type, card.value.subtype) || 'general'
+})
+const formattedTypedAnswer = computed(() =>
+  formatWorkbenchAnswerForDisplay(cardSubtype.value, typedAnswer.value),
+)
+const staticPreview = computed(() =>
+  canStaticPreview(card.value, revealed.value) ? buildStaticPreview(card.value?.answer || '') : null,
+)
+const staticPreviewHint = computed(() =>
+  staticPreviewUnavailableReason(card.value, revealed.value, staticPreview.value),
+)
 const cardLabel = computed(() => {
   if (presentation.value.kind === 'note') return '知识点'
   if (presentation.value.kind === 'exercise') return '教材练习'
-  return TYPE_LABELS[card.value?.type]
+  const sub = getSubtypeLabel(card.value?.subtype, card.value?.type)
+  return sub || TYPE_LABELS[card.value?.type]
 })
 const studyHint = computed(() => {
   if (referenceOnly.value || revealed.value) return ''
@@ -64,12 +90,56 @@ const fillVerdict = computed(() => checked.value && presentation.value.kind === 
   : null)
 const emptyTypeLabel = computed(() => TYPE_LABELS[cardType.value] || '全部题目')
 
+function storage() {
+  try { return window.localStorage } catch { return null }
+}
+
+function draftScopeFor(item) {
+  if (!item) return null
+  return {
+    page: 'review',
+    account: store.user?.id ?? '',
+    questionId: item.id,
+    revision: item.revision ?? '',
+  }
+}
+
+function restoreCardDraft() {
+  draftLimitError.value = ''
+  const scope = draftScopeFor(card.value)
+  if (!scope || !writtenCard.value) return
+  const res = loadDraft(storage(), scope)
+  if (!res.ok) {
+    storageNotice.value = '浏览器本地存储不可用，刷新后草稿不会保留；你仍可正常作答。'
+    return
+  }
+  storageNotice.value = ''
+  typedAnswer.value = res.value || ''
+}
+
+function onTypedAnswerUpdate(value) {
+  typedAnswer.value = value
+  const scope = draftScopeFor(card.value)
+  if (!scope) return
+  const res = saveDraft(storage(), scope, value)
+  if (!res.ok) {
+    storageNotice.value = res.error || '浏览器无法保存本题草稿，刷新后不会保留；你仍可正常作答。'
+  } else {
+    storageNotice.value = ''
+  }
+}
+
+function onDraftLimitError(state) {
+  draftLimitError.value = state?.exceedsLimit ? state.error : ''
+}
+
 function resetAnswer() {
   chosen.value = []
   typedAnswer.value = ''
   revealed.value = false
   checked.value = false
   selfRating.value = null
+  draftLimitError.value = ''
 }
 
 async function loadCards() {
@@ -88,11 +158,13 @@ async function loadCards() {
       mode: 'random',
       all_questions: true,
       ...(cardType.value ? { types: cardType.value } : {}),
+      ...(cardSubtypes.value.length ? { subtypes: cardSubtypes.value.join(',') } : {}),
     })
     if (version !== cardVersion) return
     cards.value = data.items
     available.value = data.available
     finished.value = !data.items.length
+    restoreCardDraft()
   } catch (err) {
     if (version !== cardVersion) return
     if (!getToken()) store.token = ''
@@ -111,6 +183,7 @@ function go(delta) {
   }
   cardIndex.value = next
   resetAnswer()
+  restoreCardDraft()
 }
 
 function choose(ids) {
@@ -123,7 +196,7 @@ function reveal() {
 }
 
 function checkWrittenAnswer() {
-  if (!writtenCard.value || revealed.value || !typedAnswer.value.trim()) return
+  if (!writtenCard.value || revealed.value || draftLimitError.value || !typedAnswer.value.trim()) return
   checked.value = true
   reveal()
 }
@@ -248,6 +321,9 @@ watch(cardType, () => {
   if (tab.value === 'cards') saveQuery()
   loadCards()
 })
+watch(() => cardSubtypes.value.join(','), () => {
+  if (tab.value === 'cards') loadCards()
+})
 watch(typeFilter, () => {
   if (tab.value === 'list') saveQuery()
   load()
@@ -290,7 +366,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     </div>
 
     <section v-if="tab === 'cards'" class="study-deck" aria-label="背题卡片">
-      <TypePicker v-model="cardType" :types="types" />
+      <TypePicker v-model="cardType" v-model:selected-subtypes="cardSubtypes" :types="types" show-subtypes />
 
       <p v-if="cardError" class="message error" role="alert">{{ cardError }}</p>
       <p v-else-if="cardLoading" class="state-message">正在抽题…</p>
@@ -330,27 +406,32 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
 
           <QuestionText class="study-stem" :text="card.stem" :images="imagesAt(card.images, 'stem')" :tables="tablesAt(card.tables, 'stem')" />
-          <label v-if="!revealed && writtenCard" class="study-entry">
+          <div v-if="!revealed && writtenCard" class="study-entry">
             <span>你的作答</span>
             <input
               v-if="presentation.kind === 'fill'"
-              :key="card.id"
-              v-model="typedAnswer"
+              :key="`${card.id}-${card.revision || ''}`"
+              :value="typedAnswer"
               type="text"
               placeholder="填写答案"
               enterkeyhint="done"
               autocomplete="off"
+              @input="onTypedAnswerUpdate($event.target.value)"
               @keydown.enter="onFillEnter"
             />
-            <textarea
+            <QuestionWorkbench
               v-else
-              :key="card.id"
-              v-model="typedAnswer"
-              :class="{ 'study-code': card.type === 'code' }"
-              rows="4"
-              placeholder="写下你的答案，再与参考答案对照"
-            ></textarea>
-          </label>
+              :key="`${card.id}-${card.revision || ''}`"
+              :question="card"
+              :model-value="typedAnswer"
+              :revealed="false"
+              :show-storage-warning="Boolean(storageNotice)"
+              :storage-warning-text="storageNotice"
+              @update:model-value="onTypedAnswerUpdate"
+              @limit-error="onDraftLimitError"
+            />
+            <p v-if="presentation.kind === 'fill' && storageNotice" class="error-text" role="status">{{ storageNotice }}</p>
+          </div>
           <QuestionOptions
             v-if="presentation.kind === 'choice' && !revealed"
             :question="card"
@@ -380,15 +461,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               :model-value="chosen"
             />
             <template v-if="writtenCard">
-              <div :class="{ 'study-comparison': typedAnswer.trim() }">
-                <div v-if="typedAnswer.trim()" class="study-response">
+              <div :class="{ 'study-comparison': formattedTypedAnswer.trim() }">
+                <div v-if="formattedTypedAnswer.trim()" class="study-response">
                   <strong>你的作答</strong>
-                  <div class="study-response-text" :class="{ 'study-code': card.type === 'code' }">{{ typedAnswer }}</div>
+                  <div class="study-response-text" :class="{ 'study-code': card.type === 'code' }">{{ formattedTypedAnswer }}</div>
                 </div>
                 <div class="study-reference">
                   <strong>参考答案</strong>
                   <QuestionText v-if="presentation.kind === 'fill'" class="study-response-text" :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
                   <QuestionText v-else :text="card.answer" :images="imagesAt(card.images, 'answer')" :tables="tablesAt(card.tables, 'answer')" />
+                  <div v-if="staticPreview" class="study-preview-box">
+                    <div class="study-preview-head">静态 HTML/CSS 预览（无脚本沙箱）</div>
+                    <iframe class="study-preview-frame" sandbox="" title="HTML/CSS 静态预览" :srcdoc="staticPreview.srcdoc"></iframe>
+                  </div>
+                  <p v-else-if="staticPreviewHint" class="search-help preview-unavailable-hint">{{ staticPreviewHint }}</p>
                 </div>
               </div>
             </template>
@@ -405,7 +491,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
 
           <div v-if="!revealed && writtenCard" class="study-actions">
-            <button type="button" class="btn-primary" :disabled="!typedAnswer.trim()" @click="checkWrittenAnswer">核对答案</button>
+            <button type="button" class="btn-primary" :disabled="Boolean(draftLimitError) || !typedAnswer.trim()" @click="checkWrittenAnswer">核对答案</button>
             <button type="button" class="secondary-button" @click="reveal">直接看答案</button>
           </div>
 
@@ -490,3 +576,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     </template>
   </div>
 </template>
+
+<style scoped>
+.study-preview-box { margin-top: 10px; border: 1px solid #dce5df; border-radius: 6px; overflow: hidden; background: #fff; }
+.study-preview-head { padding: 6px 10px; font-size: 12px; color: var(--muted, #56675e); background: #f2f5f3; border-bottom: 1px solid #dce5df; }
+.study-preview-frame { width: 100%; min-height: 220px; border: 0; background: #fff; display: block; }
+</style>

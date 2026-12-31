@@ -12,6 +12,7 @@ from ..db import ensure_default_school, get_db, transaction
 from ..schemas import CopyQuestionsIn, MoveNodeIn, OrderIn, QuestionIn, RenameIn, TaxonomyNodeIn
 from ..services.importer import DUPLICATE_REASON, MAX_SKIPPED_ITEMS, SKIPPED_STEM_PREVIEW
 from ..services.questions import (
+    ALLOWED_SUBTYPES,
     CHOICE_TYPES,
     QUESTION_TYPES,
     QuestionError,
@@ -23,6 +24,7 @@ from ..services.questions import (
     cond_unseen,
     cond_wrong_open,
     insert_question,
+    write_question_update,
     normalize_question,
     serialize_question,
 )
@@ -486,6 +488,8 @@ def search(
     phase_id: int = Query(..., description="阶段 id"),
     q: str = Query("", max_length=500, description="关键词，模糊匹配题目、答案或选项"),
     type: str = Query("", max_length=20, description="题型过滤"),
+    subtype: str = Query("", max_length=40, description="细分题型过滤"),
+    section: str = Query("", max_length=200, description="章节过滤"),
     limit: int = Query(SEARCH_LIMIT, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user=Depends(require_user),
@@ -501,6 +505,23 @@ def search(
             raise HTTPException(status_code=400, detail="未知题型")
         sql += " AND type = ?"
         params.append(type)
+    if subtype:
+        all_subtypes = {s for subs in ALLOWED_SUBTYPES.values() for s in subs}
+        clean_sub = subtype.strip().lower()
+        if clean_sub not in all_subtypes:
+            raise HTTPException(status_code=400, detail="未知细分题型")
+        if clean_sub == "code_general":
+            sql += " AND (subtype = ? OR (subtype = '' AND type = 'code'))"
+            params.append(clean_sub)
+        elif clean_sub == "general":
+            sql += " AND (subtype = ? OR (subtype = '' AND type = 'qa'))"
+            params.append(clean_sub)
+        else:
+            sql += " AND subtype = ?"
+            params.append(clean_sub)
+    if section:
+        sql += " AND section = ?"
+        params.append(section)
     words = q.split()
     if len(words) > 20:
         raise HTTPException(status_code=400, detail="关键词最多 20 个")
@@ -520,6 +541,23 @@ def search(
     return {"total": total, "items": rows}
 
 
+@router.get("/questions/sections")
+def question_sections(
+    branch_id: int = Query(...),
+    year_id: int = Query(...),
+    phase_id: int = Query(...),
+    user=Depends(require_user),
+    conn=Depends(get_db),
+):
+    rows = conn.execute(
+        "SELECT section, COUNT(*) AS count FROM questions"
+        " WHERE branch_id = ? AND year_id = ? AND phase_id = ? AND section <> ''"
+        " GROUP BY section ORDER BY section",
+        (branch_id, year_id, phase_id),
+    ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
 @router.post("/questions", status_code=201, dependencies=[Depends(require_admin)])
 def add_question(
     body: QuestionIn,
@@ -533,9 +571,13 @@ def add_question(
             stem=body.stem,
             answer=body.answer,
             type=body.type,
+            subtype=body.subtype,
+            language=body.language,
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
             explanation=body.explanation,
+            section=body.section,
+            source_location=body.source_location,
             images=body.images,
             tables=body.tables,
         )
@@ -580,18 +622,25 @@ def copy_questions(body: CopyQuestionsIn, conn=Depends(get_db)):
     normalized_rows = []
     for qid in ids:
         row = rows[qid]
-        normalized = normalize_question(
+        clean_row = serialize_question(row)
+        try:
+            normalized = normalize_question(
                 stem=row["stem"],
                 answer=row["answer"],
                 type=row["type"],
+                subtype=clean_row["subtype"],
+                language=clean_row["language"],
                 options=json.loads(row["options"]) if row["options"] else None,
                 explanation=row["explanation"],
+                section=row["section"] or "",
+                source_location=row["source_location"] or "",
                 answer_ids=json.loads(row["answer_ids"]) if row["answer_ids"] else None,
                 images=json.loads(row["images"]) if row["images"] else [],
                 tables=json.loads(row["tables"]) if row["tables"] else [],
             )
-        try:
             validate_media_references(normalized["images"])
+        except QuestionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         normalized_rows.append(normalized)
@@ -630,37 +679,40 @@ def update_question(question_id: int, body: QuestionIn, conn=Depends(get_db)):
         return value if isinstance(value, list) else []
     images = _existing_list(existing["images"]) if body.images is None else body.images
     tables = _existing_list(existing["tables"]) if body.tables is None else body.tables
+    existing_clean = serialize_question(existing)
+    existing_type = (existing_clean["type"] or "qa").strip().lower()
+    new_type = (body.type or "qa").strip().lower()
+    type_changed = new_type != existing_type
+    if "subtype" in body.model_fields_set:
+        subtype_value = body.subtype
+    elif type_changed:
+        subtype_value = ""
+    else:
+        subtype_value = existing_clean["subtype"]
+    if "language" in body.model_fields_set:
+        language_value = body.language
+    elif type_changed:
+        language_value = ""
+    else:
+        language_value = existing_clean["language"]
     try:
         normalized = normalize_question(
             stem=body.stem,
             answer=body.answer,
             type=body.type,
+            subtype=subtype_value,
+            language=language_value,
             options=[o.model_dump() for o in body.options] if body.options else None,
             answer_ids=body.answer_ids,
             explanation=body.explanation,
+            section=body.section,
+            source_location=body.source_location,
             images=images,
             tables=tables,
         )
         validate_media_references(normalized["images"])
-        from ..services.importer import stem_hash
-
         with transaction(conn):
-            conn.execute(
-                "UPDATE questions SET stem = ?, answer = ?, type = ?, options = ?,"
-                " answer_ids = ?, explanation = ?, stem_hash = ?, images = ?, tables = ?, revision = lower(hex(randomblob(16))) WHERE id = ?",
-                (
-                    normalized["stem"],
-                    normalized["answer"],
-                    normalized["type"],
-                    normalized["options"],
-                    normalized["answer_ids"],
-                    normalized["explanation"],
-                    stem_hash(normalized["stem"]),
-                    json.dumps(normalized["images"], ensure_ascii=False),
-                    json.dumps(normalized["tables"], ensure_ascii=False),
-                    question_id,
-                ),
-            )
+            write_question_update(conn, question_id, normalized)
     except QuestionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
@@ -719,11 +771,13 @@ def quiz(
     year_id: int = Query(...),
     phase_id: int = Query(...),
     types: str = Query(",".join(QUESTION_TYPES), description="逗号分隔的题型"),
+    subtypes: str = Query("", max_length=400, description="逗号分隔的细分题型"),
     count: int = Query(20, ge=1, le=200),
     all_questions: bool = Query(False),
     mode: str = Query("random", description=" / ".join(QUIZ_MODES)),
     question_ids: str = Query("", max_length=4000, description="指定题目 id，逗号分隔；用于重刷本轮错题"),
     hide_answers: bool = Query(False, description="模拟考试抽题时隐藏答案、解析及其图片/表格附件"),
+    available_only: bool = Query(False, description="仅统计符合条件的题量，不返回题目和答案"),
     user=Depends(require_user),
     conn=Depends(get_db),
 ):
@@ -733,6 +787,7 @@ def quiz(
     )
     params: list = [branch_id, year_id, phase_id]
     ids: list[int] = []
+    selected_subtypes: list[str] = []
     if question_ids.strip():
         try:
             ids = [int(part) for part in question_ids.split(",") if part.strip()]
@@ -751,11 +806,36 @@ def quiz(
             raise HTTPException(status_code=400, detail="抽题模式不合法")
         sql = base + f" AND q.type IN ({','.join('?' for _ in selected)})"
         params += selected
+        if subtypes.strip():
+            all_subtypes = {s for subs in ALLOWED_SUBTYPES.values() for s in subs}
+            selected_subtypes = list(dict.fromkeys(s.strip().lower() for s in subtypes.split(",") if s.strip()))
+            if any(s not in all_subtypes for s in selected_subtypes):
+                raise HTTPException(status_code=400, detail="细分题型不合法")
+            clauses = []
+            for s in selected_subtypes:
+                if s == "code_general":
+                    clauses.append("(q.subtype = ? OR (q.subtype = '' AND q.type = 'code'))")
+                    params.append(s)
+                elif s == "general":
+                    clauses.append("(q.subtype = ? OR (q.subtype = '' AND q.type = 'qa'))")
+                    params.append(s)
+                else:
+                    clauses.append("q.subtype = ?")
+                    params.append(s)
+            sql += " AND (" + " OR ".join(clauses) + ")"
         if mode in _MODE_CONDITIONS:
             sql += " AND " + _MODE_CONDITIONS[mode](user["id"])
         order = " ORDER BY q.id ASC" if mode == "sequential" else " ORDER BY RANDOM()"
         limit, limit_params = ("", []) if all_questions else (" LIMIT ?", [count])
     available = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
+    if available_only:
+        return {
+            "items": [],
+            "available": available,
+            "mode": "custom" if ids else mode,
+            "types": [] if ids else selected,
+            "subtypes": [] if ids else selected_subtypes,
+        }
     rows = attach_progress(conn, conn.execute(sql + order + limit, params + limit_params), user["id"])
     if hide_answers:
         rows = [_redact_exam_question(item) for item in rows]
@@ -764,6 +844,7 @@ def quiz(
         "available": available,
         "mode": "custom" if ids else mode,
         "types": sorted({row["type"] for row in rows}) if ids else selected,
+        "subtypes": sorted({row.get("subtype", "") for row in rows if row.get("subtype")}) if ids else selected_subtypes,
     }
 
 
@@ -786,6 +867,8 @@ def _redact_exam_question(item: dict) -> dict:
         "id": item.get("id"),
         "revision": item.get("revision"),
         "type": item.get("type"),
+        "subtype": item.get("subtype", ""),
+        "language": item.get("language", ""),
         "stem": item.get("stem", ""),
         "options": options,
         "images": images,
@@ -798,7 +881,17 @@ def _redact_exam_question(item: dict) -> dict:
 
 def _export_row(row) -> dict:
     data = serialize_question(row)
-    item = {"stem": data["stem"], "answer": data["answer"], "type": data["type"]}
+    item = {
+        "stem": data["stem"],
+        "answer": data["answer"],
+        "type": data["type"],
+        "subtype": data.get("subtype", ""),
+        "language": data.get("language", ""),
+    }
+    if data.get("section"):
+        item["section"] = data["section"]
+    if data.get("source_location"):
+        item["source_location"] = data["source_location"]
     if data["explanation"]:
         item["explanation"] = data["explanation"]
     if data["type"] in CHOICE_TYPES:

@@ -1,12 +1,22 @@
 import { CHOICE_TYPES } from './quiz.js'
+import { isValidSubtypeForType, normalizeLanguage, normalizeSubtype } from './questionTypes.js'
 
 export function normalizeDocxRow(row, scope) {
+  const type = row.type_guess || row.type || 'qa'
+  const rawSubtype = row.subtype_guess ?? row.subtype ?? ''
+  const subtype = normalizeSubtype(type, rawSubtype)
+  const rawLanguage = row.language_guess ?? row.language ?? ''
+  const language = normalizeLanguage(rawLanguage, subtype)
   return {
     index: row.index,
-    include: true,
+    include: !(row.blocking_issues || []).length,
     stem: row.stem || '',
     answer: row.answer || '',
-    type: row.type_guess || 'qa',
+    type,
+    subtype,
+    language,
+    subtype_guess: row.subtype_guess ?? '',
+    language_guess: row.language_guess ?? '',
     options: (row.options || []).map((option) => ({ id: option.id, text: option.text || '' })),
     answer_ids: [...(row.answer_ids || [])],
     year_id: scope.year_id,
@@ -19,6 +29,12 @@ export function normalizeDocxRow(row, scope) {
     role_guess: row.role_guess || '',
     confidence: row.confidence || '',
     warnings: [...(row.warnings || [])],
+    section: row.section || '',
+    source_location: row.source_location || '',
+    original_number: row.original_number || '',
+    answer_source: row.answer_source || '',
+    blocking_issues: [...(row.blocking_issues || [])],
+    attachment_issues: [...(row.attachment_issues || [])],
   }
 }
 
@@ -59,6 +75,11 @@ export function isChoiceRow(row) {
 }
 
 export function docxRowValidationIssue(row) {
+  const supplied = new Set((row.images || []).map((image) => image.id))
+  const pending = (row.attachment_issues || []).find(
+    (issue) => !(row.images || []).some((image) => image.replaces === issue.id && supplied.has(image.id)),
+  )
+  if (pending) return `${pending.message}（请展开题目补图）`
   if (!isChoiceRow(row)) {
     const hasAnswer = String(row.answer || '').trim()
     const hasExplanation = String(row.explanation || '').trim()
@@ -84,13 +105,19 @@ export function docxRowValidationIssue(row) {
 }
 
 export function buildDocxPayload(preview, includedNewRows, activeDuplicateActions, rows) {
-  const payloadRows = includedNewRows.map((row) => {
+  const rowPayload = (row) => {
     const choice = isChoiceRow(row)
+    const rawSubtype = typeof row.subtype === 'string' ? row.subtype.trim() : ''
+    const subtype = !choice && rawSubtype && isValidSubtypeForType(row.type, rawSubtype) ? rawSubtype : ''
+    const rawLanguage = typeof row.language === 'string' ? row.language.trim() : ''
+    const language = choice ? '' : (rawLanguage ? normalizeLanguage(rawLanguage, subtype) : '')
     return {
       index: row.index,
       stem: row.stem,
       answer: choice ? '' : row.answer,
       type: row.type,
+      subtype,
+      language,
       branch_id: row.branch_id,
       year_id: row.year_id,
       phase_id: row.phase_id,
@@ -99,16 +126,58 @@ export function buildDocxPayload(preview, includedNewRows, activeDuplicateAction
       explanation: row.explanation || '',
       images: row.images.map(imagePayload),
       tables: tablesPayload(row),
+      section: row.section || '',
+      source_location: row.source_location || '',
     }
-  })
+  }
   const actions = activeDuplicateActions.filter((action) => action.action !== 'skip').map((action) => {
     const row = rows.find((item) => item.index === action.index)
+    if (action.action === 'update') return { question_id: action.question_id, action: 'update', row: rowPayload(row) }
     return {
       question_id: action.question_id,
       action: action.action,
+      index: action.index,
       images: (row?.images || []).map(imagePayload),
       tables: row ? tablesPayload(row) : [],
     }
   })
-  return { stage_id: preview.stage_id, rows: payloadRows, duplicate_actions: actions }
+  return { stage_id: preview.stage_id, rows: includedNewRows.map(rowPayload), duplicate_actions: actions }
+}
+
+function csvCell(value) {
+  const raw = String(value ?? '')
+  const text = /^(?:\s*[=+\-@＝＋－＠]|[\t\r\n])/.test(raw) ? `'${raw}` : raw
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+const DUPLICATE_ACTION_LABELS = { skip: '跳过（保留原题）', attach: '补充本次附件', replace: '替换原题附件', update: '原位更新内容及附件' }
+
+/**
+ * 导出导入前需要人工确认的题目。CSV 带 UTF-8 BOM，便于 Excel 直接打开中文；
+ * 只导出清单，不会修改题目或触发导入。
+ */
+export function buildReviewChecklistCsv(rows, duplicateActions = [], filename = '') {
+  const duplicates = new Map(duplicateActions.map((item) => [item.index, item]))
+  const header = ['序号', '处理状态', '源文件', '章节', '原题号', '原稿位置', '题型', '题干', '答案', '答案来源', '解析', '问题与警告', '图片数', '表格数', '匹配现有题ID']
+  const lines = [header.map(csvCell).join(',')]
+  for (const row of rows || []) {
+    const duplicate = duplicates.get(row.index)
+    const repaired = new Set((row.images || []).map((item) => item.replaces).filter(Boolean))
+    const missing = (row.attachment_issues || []).filter((item) => !repaired.has(item.id))
+    const repairedMessages = new Set((row.attachment_issues || []).filter((item) => repaired.has(item.id)).map((item) => item.message))
+    const issue = docxRowValidationIssue(row)
+    const blocked = issue ? [...(row.blocking_issues || []).filter((item) => !repairedMessages.has(item)), ...missing.map((item) => item.message)] : []
+    const issues = [...blocked, ...(row.warnings || []).filter((item) => !repairedMessages.has(item))]
+    const candidate = /红色标注|候选/.test(row.answer_source || '')
+    if (!duplicate && !issues.length && !candidate) continue
+    const status = duplicate
+      ? `重复题：${DUPLICATE_ACTION_LABELS[duplicate.action] || duplicate.action}`
+      : missing.length ? '待补附件' : blocked.length ? '待修复' : candidate ? '答案待核对' : '含警告'
+    lines.push([
+      row.index + 1, status, filename, row.section, row.original_number, row.source_location, row.type, row.stem, row.answer, row.answer_source, row.explanation,
+      [...new Set(issues)].join('；'), (row.images || []).length, (row.tables || []).length,
+      duplicate ? duplicate.question_id : '',
+    ].map(csvCell).join(','))
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`
 }

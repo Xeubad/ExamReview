@@ -99,6 +99,39 @@ def test_docx_confirm_inserts_and_repeat_duplicate_only_adds_attachments():
         assert client.delete(f"/api/questions/{qid}", headers=ADMIN).status_code == 204
 
 
+def test_docx_explicit_duplicate_update_preserves_wrong_question_and_rejects_stale_preview():
+    with TestClient(app) as client:
+        scope = _scope(client)
+        path = '/api/import/docx'
+        def preview():
+            response = client.post(f'{path}/preview', headers=ADMIN, data=scope,
+                files={'file': ('study.docx', _docx('1. Update target'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')})
+            assert response.status_code == 200, response.text
+            return response.json()['stage_id']
+
+        row = {'index': 0, 'stem': 'Update target', 'answer': 'before', 'type': 'qa'}
+        created = client.post(f'{path}/confirm', headers=ADMIN, json={'stage_id': preview(), 'rows': [row]})
+        assert created.status_code == 200, created.text
+        qid = created.json()['imported_ids'][0]
+        attempt = client.post('/api/progress', headers=ADMIN, json={'question_id': qid, 'answer_ids': [], 'is_correct': False})
+        assert attempt.status_code == 200, attempt.text
+        def question():
+            return next(item for item in client.get('/api/questions', params=scope, headers=ADMIN).json()['items'] if item['id'] == qid)
+        before = question()
+        stale, fresh = preview(), preview()
+        action = {'action': 'update', 'question_id': qid, 'row': {**row, 'answer': 'after', 'section': 'Edited'}}
+        updated = client.post(f'{path}/confirm', headers=ADMIN, json={'stage_id': fresh, 'duplicate_actions': [action]})
+        assert updated.status_code == 200, updated.text
+        after = question()
+        assert (after['answer'], after['section']) == ('after', 'Edited')
+        assert after['revision'] != before['revision']
+        assert any(item['id'] == qid for item in client.get('/api/wrong-questions', params=scope, headers=ADMIN).json()['items'])
+        rejected = client.post(f'{path}/confirm', headers=ADMIN, json={'stage_id': stale, 'duplicate_actions': [action]})
+        assert rejected.status_code == 400, rejected.text
+        assert question()['revision'] == after['revision']
+        assert client.delete(f'/api/questions/{qid}', headers=ADMIN).status_code == 204
+
+
 def test_docx_confirm_rejects_expired_or_unknown_stage():
     with TestClient(app) as client:
         response = client.post("/api/import/docx/confirm", headers=ADMIN, json={"stage_id": "missing-stage", "rows": [], "duplicate_actions": []})

@@ -158,3 +158,89 @@ def delete_staged_media(stage_id: str) -> None:
 
                 shutil.rmtree(path)
         root.rmdir()
+
+
+def _collect_image_ids_from_table(conn, table: str) -> set[str]:
+    import json
+
+    cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+    if "images" not in cols:
+        return set()
+    ids: set[str] = set()
+    for (raw,) in conn.execute(
+        f'SELECT images FROM "{table}" WHERE images IS NOT NULL AND images != ""'
+    ):
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and _MEDIA_ID.fullmatch(item["id"]):
+                ids.add(item["id"])
+    return ids
+
+
+def _collect_staged_image_ids() -> set[str]:
+    import json
+
+    staging = Path(MEDIA_ROOT) / "staging"
+    if not staging.is_dir():
+        return set()
+    ids: set[str] = set()
+    for stage_file in staging.glob("*/stage.json"):
+        try:
+            data = json.loads(stage_file.read_text(encoding="utf-8"))
+            rows = (data.get("payload") or {}).get("rows") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            images = row.get("images") if isinstance(row, dict) else None
+            if not isinstance(images, list):
+                continue
+            for item in images:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and _MEDIA_ID.fullmatch(item["id"]):
+                    ids.add(item["id"])
+    return ids
+
+
+def prune_orphan_media(conn, min_age_seconds: int = 3600) -> int:
+    """删除未被题目、模拟快照或活跃 Word 暂存引用的陈旧图片文件。"""
+    import time
+
+    root = Path(MEDIA_ROOT)
+    if not root.is_dir():
+        return 0
+    referenced = (
+        _collect_image_ids_from_table(conn, "questions")
+        | _collect_image_ids_from_table(conn, "simulation_items")
+        | _collect_staged_image_ids()
+    )
+    now = time.time()
+    removed = 0
+    for bucket in list(root.iterdir()):
+        if not bucket.is_dir() or bucket.name == "staging" or not re.fullmatch(r"[a-f0-9]{2}", bucket.name):
+            continue
+        for entry in list(bucket.iterdir()):
+            if not entry.is_file():
+                continue
+            if entry.name in referenced:
+                continue
+            if not _MEDIA_ID.fullmatch(entry.name) and not entry.name.endswith(".tmp"):
+                continue
+            try:
+                if now - entry.stat().st_mtime <= min_age_seconds:
+                    continue
+                entry.unlink()
+                removed += 1
+            except OSError:
+                continue
+        try:
+            if not any(bucket.iterdir()):
+                bucket.rmdir()
+        except OSError:
+            pass
+    return removed

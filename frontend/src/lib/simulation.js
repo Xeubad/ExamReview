@@ -1,6 +1,9 @@
 /** 考试草稿固定范围和时间，不受全局筛选和页面刷新影响。 */
-export const SIMULATION_TYPES = ['single', 'multiple', 'judgment', 'fill', 'qa']
-export const MAX_TEXT_ANSWER = 2000
+import { normalizeLanguage, normalizeSubtype } from './questionTypes.js'
+import { MAX_WORKBENCH_TEXT_LENGTH } from './workbench.js'
+
+export const SIMULATION_TYPES = ['single', 'multiple', 'judgment', 'fill', 'qa', 'code']
+export const MAX_TEXT_ANSWER = MAX_WORKBENCH_TEXT_LENGTH
 
 const EXAM_IMAGE_PLACEMENTS = new Set(['stem', 'option'])
 const EXAM_TABLE_PLACEMENTS = new Set(['stem'])
@@ -27,17 +30,22 @@ function sanitizeExamTables(tables) {
     .map((table) => ({ markdown: table.markdown, placement: 'stem' }))
 }
 
-// 模拟考试草稿只保留题干/选项及其附件；答案、解析和答案图片不进入浏览器存储。
+// 模拟考试草稿只保留题干/选项及其附件和题型元数据；答案、解析和答案图片不进入浏览器存储。
 export function sanitizeExamQuestion(question) {
   const options = Array.isArray(question?.options)
     ? question.options
       .filter((option) => option && typeof option === 'object' && typeof option.id === 'string' && typeof option.text === 'string')
       .map((option) => ({ id: option.id, text: option.text }))
     : []
+  const type = typeof question?.type === 'string' ? question.type : ''
+  const subtype = normalizeSubtype(type, question?.subtype)
+  const language = normalizeLanguage(question?.language, subtype)
   return {
     id: question.id,
     revision: question.revision,
-    type: question.type,
+    type,
+    subtype,
+    language,
     stem: typeof question.stem === 'string' ? question.stem : '',
     options,
     images: sanitizeExamImages(question.images, options),
@@ -74,22 +82,81 @@ export function restoreDraft(raw) {
     draft.answers = Object.fromEntries(draft.questions.map((q) => [q.id, Array.isArray(draft.answers?.[q.id]) ? draft.answers[q.id].filter((id) => q.options.some((o) => o.id === id)) : []]))
     draft.textAnswers = Object.fromEntries(draft.questions.map((q) => {
       const text = draft.textAnswers?.[q.id]
-      return [q.id, typeof text === 'string' ? text.slice(0, MAX_TEXT_ANSWER) : '']
+      return [q.id, typeof text === 'string' ? text : '']
     }))
     if (!Number.isInteger(draft.index) || draft.index < 0 || draft.index >= draft.questions.length) draft.index = 0
     return draft
   } catch { return null }
 }
 
+export function findOverLimitTextAnswer(draft, maxLength = MAX_TEXT_ANSWER) {
+  if (!draft || !Array.isArray(draft.questions)) return null
+  for (const q of draft.questions) {
+    const text = draft.textAnswers?.[q.id]
+    if (typeof text === 'string' && text.length > maxLength) {
+      return { questionId: q.id, length: text.length, maxLength }
+    }
+  }
+  return null
+}
+
 export function submissionPayload(draft, now = Date.now()) {
   const textAnswers = Object.fromEntries(Object.entries(draft.textAnswers || {})
     .filter(([id, text]) => typeof text === 'string' && text.trim() && draft.questions.some((q) => String(q.id) === id))
-    .map(([id, text]) => [id, text.slice(0, MAX_TEXT_ANSWER)]))
+    .map(([id, text]) => [id, text]))
   return {
     ...draft.scope, question_ids: draft.questions.map((q) => q.id), answers: draft.answers,
     text_answers: textAnswers,
     duration_seconds: Math.max(0, Math.min(Math.round((Math.min(now, draft.deadline) - draft.startedAt) / 1000), 86400)),
     submission_id: draft.submissionId,
     question_versions: Object.fromEntries(draft.questions.map((q) => [q.id, q.revision])),
+  }
+}
+
+export const LEGACY_SIMULATION_KEY = 'exam-simulation-draft'
+const SIMULATION_PREFIX = 'examReview.simulationDraft.v2'
+
+export function simulationDraftKey(userId, scope) {
+  if (!userId || !scope) return null
+  if (![scope.branch_id, scope.year_id, scope.phase_id].every((id) => Number.isInteger(id) && id > 0)) return null
+  return `${SIMULATION_PREFIX}:${userId}:${scope.branch_id}:${scope.year_id}:${scope.phase_id}`
+}
+
+export function saveSimulationDraft(storage, userId, draft) {
+  const key = simulationDraftKey(userId, draft?.scope)
+  if (!key) return false
+  try {
+    storage.setItem(key, JSON.stringify(draft))
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function readSimulationDraft(storage, userId, scope) {
+  const key = simulationDraftKey(userId, scope)
+  if (!key) return null
+  try {
+    const restored = restoreDraft(storage.getItem(key) || '')
+    if (!restored) return null
+    return ['branch_id', 'year_id', 'phase_id'].every((field) => restored.scope[field] === scope[field]) ? restored : null
+  } catch {
+    return null
+  }
+}
+
+export function clearSimulationDraft(storage, userId, scope) {
+  const key = simulationDraftKey(userId, scope)
+  if (!key) return
+  try { storage.removeItem(key) } catch { /* Local cleanup must not replace a confirmed result. */ }
+}
+
+export function removeLegacySimulationDraft(storage) {
+  try {
+    const existed = storage.getItem(LEGACY_SIMULATION_KEY) !== null
+    storage.removeItem(LEGACY_SIMULATION_KEY)
+    return existed
+  } catch {
+    return false
   }
 }

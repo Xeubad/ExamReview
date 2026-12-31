@@ -23,21 +23,41 @@ from .auth import (
     client_ip,
     create_session,
     delete_session,
+    delete_user_sessions,
     ensure_user,
     record_failure,
     require_admin,
     require_user,
+    update_account_password,
 )
 from .config import ADMIN_NAME, BASE_DIR
-from .db import get_db, init_db
+from .db import connect, get_db, init_db
 from .routers import backup, import_, media, progress, questions, simulations, update
-from .schemas import CredentialsIn, RegisterIn
+from .schemas import (
+    AdminResetPasswordIn,
+    ChangePasswordIn,
+    CredentialsIn,
+    RegisterIn,
+    UserDisabledIn,
+)
 from .version import APP_VERSION
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    try:
+        from .services.import_stages import prune_expired_stages
+        from .services.question_media import prune_orphan_media
+
+        prune_expired_stages()
+        conn = connect()
+        try:
+            prune_orphan_media(conn)
+        finally:
+            conn.close()
+    except OSError:
+        pass
     yield
 
 
@@ -116,6 +136,22 @@ def me(user: dict = Depends(require_user)):
     return {"user": user}
 
 
+@app.post("/api/auth/password")
+def change_password(
+    body: ChangePasswordIn,
+    authorization: str | None = Header(default=None),
+    user: dict = Depends(require_user),
+    conn=Depends(get_db),
+):
+    verified = authenticate(conn, user["name"], body.old_password)
+    if not verified:
+        raise HTTPException(status_code=401, detail="原密码不正确")
+    update_account_password(user["name"], body.new_password)
+    delete_user_sessions(conn, user["id"], keep_token=bearer_token(authorization))
+    conn.commit()
+    return {"ok": True}
+
+
 @app.get("/api/users")
 def list_users(admin=Depends(require_admin), conn=Depends(get_db)):
     rows = conn.execute(
@@ -127,6 +163,49 @@ def list_users(admin=Depends(require_admin), conn=Depends(get_db)):
         " FROM users u ORDER BY u.id"
     )
     return {"items": [dict(row) for row in rows]}
+
+
+@app.patch("/api/users/{user_id}/disabled")
+def set_user_disabled(
+    user_id: int,
+    body: UserDisabledIn,
+    admin=Depends(require_admin),
+    conn=Depends(get_db),
+):
+    row = conn.execute(
+        "SELECT id, name, role, disabled, created_at FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if row["id"] == admin["id"] or row["role"] == "admin":
+        raise HTTPException(status_code=400, detail="不能停用管理员账号")
+    flag = 1 if body.disabled else 0
+    conn.execute("UPDATE users SET disabled = ? WHERE id = ?", (flag, user_id))
+    if flag:
+        delete_user_sessions(conn, user_id)
+    conn.commit()
+    updated = conn.execute(
+        "SELECT id, name, role, disabled, created_at FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    return dict(updated)
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def reset_user_password(
+    user_id: int,
+    body: AdminResetPasswordIn,
+    admin=Depends(require_admin),
+    conn=Depends(get_db),
+):
+    row = conn.execute(
+        "SELECT id, name, role FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    update_account_password(row["name"], body.new_password)
+    delete_user_sessions(conn, user_id)
+    conn.commit()
+    return {"ok": True}
 
 
 @app.get("/health", include_in_schema=False)

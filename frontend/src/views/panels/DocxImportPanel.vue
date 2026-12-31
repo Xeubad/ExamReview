@@ -2,9 +2,20 @@
 import { computed, nextTick, ref, watch } from 'vue'
 
 import { api } from '../../api.js'
-import { CHOICE_TYPES, TYPE_LABELS } from '../../lib/quiz.js'
+import { CHOICE_TYPES } from '../../lib/quiz.js'
+import {
+  ALLOWED_LANGUAGES,
+  LANGUAGE_LABELS,
+  MAIN_TYPES,
+  TYPE_LABELS,
+  getAllowedSubtypes,
+  getLanguageLabel,
+  getSubtypeLabel,
+  normalizeLanguage,
+} from '../../lib/questionTypes.js'
 import { parseTableMarkdown } from '../../lib/questionMedia.js'
 import {
+  buildReviewChecklistCsv,
   buildDocxPayload,
   docxRowValidationIssue,
   duplicateActionsFromPreview,
@@ -33,7 +44,7 @@ const expandedRows = ref({})
 const rowIssue = ref(null)
 const PAGE_SIZE = 10
 
-const TYPES = Object.keys(TYPE_LABELS)
+const TYPES = MAIN_TYPES
 const LETTERS = 'ABCDEFGH'
 const PLACEMENTS = [
   { value: 'stem', label: '题干' },
@@ -44,7 +55,14 @@ const PLACEMENTS = [
 const TABLE_PLACEMENTS = PLACEMENTS.filter((item) => item.value !== 'option')
 const PLACEMENT_LABELS = Object.fromEntries(PLACEMENTS.map((item) => [item.value, item.label]))
 
-const duplicateMap = computed(() => new Map(duplicateActions.value.map((item) => [item.index, item])))
+const duplicateMap = computed(() => {
+  const groups = new Map()
+  for (const item of duplicateActions.value) {
+    if (!groups.has(item.index)) groups.set(item.index, [])
+    groups.get(item.index).push(item)
+  }
+  return groups
+})
 const newRows = computed(() => rows.value.filter((row) => !duplicateMap.value.has(row.index)))
 const includedNewRows = computed(() => newRows.value.filter((row) => row.include))
 const activeDuplicateActions = computed(() => duplicateActions.value.filter((item) => item.action !== 'skip'))
@@ -102,7 +120,16 @@ function rowSnippet(text, max = 96) {
 }
 
 function duplicateFor(index) {
-  return duplicateMap.value.get(index)
+  const matches = duplicateMap.value.get(index) || []
+  return matches.find((item) => item.action !== 'skip') || matches[0]
+}
+
+function selectDuplicate(match) {
+  if (match.action === 'skip') return
+  for (const item of duplicateActions.value) {
+    if (item !== match && (item.index === match.index || item.question_id === match.question_id)) item.action = 'skip'
+  }
+  if (match.action === 'update') expandedRows.value = { ...expandedRows.value, [match.index]: true }
 }
 
 function imageIdLabel(image, index) {
@@ -111,6 +138,16 @@ function imageIdLabel(image, index) {
 
 function resetResult() {
   result.value = null
+}
+
+function downloadReviewChecklist() {
+  const csv = buildReviewChecklistCsv(rows.value, duplicateActions.value, preview.value?.filename)
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `DOCX导入待核对清单-${new Date().toISOString().slice(0, 10)}.csv`
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 function clearPreview() {
@@ -155,7 +192,7 @@ async function onFile(event) {
     previewFilter.value = 'all'
     previewPage.value = 1
     expandedRows.value = {}
-    preview.value = data
+    preview.value = { ...data, filename: file.name }
     previewScope.value = scope
     rows.value = (data.rows || []).map((row) => normalizeDocxRow(row, scope))
     duplicateActions.value = duplicateActionsFromPreview(data.duplicates)
@@ -175,6 +212,14 @@ function nextOptionId(row) {
 
 function changeType(row) {
   clearRowIssue(row)
+  if (!getAllowedSubtypes(row.type).includes(row.subtype)) {
+    row.subtype = ''
+  }
+  if (row.type !== 'code' && row.type !== 'qa') {
+    row.language = ''
+  } else if (!row.language) {
+    row.language = normalizeLanguage('', row.subtype)
+  }
   if (!CHOICE_TYPES.includes(row.type)) {
     row.options = []
     row.answer_ids = []
@@ -194,6 +239,13 @@ function changeType(row) {
   const ids = new Set(row.options.map((option) => option.id))
   row.answer_ids = row.answer_ids.filter((id) => ids.has(id))
   if (row.type !== 'multiple' && row.answer_ids.length > 1) row.answer_ids = row.answer_ids.slice(0, 1)
+}
+
+function onSubtypeChange(row) {
+  clearRowIssue(row)
+  if (row.subtype === 'sql_query' && (!row.language || row.language === 'text')) {
+    row.language = 'sql'
+  }
 }
 
 function coursesForYear(yearId) {
@@ -292,6 +344,28 @@ function removeImage(row, index) {
   row.images.splice(index, 1)
 }
 
+async function uploadAttachment(row, issue, event) {
+  const file = event.target.files?.[0]
+  if (!file || confirming.value) return
+  if (!['image/png', 'image/jpeg'].includes(file.type)) {
+    showRowIssue(row, '补图仅支持 PNG 或 JPEG')
+    event.target.value = ''
+    return
+  }
+  confirming.value = true
+  try {
+    const asset = await api.replaceDocxAttachment(preview.value.stage_id, row.index, issue.id, file)
+    row.images.push(asset)
+    row.blocking_issues = (row.blocking_issues || []).filter((item) => item !== issue.message)
+    clearRowIssue(row)
+  } catch (err) {
+    showRowIssue(row, err.message)
+  } finally {
+    confirming.value = false
+    event.target.value = ''
+  }
+}
+
 function removeTable(row, index) {
   row.tables.splice(index, 1)
 }
@@ -311,7 +385,7 @@ function buildPayload() {
 async function confirmImport() {
   if (!preview.value || confirming.value) return
   if (!includedNewRows.value.length && !activeDuplicateActions.value.length) {
-    error.value = '没有需要导入的题目或附件操作'
+    error.value = '没有需要导入或更新的题目'
     return
   }
   for (const row of includedNewRows.value) {
@@ -325,13 +399,22 @@ async function confirmImport() {
       return
     }
   }
+  for (const action of activeDuplicateActions.value) {
+    if (action.action !== 'update') continue
+    const row = rows.value.find((item) => item.index === action.index)
+    const issue = docxRowValidationIssue(row)
+    if (issue) {
+      showRowIssue(row, issue)
+      return
+    }
+  }
   error.value = ''
   rowIssue.value = null
   confirming.value = true
   try {
     const data = await api.confirmDocx(buildPayload())
     result.value = data
-    notify(`Word 导入完成：导入 ${data.imported} 题，更新附件 ${data.updated} 题`)
+    notify(`Word 导入完成：导入 ${data.imported} 题，更新 ${data.updated} 题`)
     clearPreview()
     await loadTaxonomy()
   } catch (err) {
@@ -366,7 +449,7 @@ async function confirmImport() {
     <p v-if="error" class="message error" role="alert">{{ error }}</p>
 
     <div v-if="result" class="message ok" role="status">
-      导入完成：导入 {{ result.imported }} 题，更新附件 {{ result.updated }} 题，跳过 {{ result.skipped }} 条。
+      导入完成：导入 {{ result.imported }} 题，更新 {{ result.updated }} 题，跳过 {{ result.skipped }} 条。
     </div>
 
     <div v-if="preview" class="docx-preview">
@@ -393,9 +476,12 @@ async function confirmImport() {
             {{ filter.label }} <span>{{ filter.count }}</span>
           </button>
         </div>
-        <button type="button" class="text-button" :disabled="!pagedRows.length || confirming" @click="toggleExpandPage">
-          {{ pageAllExpanded ? '收起本页' : '展开本页' }}
-        </button>
+        <div class="docx-toolbar-actions">
+          <button type="button" class="text-button" :disabled="!rows.length || confirming" @click="downloadReviewChecklist">导出待核对清单（CSV）</button>
+          <button type="button" class="text-button" :disabled="!pagedRows.length || confirming" @click="toggleExpandPage">
+            {{ pageAllExpanded ? '收起本页' : '展开本页' }}
+          </button>
+        </div>
       </div>
       <p class="search-help">
         每页显示 {{ PAGE_SIZE }} 条，当前第 {{ previewOffset + 1 }}–{{ Math.min(previewOffset + PAGE_SIZE, filteredRows.length) }} 条，共 {{ filteredRows.length }} 条。
@@ -424,18 +510,22 @@ async function confirmImport() {
               {{ isExpanded(row.index) ? '收起' : '展开' }}
             </button>
             <strong>候选 #{{ row.index + 1 }}</strong>
+            <span v-if="row.source_location" class="state-badge">{{ row.source_location }}</span>
+            <span v-if="row.blocking_issues?.length" class="state-badge wrong">待修复 {{ row.blocking_issues.length }}</span>
             <span class="type-chip">{{ TYPE_LABELS[row.type] }}</span>
+            <span v-if="row.subtype" class="state-badge">{{ getSubtypeLabel(row.subtype, row.type) }}</span>
+            <span v-if="row.language && row.language !== 'text'" class="state-badge">{{ getLanguageLabel(row.language) }}</span>
             <span v-if="row.images.length" class="state-badge">图 {{ row.images.length }}</span>
             <span v-if="row.tables.length" class="state-badge">表 {{ row.tables.length }}</span>
             <span v-if="row.warnings?.length && !duplicateFor(row.index)" class="state-badge wrong">警告 {{ row.warnings.length }}</span>
             <span v-if="row.confidence && !duplicateFor(row.index)" class="state-badge">置信度：{{ row.confidence }}</span>
             <template v-if="duplicateFor(row.index)">
-              <span class="state-badge wrong">匹配现有题 #{{ duplicateFor(row.index).question_id }}</span>
-              <label>处理方式
-                <select v-model="duplicateFor(row.index).action" :disabled="confirming">
+              <label v-for="match in duplicateMap.get(row.index)" :key="match.question_id">匹配现有题 #{{ match.question_id }}：{{ rowSnippet(match.stem, 36) }}
+                <select v-model="match.action" :disabled="confirming" @change="selectDuplicate(match)">
                   <option value="skip">跳过（保留原题）</option>
                   <option value="attach">补充本次附件</option>
                   <option value="replace">替换原题附件</option>
+                  <option value="update">原位更新内容及附件</option>
                 </select>
               </label>
             </template>
@@ -452,17 +542,21 @@ async function confirmImport() {
             <strong>现有：</strong>{{ rowSnippet(duplicateFor(row.index).stem) }}
           </p>
           <p v-else class="docx-row-summary">{{ rowSnippet(row.stem) }}</p>
+          <ul v-if="row.blocking_issues?.length" class="docx-warnings">
+            <li v-for="(issue, issueIndex) in row.blocking_issues" :key="issueIndex">{{ issue }}</li>
+          </ul>
 
           <template v-if="isExpanded(row.index)">
             <template v-if="duplicateFor(row.index)">
               <p class="search-help">预览题干：{{ row.stem }}</p>
               <p class="search-help">现有题干：{{ duplicateFor(row.index).stem }}</p>
-              <p v-if="duplicateFor(row.index).action !== 'skip'" class="search-help">
+              <p v-if="duplicateFor(row.index).action === 'update'" class="search-help">用下方内容和附件覆盖原题，保留原题 ID 和学习记录。</p>
+              <p v-else-if="duplicateFor(row.index).action !== 'skip'" class="search-help">
                 保留原题内容、题干、答案与学习记录，只处理下方附件。补充会去重追加，替换会覆盖原题全部附件。
               </p>
             </template>
 
-            <template v-else-if="row.include">
+            <template v-if="duplicateFor(row.index)?.action === 'update' || (!duplicateFor(row.index) && row.include)">
               <label class="field">
                 <span>题干</span>
                 <textarea v-model="row.stem" rows="3" maxlength="5000" :disabled="confirming" @input="clearRowIssue(row)" />
@@ -474,11 +568,28 @@ async function confirmImport() {
                     <option v-for="type in TYPES" :key="type" :value="type">{{ TYPE_LABELS[type] }}</option>
                   </select>
                 </label>
+                <label v-if="getAllowedSubtypes(row.type).length" class="field">
+                  <span>细分题型</span>
+                  <select v-model="row.subtype" :disabled="confirming" @change="onSubtypeChange(row)">
+                    <option value="">默认</option>
+                    <option v-for="st in getAllowedSubtypes(row.type)" :key="st" :value="st">
+                      {{ getSubtypeLabel(st, row.type) }}
+                    </option>
+                  </select>
+                </label>
+                <label v-if="row.type === 'code' || row.type === 'qa'" class="field">
+                  <span>代码 / 内容语言</span>
+                  <select v-model="row.language" :disabled="confirming" @change="clearRowIssue(row)">
+                    <option v-for="lang in ALLOWED_LANGUAGES" :key="lang" :value="lang">
+                      {{ LANGUAGE_LABELS[lang] }}
+                    </option>
+                  </select>
+                </label>
                 <label v-if="row.role_guess" class="field">
                   <span>Word 识别位置：{{ PLACEMENT_LABELS[row.role_guess] || row.role_guess }}</span>
                 </label>
               </div>
-              <div class="editor-row">
+              <div v-if="!duplicateFor(row.index)" class="editor-row">
                 <label class="field">
                   <span>学年</span>
                   <select v-model.number="row.year_id" :disabled="confirming" @change="changeScopeYear(row)">
@@ -533,14 +644,33 @@ async function confirmImport() {
                 <span>解析</span>
                 <textarea v-model="row.explanation" rows="2" maxlength="5000" :disabled="confirming" />
               </label>
+              <div class="editor-row">
+                <label class="field">
+                  <span>章节 / 题型分组</span>
+                  <input v-model="row.section" type="text" maxlength="200" :disabled="confirming" />
+                </label>
+                <label class="field">
+                  <span>原稿位置</span>
+                  <input v-model="row.source_location" type="text" maxlength="300" :disabled="confirming" />
+                </label>
+              </div>
+              <p v-if="row.answer_source" class="search-help">答案来源：{{ row.answer_source }}</p>
             </template>
-            <p v-else class="search-help">已勾选排除此题；如需修改，请先勾选“导入此题”。</p>
+            <p v-else-if="!duplicateFor(row.index)" class="search-help">已排除此题；如需修改，请先勾选“导入此题”。</p>
 
             <ul v-if="row.warnings?.length && !duplicateFor(row.index)" class="docx-warnings">
               <li v-for="(warning, index) in row.warnings" :key="index">{{ warning }}</li>
             </ul>
 
             <template v-if="!duplicateFor(row.index) || duplicateFor(row.index).action !== 'skip'">
+              <section v-if="row.attachment_issues?.length" class="docx-attachments">
+                <h4>待补原稿附件</h4>
+                <p class="search-help">原稿中的公式或图片未能转换，请逐项上传清晰的 PNG/JPEG 局部图。补图只保存在本地导入预览，确认导入前不会写入题库。</p>
+                <div v-for="issue in row.attachment_issues" :key="issue.id" class="docx-attachment-item">
+                  <span>{{ issue.message }}</span>
+                  <input type="file" accept="image/png,image/jpeg" :disabled="confirming" @change="uploadAttachment(row, issue, $event)" />
+                </div>
+              </section>
               <section v-if="row.images.length" class="docx-attachments">
                 <h4>图片（{{ row.images.length }}）</h4>
                 <div v-for="(image, imageIndex) in row.images" :key="imageIdLabel(image, imageIndex)" class="docx-attachment-item">

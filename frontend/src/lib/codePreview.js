@@ -1,3 +1,5 @@
+import { canStaticPreview } from './questionTypes.js'
+
 const HTML_START = /^(?:<!doctype\s+html\s*>|<html[\s>])/i
 const SCRIPT_TAG = /<script(?:[\s/>]|$)/i
 const TAGS = new Set(`address article aside b blockquote br button caption code dd details div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr i img input label legend li main nav ol optgroup option p pre section select small span strong summary table tbody td textarea tfoot th thead tr ul a`.split(' '))
@@ -72,4 +74,11 @@ export function buildStaticPreview(answer) {
   const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'none'; base-uri 'none'"
   const srcdoc = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${styles.join('\n')}</style></head><body>${output.innerHTML}</body></html>`
   return { srcdoc, hasMissingAssets }
+}
+
+export function staticPreviewUnavailableReason(question, revealed, preview) {
+  if (!revealed || preview) return ''
+  if (!canStaticPreview(question, true)) return ''
+  if (!String(question?.answer || '').trim()) return ''
+  return '仅完整 HTML 文档（不含 <script>）支持静态预览'
 }

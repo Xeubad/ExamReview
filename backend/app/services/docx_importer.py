@@ -13,6 +13,7 @@ from xml.etree import ElementTree as ET
 
 from ..config import DOCX_MAX_EXPANDED_MB
 from .question_media import normalize_media
+from .questions import infer_language, infer_subtype
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -78,10 +79,18 @@ class DraftRow:
     warnings: list[str] = field(default_factory=list)
     answer: str = ""
     type_guess: str = "qa"
+    subtype: str = ""
+    language: str = ""
     options: list[dict] = field(default_factory=list)
     answer_ids: list[str] = field(default_factory=list)
     explanation: str = ""
     section: str = ""
+    source_location: str = ""
+    original_number: str = ""
+    answer_source: str = ""
+    blocking_issues: list[str] = field(default_factory=list)
+    attachment_issues: list[dict] = field(default_factory=list)
+    include: bool = True
 
 
 @dataclass
@@ -262,6 +271,10 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
             raise ValueError("DOCX 主文档缺少正文")
 
         warnings: list[str] = []
+        from .docx_structured import parse_structured
+        structured = parse_structured(body, archive, relationships, names, warnings)
+        if structured is not None:
+            return structured
         image_count = 0
         table_count = 0
         asset_number = 0
@@ -540,12 +553,16 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                 # Heading-anchored images follow the same explicit answer rule where present.
                 return "stem"
 
+            row_subtype = infer_subtype(type_guess, draft.section)
+            row_language = infer_language(type_guess, row_subtype, draft.section)
             row = DraftRow(
                 stem=stem_text,
                 role_guess="stem",
                 confidence="review",
                 answer=answer_text,
                 type_guess=type_guess,
+                subtype=row_subtype,
+                language=row_language,
                 options=options,
                 answer_ids=answer_ids,
                 explanation=explanation,

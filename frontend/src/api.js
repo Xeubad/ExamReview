@@ -88,6 +88,20 @@ async function upload(path, file, fields) {
 const scopeQuery = ({ branch_id, year_id, phase_id }) =>
   new URLSearchParams({ branch_id, year_id, phase_id })
 
+function cleanParams(params = {}) {
+  const qs = new URLSearchParams()
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value === undefined || value === null || value === '') continue
+    if (Array.isArray(value)) {
+      if (!value.length) continue
+      qs.set(key, value.join(','))
+      continue
+    }
+    qs.set(key, String(value))
+  }
+  return qs
+}
+
 export const api = {
   health: () => req('/api/health'),
   updateCheck: (force = false) => req('/api/update/check' + (force ? '?force=true' : '')),
@@ -108,10 +122,12 @@ export const api = {
   deleteTaxonomy: (kind, id, force = false) =>
     req(`/api/taxonomy/${kind}/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 
-  search: (params) => req('/api/questions?' + new URLSearchParams(params)),
+  search: (params) => req('/api/questions?' + cleanParams(params)),
+  questionSections: (scope) => req('/api/questions/sections?' + new URLSearchParams(scope)),
   createQuestion: (scope, body) =>
     req('/api/questions?' + scopeQuery(scope), json('POST', body)),
   updateQuestion: (id, body) => req(`/api/questions/${id}`, json('PATCH', body)),
+  uploadQuestionMedia: (file) => upload('/api/media/upload', file),
   deleteQuestion: (id) => req(`/api/questions/${id}`, { method: 'DELETE' }),
   copyQuestions: (body) => req('/api/questions/copy', json('POST', body)),
   clearQuestions: (scope) => req('/api/questions?' + scopeQuery(scope) + '&force=true', { method: 'DELETE' }),
@@ -121,12 +137,12 @@ export const api = {
   }),
   exportScopeUrl: (scope) => '/api/export?' + scopeQuery(scope),
 
-  quiz: (params) => req('/api/quiz?' + new URLSearchParams(params)),
+  quiz: (params) => req('/api/quiz?' + cleanParams(params)),
   recordProgress: (body) => req('/api/progress', json('POST', body)),
   overview: (scope) => req('/api/study/overview?' + scopeQuery(scope)),
   progressSummary: (params = {}) =>
     req('/api/progress/summary' + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '')),
-  wrongQuestions: (params) => req('/api/wrong-questions?' + new URLSearchParams(params)),
+  wrongQuestions: (params) => req('/api/wrong-questions?' + cleanParams(params)),
   setMastered: (id, mastered = true) =>
     req(`/api/wrong-questions/${id}/mastered`, json('POST', { mastered })),
 
@@ -139,10 +155,18 @@ export const api = {
   deleteSimulation: (id) => req(`/api/simulations/${id}`, { method: 'DELETE' }),
 
   stats: () => req('/api/stats'),
+  changePassword: (old_password, new_password) =>
+    req('/api/auth/password', json('POST', { old_password, new_password })),
+  setUserDisabled: (userId, disabled) =>
+    req(`/api/users/${userId}/disabled`, json('PATCH', { disabled })),
+  resetUserPassword: (userId, new_password) =>
+    req(`/api/users/${userId}/reset-password`, json('POST', { new_password })),
 
   importFile: (file, params) => upload('/api/import?' + new URLSearchParams(params), file),
   previewDocx: (file, params) => upload('/api/import/docx/preview', file, params),
   confirmDocx: (body) => req('/api/import/docx/confirm', json('POST', body)),
+  replaceDocxAttachment: (stageId, index, issueId, file) =>
+    upload(`/api/import/docx/stage/${stageId}/row/${index}/attachment/${issueId}`, file),
   stagedAsset: async (stageId, assetId) => {
     const res = await fetchWithAuth(`/api/import/docx/stage/${encodeURIComponent(stageId)}/asset/${encodeURIComponent(assetId)}`)
     return res.blob()

@@ -149,3 +149,70 @@ def test_docx_preview_textbook_ref_without_image_allows_later_answer_supplement(
     assert row.type_guess == "qa"
     assert row.options == []
     assert "未识别到答案，可导入后补充" in row.warnings
+
+
+def _p(text, color=None):
+    run = f'<w:r><w:rPr><w:color w:val="{color}"/></w:rPr><w:t>{text}</w:t></w:r>' if color else f'<w:r><w:t>{text}</w:t></w:r>'
+    return f'<w:p>{run}</w:p>'
+
+
+def test_c_language_structured_sections_keep_types_and_unanswered_rows_blocked():
+    body = "".join(_p(x) for x in [
+        "一、单选题", "1. 第一题（ ）。", "A. 甲", "B. 乙", "C. 丙", "D. 丁",
+        "二、多选题", "1. 哪些正确？", "A. 甲", "B. 乙", "C. 丙", "D. 丁",
+        "三、判断题", "1. 这是一个判断。", "四、填空题", "1. 程序入口是____。",
+        "五、程序阅读题", "1. 已知代码：", "printf(\"%d\", 1);", "请写出输出。",
+        "六、编程题", "要求：写出源代码。", "第 1 题：", "输入整数并输出。",
+    ])
+    preview = parse_docx(_xml(body))
+    assert [(r.section, r.type_guess, r.original_number) for r in preview.rows] == [
+        ("单选题", "single", "1"), ("多选题", "multiple", "1"), ("判断题", "judgment", "1"),
+        ("填空题", "fill", "1"), ("程序阅读题", "code", "1"), ("编程题", "code", "1"),
+    ]
+    assert preview.rows[0].stem == "第一题（ ）。"
+    assert preview.rows[0].options[0] == {"id": "A", "text": "甲"}
+    assert all(row.blocking_issues for row in preview.rows)
+    assert "第 1 题" not in preview.rows[-1].stem
+    assert "输入整数并输出" in preview.rows[-1].stem
+
+
+def test_database_packed_choice_table_fill_and_cases():
+    body = (
+        _p("（一）单项选择题（共 50 题）")
+        + _p("1.下列描述正确的是（　）。A．甲　B．乙　C．丙　D．丁　【答案】B（乙正确）")
+        + _p("（二）填空题（共 37 空，每空 1 分）")
+        + '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>序号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>题目</w:t></w:r></w:p></w:tc></w:tr>'
+        + '<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>删除数据的语句是 ____ 。</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        + _p("（三）简答题（每题 5 分）") + _p("1.简述区别。") + _p("【参考答案】第一点；第二点。")
+        + _p("（四）查询分析题（共 63 分）") + _p("某预约系统包含 Room 与 Booking。")
+        + _p("1.请完成要求。") + _p("1）查询房间。【答案】πRno(Room)")
+    )
+    preview = parse_docx(_xml(body))
+    assert [r.type_guess for r in preview.rows] == ["single", "fill", "qa", "qa"]
+    choice = preview.rows[0]
+    assert choice.answer_ids == ["B"]
+    assert choice.options[1] == {"id": "B", "text": "乙"}
+    assert "乙正确" in choice.explanation
+    assert "【答案】" not in choice.stem
+    assert preview.rows[1].blocking_issues and preview.rows[1].answer == ""
+    assert preview.rows[1].source_location.startswith("（二）填空题")
+    assert "Room" in preview.rows[3].stem and "πRno(Room)" in preview.rows[3].answer
+    assert "（四）查询分析题" not in preview.rows[3].stem
+
+
+def test_computer_red_choice_answer_and_ole_blocks_confirmation():
+    body = (
+        _p("一、单项选择题") + _p("1. 运算器与控制器合称为（ ）")
+        + _p("A. 主机", "212121") + _p("B. 中央处理器", "C00000") + _p("C. 外设") + _p("D. 总线控制器")
+        + _p("二、填空题") + _p("1. 存储器按存取方式分为____。") + _p("答案：随机存取存储器；只读存储器")
+        + _p("三、简答题") + _p("1. 为什么刷新？") + _p("答：补充电荷。")
+        + _p("四、计算题") + _p("1. 计算 A+B。") + _p("答：结果为 0。")
+        + _p("五、应用题") + _p("1. 画出电路图。") + _p("答：如下所示。")
+        + '<w:p><w:r><w:object/></w:r></w:p>'
+    )
+    preview = parse_docx(_xml(body))
+    assert len(preview.rows) == 5
+    assert preview.rows[0].answer_ids == ["B"] and preview.rows[0].answer_source == "Word 红色标注"
+    assert preview.rows[1].type_guess == "fill" and preview.rows[1].answer == "随机存取存储器；只读存储器"
+    assert preview.rows[2].type_guess == "qa" and "补充电荷" in preview.rows[2].answer
+    assert preview.rows[4].blocking_issues and "嵌入对象" in preview.rows[4].blocking_issues[0]

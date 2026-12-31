@@ -7,14 +7,22 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ..auth import require_user
 from ..db import get_db, transaction
 from ..schemas import SimulationGradeIn, SimulationIn
-from ..services.questions import check_scope, grade, serialize_question
+from ..services.questions import (
+    ALLOWED_LANGUAGES,
+    ALLOWED_SUBTYPES,
+    check_scope,
+    grade,
+    infer_language,
+    infer_subtype,
+    serialize_question,
+)
 
 router = APIRouter(prefix="/api", tags=["simulations"], dependencies=[Depends(require_user)])
 
-# 模拟测试收录客观题与主观题；编程与操作题暂不参与（需要人工看代码，不适合限时自评）。
-SIMULATION_TYPES = ("single", "multiple", "judgment", "fill", "qa")
-SUBJECTIVE_TYPES = ("fill", "qa")
-MAX_GIVEN_TEXT = 2000
+# 模拟测试收录客观题与主观题（含编程与操作题，交卷后按主观题自评）。
+SIMULATION_TYPES = ("single", "multiple", "judgment", "fill", "qa", "code")
+SUBJECTIVE_TYPES = ("fill", "qa", "code")
+MAX_GIVEN_TEXT = 20000
 
 
 def _json_list(raw: str | None) -> list:
@@ -32,10 +40,26 @@ def _load_items(conn, simulation_id: int) -> list[dict]:
     items = []
     for row in rows:
         graded = row["self_graded"]
+        qtype = (row["type"] or "qa").strip().lower()
+        row_keys = row.keys()
+        raw_sub = row["subtype"] if "subtype" in row_keys else ""
+        sub = raw_sub.strip().lower() if isinstance(raw_sub, str) else ""
+        allowed = ALLOWED_SUBTYPES.get(qtype, ())
+        if not allowed:
+            safe_sub = ""
+        elif sub not in allowed:
+            safe_sub = infer_subtype(qtype, "")
+        else:
+            safe_sub = sub
+        raw_lang = row["language"] if "language" in row_keys else ""
+        lang = raw_lang.strip().lower() if isinstance(raw_lang, str) else ""
+        safe_lang = lang if lang in ALLOWED_LANGUAGES else infer_language(qtype, safe_sub, "")
         item = {
             "question_id": row["question_id"],
             "stem": row["stem"],
             "type": row["type"],
+            "subtype": safe_sub,
+            "language": safe_lang,
             "options": json.loads(row["options"] or "[]"),
             "answer_ids": json.loads(row["answer_ids"] or "[]"),
             "answer_ids_given": json.loads(row["answer_ids_given"] or "[]"),
@@ -121,19 +145,28 @@ def create_simulation(body: SimulationIn, user=Depends(require_user), conn=Depen
             data = serialize_question(row)
             given = body.answers.get(str(row["id"]), [])
             subjective = data["type"] in SUBJECTIVE_TYPES
-            given_text = str(body.text_answers.get(str(row["id"]), ""))[:MAX_GIVEN_TEXT].strip()
+            raw_given_text = body.text_answers.get(str(row["id"]), "")
+            if raw_given_text is None:
+                raw_given_text = ""
+            if not isinstance(raw_given_text, str):
+                raise HTTPException(status_code=400, detail="作答文本必须是字符串")
+            if len(raw_given_text) > MAX_GIVEN_TEXT:
+                raise HTTPException(status_code=400, detail=f"作答文本不能超过 {MAX_GIVEN_TEXT} 字符")
+            given_text = raw_given_text
             is_correct = False if subjective else bool(grade(row, given))
             correct += int(is_correct)
             conn.execute(
                 "INSERT INTO simulation_items"
-                " (simulation_id, question_id, stem, type, options, answer_ids,"
+                " (simulation_id, question_id, stem, type, subtype, language, options, answer_ids,"
                 "  answer_ids_given, answer, given_text, explanation, images, tables, self_graded, is_correct)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     simulation_id,
                     row["id"],
                     data["stem"],
                     data["type"],
+                    data.get("subtype", ""),
+                    data.get("language", ""),
                     json.dumps(data["options"], ensure_ascii=False),
                     json.dumps(data["answer_ids"], ensure_ascii=False),
                     json.dumps(given, ensure_ascii=False),
@@ -234,7 +267,7 @@ def self_grade_simulation(
         if not item:
             raise HTTPException(status_code=404, detail="这场考试没有这道题")
         if item["type"] not in SUBJECTIVE_TYPES:
-            raise HTTPException(status_code=400, detail="只有填空题和问答题需要自评")
+            raise HTTPException(status_code=400, detail="只有填空题、问答题和编程题需要自评")
         was_graded = bool(item["self_graded"])
         was_correct = bool(item["is_correct"])
         conn.execute(

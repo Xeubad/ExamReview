@@ -911,10 +911,11 @@ select {
 .docx-filter-button.active { border-color: #9bbba7; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .docx-filter-button:hover:not(:disabled) { border-color: #9bbba7; }
 .docx-rows { display: flex; flex-direction: column; gap: 12px; }
-.docx-row-card { gap: 8px; padding: 12px 14px; }
+.docx-row-card { gap: 8px; padding: 12px 14px; scroll-margin-top: 84px; }
 .docx-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .docx-row-head label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
-.docx-expand-button { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+.docx-expand-button { min-height: 34px; padding: 4px 10px; font-size: 13px; scroll-margin-top: 84px; }
+.editor-card { scroll-margin-top: 84px; }
 .docx-row-summary { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .docx-row-summary strong { color: var(--ink); font-weight: 600; }
 .docx-confirm-bar { position: sticky; bottom: 0; z-index: 6; margin-top: 0; padding: 10px 0; border-top: 1px solid var(--line); background: var(--surface); }
@@ -926,3 +927,20 @@ select {
 .docx-attachment-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .docx-attachment-fields label, .docx-attachment-item > label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .docx-attachment-item .question-image img { max-height: 260px; width: auto; }
+.docx-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+/* Account actions & shared modal confirm dialog */
+.user-row { flex-wrap: wrap; gap: 10px; }
+.user-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.user-reset-form { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.user-reset-form .text-input { min-width: 200px; flex: 1 1 200px; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(18, 28, 22, 0.48); }
+.confirm-dialog { width: min(440px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 18px 48px rgba(15, 23, 20, 0.24); }
+.confirm-dialog h2 { margin: 0; font-size: 18px; }
+.confirm-dialog p { margin: 0; line-height: 1.55; }
+.dialog-form { display: flex; flex-direction: column; gap: 10px; }
+.dialog-form .field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+.btn-danger { border: 1px solid #b42318; border-radius: 6px; padding: 8px 14px; background: #b42318; color: #fff; font: inherit; cursor: pointer; }
+.btn-danger:hover:not(:disabled) { background: #912018; }
+.preview-unavailable-hint { margin: 6px 0 0; font-size: 12px; color: var(--muted); }

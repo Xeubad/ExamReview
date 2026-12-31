@@ -60,3 +60,27 @@ def test_media_store_read_and_stage_cleanup_are_contained(tmp_path, monkeypatch)
         assert str(exc) == "无效的图片标识"
     else:
         raise AssertionError("expected invalid media id rejection")
+
+
+def test_manual_question_media_upload_returns_stored_id_and_requires_admin():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from conftest import admin_headers
+    from app.services.question_media import _path
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buf, format="PNG")
+    with TestClient(app) as client:
+        headers = admin_headers()
+        anonymous = client.post("/api/media/upload", files={"file": ("a.png", buf.getvalue(), "image/png")})
+        assert anonymous.status_code == 401
+        uploaded = client.post("/api/media/upload", headers=headers, files={"file": ("a.png", buf.getvalue(), "image/png")})
+        assert uploaded.status_code == 200, uploaded.text
+        media_id = uploaded.json()["id"]
+        assert uploaded.json()["content_type"] == "image/png"
+        assert _path(media_id).exists()
+        assert client.get(f"/api/media/{media_id}", headers=headers).status_code == 200
+        rejected = client.post("/api/media/upload", headers=headers, files={"file": ("a.txt", b"not an image", "text/plain")})
+        assert rejected.status_code == 415

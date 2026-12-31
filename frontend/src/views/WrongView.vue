@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import Pagination from '../components/Pagination.vue'
@@ -7,8 +7,17 @@ import QuestionOptions from '../components/QuestionOptions.vue'
 import QuestionText from '../components/QuestionText.vue'
 import ScopePicker from '../components/ScopePicker.vue'
 import { api } from '../api.js'
-import { TYPE_LABELS } from '../lib/quiz.js'
+import {
+  MAIN_TYPES,
+  TYPE_LABELS,
+  getAllowedSubtypes,
+  getLanguageLabel,
+  getSubtypeLabel,
+  isValidSubtypeForType,
+  normalizeSubtype,
+} from '../lib/questionTypes.js'
 import { imagesAt, tablesAt } from '../lib/questionMedia.js'
+import { formatWorkbenchAnswerForDisplay } from '../lib/workbench.js'
 import { currentBranch, currentPhase, scopeReady, store } from '../store'
 import { branchLabel } from '../lib/scope.js'
 
@@ -19,17 +28,25 @@ const items = ref([])
 const total = ref(0)
 const offset = ref(0)
 const type = ref(TYPE_LABELS[route.query.type] ? String(route.query.type) : '')
+const subtype = ref(
+  type.value && typeof route.query.subtype === 'string' && isValidSubtypeForType(type.value, route.query.subtype)
+    ? route.query.subtype
+    : '',
+)
 const mastered = ref(route.query.mastered === '1')
 const summary = ref(null)
 const error = ref('')
 const loading = ref(false)
 const busyId = ref(null)
 
+const allowedSubtypes = computed(() => getAllowedSubtypes(type.value))
+
 let requestVersion = 0
 
 function saveQuery() {
   const query = {}
   if (type.value) query.type = type.value
+  if (subtype.value) query.subtype = subtype.value
   if (mastered.value) query.mastered = '1'
   router.replace({ query }).catch(() => {})
 }
@@ -48,6 +65,7 @@ async function load(reset = true) {
     const [data, progress] = await Promise.all([api.wrongQuestions({
       ...store.scope,
       type: type.value,
+      subtype: subtype.value,
       mastered: mastered.value,
       limit: PAGE_SIZE,
       offset: offset.value,
@@ -79,7 +97,16 @@ async function master(id) {
   }
 }
 
-watch([type, mastered], () => {
+function formatLastGiven(item) {
+  if (!item?.last_given_text) return ''
+  const subtype = item.type === 'fill' ? 'fill' : normalizeSubtype(item.type, item.subtype) || 'general'
+  return formatWorkbenchAnswerForDisplay(subtype, item.last_given_text)
+}
+
+watch(type, (nextType) => {
+  if (!getAllowedSubtypes(nextType).includes(subtype.value)) subtype.value = ''
+})
+watch([type, subtype, mastered], () => {
   saveQuery()
   load()
 })
@@ -112,12 +139,23 @@ onMounted(() => load())
           </select>
           <select v-model="type" class="filter-select" aria-label="题型过滤">
             <option value="">全部题型</option>
-            <option v-for="(label, value) in TYPE_LABELS" :key="value" :value="value">{{ label }}</option>
+            <option v-for="value in MAIN_TYPES" :key="value" :value="value">{{ TYPE_LABELS[value] }}</option>
+          </select>
+          <select v-if="allowedSubtypes.length" v-model="subtype" class="filter-select" aria-label="细分题型过滤">
+            <option value="">全部子型</option>
+            <option v-for="value in allowedSubtypes" :key="value" :value="value">{{ getSubtypeLabel(value, type) }}</option>
           </select>
           <router-link
             v-if="!mastered"
             class="secondary-button"
-            :to="{ path: '/quiz', query: { mode: 'wrong', ...(type ? { types: type } : {}) } }"
+            :to="{
+              path: '/quiz',
+              query: {
+                mode: 'wrong',
+                ...(type ? { types: type } : {}),
+                ...(subtype ? { subtypes: subtype } : {}),
+              },
+            }"
           >
             开始错题练习
           </router-link>
@@ -136,6 +174,8 @@ onMounted(() => load())
           <div class="question-heading">
             <h3 class="question-number">
               <span class="type-chip">{{ TYPE_LABELS[item.type] }}</span>
+              <span v-if="item.subtype" class="state-badge">{{ getSubtypeLabel(item.subtype, item.type) }}</span>
+              <span v-if="item.language && item.language !== 'text'" class="state-badge">{{ getLanguageLabel(item.language) }}</span>
               错 {{ item.wrong_count }} 次
             </h3>
             <button class="answer-toggle" :disabled="busyId === item.id" @click="master(item.id)">
@@ -157,6 +197,12 @@ onMounted(() => load())
             <div>
               <QuestionText :text="item.options.length ? '' : item.answer" :images="imagesAt(item.images, 'answer')" :tables="tablesAt(item.tables, 'answer')" />
               <QuestionText v-if="item.explanation" :text="item.explanation" :images="imagesAt(item.images, 'explanation')" :tables="tablesAt(item.tables, 'explanation')" />
+            </div>
+          </div>
+          <div v-if="item.last_given_text" class="answer">
+            <span class="answer-label">上次作答</span>
+            <div>
+              <div class="readable-text">{{ formatLastGiven(item) }}</div>
             </div>
           </div>
           <p class="search-help">最近作答：{{ item.last_answered_at || '—' }}</p>

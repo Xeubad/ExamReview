@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 import { api } from '../../api.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
+import { TYPE_LABELS, getLanguageLabel, getSubtypeLabel } from '../../lib/questionTypes.js'
 import { classesOfSchool, currentBranch, currentCourse, currentPhase, currentSchool, currentYear, loadTaxonomy, notify, scopeReady, selectBranchScope, setSchool, store } from '../../store'
 import DocxImportPanel from './DocxImportPanel.vue'
 
@@ -289,7 +290,9 @@ async function restore(event) {
         </p>
         <ul class="preview-list">
           <li v-for="(row, i) in preview.rows.slice(0, 5)" :key="i">
-            <span class="type-chip">{{ row.type }}</span>
+            <span class="type-chip">{{ TYPE_LABELS[row.type] || row.type }}</span>
+            <span v-if="row.subtype" class="state-badge">{{ getSubtypeLabel(row.subtype, row.type) }}</span>
+            <span v-if="row.language && row.language !== 'text'" class="state-badge">{{ getLanguageLabel(row.language) }}</span>
             {{ row.stem || row.content || row.题目 }}
           </li>
         </ul>

@@ -57,31 +57,103 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def add_account(name: str, password: str) -> None:
-    """把新账号追加写回 users.json；重名 409，文件缺失/损坏/不可写 500。
+_PBKDF2_PREFIX = "pbkdf2_sha256"
+_PBKDF2_ITERATIONS = 260_000
 
-    同一进程内串行化读写，并用临时文件 + os.replace 保证不会读到写了一半的文件。
-    """
+
+def is_password_hashed(value: str | None) -> bool:
+    return isinstance(value, str) and value.startswith(f"{_PBKDF2_PREFIX}$")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt),
+        _PBKDF2_ITERATIONS,
+    ).hex()
+    return f"{_PBKDF2_PREFIX}${_PBKDF2_ITERATIONS}${salt}${digest}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if not isinstance(stored, str) or not stored:
+        return False
+    if not is_password_hashed(stored):
+        return secrets.compare_digest(password.encode("utf-8"), stored.encode("utf-8"))
+    parts = stored.split("$")
+    if len(parts) != 4 or parts[0] != _PBKDF2_PREFIX:
+        return False
+    try:
+        iterations = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected_hex = parts[3]
+    except ValueError:
+        return False
+    if iterations < 10_000 or not salt or not expected_hex:
+        return False
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    ).hex()
+    return secrets.compare_digest(digest, expected_hex)
+
+
+def _write_accounts_atomic(payload: dict) -> None:
+    handle = None
+    temp_name = ""
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".users-", suffix=".tmp", dir=str(USERS_FILE.parent)
+        )
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        handle = None
+        os.replace(temp_name, USERS_FILE)
+    except OSError as exc:
+        if handle is not None:
+            handle.close()
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=500, detail=f"写入账号文件 {USERS_FILE} 失败：{exc}"
+        ) from exc
+
+
+def _read_accounts_payload() -> dict:
+    try:
+        payload = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=500, detail=f"缺少账号文件 {USERS_FILE}"
+        ) from None
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"账号文件 {USERS_FILE} 不是合法 JSON：{exc}"
+        ) from None
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"读取账号文件 {USERS_FILE} 失败：{exc}"
+        ) from exc
+    entries = payload.get("users") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise HTTPException(
+            status_code=500, detail=f"账号文件 {USERS_FILE} 里没有账号"
+        )
+    return payload
+
+
+def add_account(name: str, password: str) -> None:
+    """把新账号追加写回 users.json（密码哈希存储）；重名 409，文件异常 500。"""
     with _accounts_lock:
-        try:
-            payload = json.loads(USERS_FILE.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise HTTPException(
-                status_code=500, detail=f"缺少账号文件 {USERS_FILE}，无法注册"
-            ) from None
-        except json.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=500, detail=f"账号文件 {USERS_FILE} 不是合法 JSON：{exc}"
-            ) from None
-        except OSError as exc:
-            raise HTTPException(
-                status_code=500, detail=f"读取账号文件 {USERS_FILE} 失败：{exc}"
-            ) from exc
-        entries = payload.get("users") if isinstance(payload, dict) else None
-        if not isinstance(entries, list) or not entries:
-            raise HTTPException(
-                status_code=500, detail=f"账号文件 {USERS_FILE} 里没有账号"
-            )
+        payload = _read_accounts_payload()
+        entries = payload["users"]
         names = {
             str(entry.get("name") or "").strip()
             for entry in entries
@@ -89,33 +161,26 @@ def add_account(name: str, password: str) -> None:
         }
         if name in names:
             raise HTTPException(status_code=409, detail="这个名字已被占用")
-        payload["users"] = [*entries, {"name": name, "password": password}]
+        payload["users"] = [*entries, {"name": name, "password": hash_password(password)}]
+        _write_accounts_atomic(payload)
 
-        handle = None
-        temp_name = ""
-        try:
-            fd, temp_name = tempfile.mkstemp(
-                prefix=".users-", suffix=".tmp", dir=str(USERS_FILE.parent)
-            )
-            handle = os.fdopen(fd, "w", encoding="utf-8")
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-            handle.close()
-            handle = None
-            os.replace(temp_name, USERS_FILE)
-        except OSError as exc:
-            if handle is not None:
-                handle.close()
-            if temp_name:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
-            raise HTTPException(
-                status_code=500, detail=f"写入账号文件 {USERS_FILE} 失败：{exc}"
-            ) from exc
+
+def update_account_password(name: str, new_password: str) -> None:
+    """原子更新 users.json 中指定账号的密码为 PBKDF2-SHA256 哈希。"""
+    with _accounts_lock:
+        payload = _read_accounts_payload()
+        found = False
+        new_entries = []
+        for entry in payload["users"]:
+            if isinstance(entry, dict) and str(entry.get("name") or "").strip() == name:
+                new_entries.append({**entry, "password": hash_password(new_password)})
+                found = True
+            else:
+                new_entries.append(entry)
+        if not found:
+            raise HTTPException(status_code=404, detail="账号不存在于账号文件中")
+        payload["users"] = new_entries
+        _write_accounts_atomic(payload)
 
 
 def ensure_user(conn: sqlite3.Connection, name: str) -> dict:
@@ -133,12 +198,16 @@ def ensure_user(conn: sqlite3.Connection, name: str) -> dict:
 
 
 def authenticate(conn: sqlite3.Connection, name: str, password: str) -> dict | None:
-    """按账号文件校验密码，返回账号行；名字或密码不对返回 None。"""
+    """按账号文件校验密码（支持哈希与旧明文自动迁移），返回账号行。"""
     expected = load_accounts().get(name)
-    if expected is None or not secrets.compare_digest(
-        password.encode("utf-8"), expected.encode("utf-8")
-    ):
+    if expected is None or not verify_password(password, expected):
         return None
+    if not is_password_hashed(expected):
+        try:
+            update_account_password(name, password)
+        except HTTPException:
+            # 账号文件只读或不可写时不阻断正常登录
+            pass
     return ensure_user(conn, name)
 
 
@@ -160,6 +229,18 @@ def create_session(conn: sqlite3.Connection, user_id: int) -> str:
 
 def delete_session(conn: sqlite3.Connection, token: str) -> None:
     conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(token),))
+
+
+def delete_user_sessions(
+    conn: sqlite3.Connection, user_id: int, keep_token: str | None = None
+) -> None:
+    if keep_token:
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+            (user_id, token_hash(keep_token)),
+        )
+    else:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
 
 def bearer_token(authorization: str | None) -> str:

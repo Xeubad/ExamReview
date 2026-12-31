@@ -7,13 +7,39 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ..auth import require_user
 from ..db import get_db, transaction
 from ..schemas import AnswerIn, FlagIn, MasteredIn, ReviewIn
-from ..services.questions import QUESTION_TYPES, check_scope, grade, progress_dict, serialize_question
+from ..services.questions import (
+    ALLOWED_SUBTYPES,
+    QUESTION_TYPES,
+    check_scope,
+    grade,
+    infer_subtype,
+    progress_dict,
+    serialize_question,
+)
+
+ALL_SUBTYPES = tuple(sub for subs in ALLOWED_SUBTYPES.values() for sub in subs)
+
+
+def _effective_subtype(qtype: str, subtype: str | None, section: str | None = "") -> str:
+    main_type = (qtype or "qa").strip().lower()
+    allowed = ALLOWED_SUBTYPES.get(main_type, ())
+    if not allowed:
+        return ""
+    raw = (subtype or "").strip().lower() if isinstance(subtype, str) else ""
+    if raw in allowed:
+        return raw
+    return infer_subtype(main_type, section or "")
 
 router = APIRouter(prefix="/api", tags=["progress"], dependencies=[Depends(require_user)])
 
 
+MAX_GIVEN_TEXT = 20000
+
+
 @router.post("/progress")
 def record_answer(body: AnswerIn, user=Depends(require_user), conn=Depends(get_db)):
+    if body.given_text is not None and len(body.given_text) > MAX_GIVEN_TEXT:
+        raise HTTPException(status_code=400, detail=f"作答文本不能超过 {MAX_GIVEN_TEXT} 字符")
     question = conn.execute("SELECT * FROM questions WHERE id = ?", (body.question_id,)).fetchone()
     if not question:
         raise HTTPException(status_code=404, detail="题目不存在")
@@ -23,19 +49,31 @@ def record_answer(body: AnswerIn, user=Depends(require_user), conn=Depends(get_d
             raise HTTPException(status_code=400, detail="主观题需要自评 is_correct")
         result = bool(body.is_correct)
     correct, wrong = (1, 0) if result else (0, 1)
+    given_text = body.given_text
+    initial_given_text = given_text if given_text is not None else ""
     with transaction(conn):
         conn.execute(
             "INSERT INTO question_progress"
-            " (user_id, question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at)"
-            " VALUES (?, ?, 1, ?, ?, ?, 0, datetime('now'))"
+            " (user_id, question_id, attempts, correct, wrong, last_correct, mastered, last_answered_at, last_given_text)"
+            " VALUES (?, ?, 1, ?, ?, ?, 0, datetime('now'), ?)"
             " ON CONFLICT(user_id, question_id) DO UPDATE SET"
             " attempts = attempts + 1,"
             " correct = correct + excluded.correct,"
             " wrong = wrong + excluded.wrong,"
             " last_correct = excluded.last_correct,"
             " mastered = CASE WHEN excluded.last_correct = 0 THEN 0 ELSE mastered END,"
-            " last_answered_at = excluded.last_answered_at",
-            (user["id"], body.question_id, correct, wrong, correct),
+            " last_answered_at = excluded.last_answered_at,"
+            " last_given_text = CASE WHEN ? IS NOT NULL THEN ? ELSE question_progress.last_given_text END",
+            (
+                user["id"],
+                body.question_id,
+                correct,
+                wrong,
+                correct,
+                initial_given_text,
+                given_text,
+                initial_given_text,
+            ),
         )
         conn.execute(
             "INSERT INTO practice_daily(user_id,day,attempts) VALUES (?,date('now'),1)"
@@ -171,7 +209,40 @@ def progress_summary(
     for qtype in QUESTION_TYPES:
         type_where = where + (" AND" if where else " WHERE") + " q.type = ?"
         by_type.append({"type": qtype, **_summary(conn, user["id"], type_where, params + [qtype])})
-    return {"overall": overall, "by_type": by_type}
+    sub_rows = conn.execute(
+        "SELECT q.type, q.subtype, q.section, p.attempts, p.correct, p.wrong, p.mastered"
+        " FROM question_progress p JOIN questions q ON q.id = p.question_id"
+        " WHERE p.user_id = ?" + (where.replace(" WHERE", " AND", 1) if where else ""),
+        [user["id"]] + params,
+    ).fetchall()
+    sub_buckets = {
+        sub: {"answered": 0, "correct": 0, "wrong": 0, "mastered": 0}
+        for sub in ALL_SUBTYPES
+    }
+    for row in sub_rows:
+        eff = _effective_subtype(row["type"], row["subtype"], row["section"])
+        if not eff or eff not in sub_buckets:
+            continue
+        bucket = sub_buckets[eff]
+        if (row["attempts"] or 0) > 0:
+            bucket["answered"] += 1
+        bucket["correct"] += row["correct"] or 0
+        bucket["wrong"] += row["wrong"] or 0
+        bucket["mastered"] += row["mastered"] or 0
+    by_subtype = []
+    for sub in ALL_SUBTYPES:
+        b = sub_buckets[sub]
+        attempts = b["correct"] + b["wrong"]
+        by_subtype.append({
+            "subtype": sub,
+            "answered": b["answered"],
+            "attempts": attempts,
+            "correct": b["correct"],
+            "wrong": b["wrong"],
+            "mastered": b["mastered"],
+            "accuracy": round(b["correct"] * 100 / attempts, 1) if attempts else 0.0,
+        })
+    return {"overall": overall, "by_type": by_type, "by_subtype": by_subtype}
 
 
 @router.get("/wrong-questions")
@@ -181,6 +252,7 @@ def wrong_questions(
     year_id: int = Query(...),
     phase_id: int = Query(...),
     type: str = Query("", max_length=20),
+    subtype: str = Query("", max_length=40),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user=Depends(require_user),
@@ -188,7 +260,8 @@ def wrong_questions(
 ):
     sql = (
         "SELECT q.*, p.attempts AS attempts, p.correct AS correct_count,"
-        " p.wrong AS wrong_count, p.mastered AS mastered, p.last_answered_at"
+        " p.wrong AS wrong_count, p.mastered AS mastered, p.last_answered_at,"
+        " p.last_given_text AS last_given_text"
         " FROM questions q JOIN question_progress p ON p.question_id = q.id"
         " WHERE q.branch_id = ? AND q.year_id = ? AND q.phase_id = ?"
         " AND p.user_id = ? AND p.wrong > 0 AND p.mastered = ?"
@@ -197,6 +270,19 @@ def wrong_questions(
     if type:
         sql += " AND q.type = ?"
         params.append(type)
+    if subtype:
+        clean_sub = subtype.strip().lower()
+        if clean_sub not in ALL_SUBTYPES:
+            raise HTTPException(status_code=400, detail="未知细分题型")
+        if clean_sub == "code_general":
+            sql += " AND (q.subtype = ? OR (q.subtype = '' AND q.type = 'code'))"
+            params.append(clean_sub)
+        elif clean_sub == "general":
+            sql += " AND (q.subtype = ? OR (q.subtype = '' AND q.type = 'qa'))"
+            params.append(clean_sub)
+        else:
+            sql += " AND q.subtype = ?"
+            params.append(clean_sub)
     total = conn.execute("SELECT COUNT(*) FROM (" + sql + ")", params).fetchone()[0]
     rows = conn.execute(
         sql + " ORDER BY p.last_answered_at DESC, q.id DESC LIMIT ? OFFSET ?",
@@ -206,6 +292,7 @@ def wrong_questions(
     for row in rows:
         item = serialize_question(row)
         item["last_answered_at"] = row["last_answered_at"]
+        item["last_given_text"] = row["last_given_text"] or ""
         item["wrong_count"] = row["wrong_count"]
         item["mastered"] = bool(row["mastered"])
         items.append(item)
@@ -233,6 +320,11 @@ def stats(user=Depends(require_user), conn=Depends(get_db)):
     }
     for qtype in QUESTION_TYPES:
         by_type.setdefault(qtype, 0)
+    by_subtype = {sub: 0 for sub in ALL_SUBTYPES}
+    for row in conn.execute("SELECT type, subtype, section FROM questions"):
+        eff = _effective_subtype(row["type"], row["subtype"], row["section"])
+        if eff and eff in by_subtype:
+            by_subtype[eff] += 1
     practice = _summary(conn, user["id"], "", [])
     simulations = conn.execute(
         "SELECT COUNT(*) AS count, COALESCE(AVG(score), 0) AS avg_score,"
@@ -272,7 +364,7 @@ def stats(user=Depends(require_user), conn=Depends(get_db)):
             {"date": day, "practice": practice_by_day.get(day, 0), "simulations": sim_by_day.get(day, 0)}
         )
     return {
-        "questions": {"total": sum(by_type.values()), "by_type": by_type},
+        "questions": {"total": sum(by_type.values()), "by_type": by_type, "by_subtype": by_subtype},
         "practice": practice,
         "simulations": {
             "count": simulations["count"],

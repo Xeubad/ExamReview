@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 
 import { api } from '../../api.js'
-import { TYPE_LABELS } from '../../lib/quiz.js'
+import { MAIN_TYPES, SUBTYPE_LABELS, TYPE_LABELS, getSubtypeLabel } from '../../lib/questionTypes.js'
 
 const data = ref(null)
 const error = ref('')
@@ -13,11 +13,25 @@ const maxActivity = computed(() =>
 )
 
 const typeRows = computed(() =>
-  Object.entries(TYPE_LABELS).map(([type, label]) => ({
+  MAIN_TYPES.map((type) => ({
     type,
-    label,
+    label: TYPE_LABELS[type],
     count: data.value?.questions?.by_type?.[type] || 0,
   })),
+)
+
+const subtypeRows = computed(() => {
+  const raw = data.value?.questions?.by_subtype
+  if (!raw || typeof raw !== 'object') return []
+  return Object.keys(SUBTYPE_LABELS).map((subtype) => ({
+    subtype,
+    label: getSubtypeLabel(subtype),
+    count: raw[subtype] || 0,
+  })).filter((row) => row.count > 0 || raw[row.subtype] !== undefined)
+})
+
+const subtypeTotal = computed(() =>
+  subtypeRows.value.reduce((sum, row) => sum + row.count, 0),
 )
 
 async function load() {
@@ -68,6 +82,22 @@ onMounted(load)
               <span
                 class="bar-fill"
                 :style="{ width: `${data.questions.total ? (row.count / data.questions.total) * 100 : 0}%` }"
+              />
+            </span>
+            <span class="bar-value">{{ row.count }}</span>
+          </li>
+        </ul>
+      </section>
+
+      <section v-if="subtypeRows.length" class="panel">
+        <h2 class="panel-title">细分题型分布</h2>
+        <ul class="bar-list">
+          <li v-for="row in subtypeRows" :key="row.subtype" class="bar-row">
+            <span class="bar-label">{{ row.label }}</span>
+            <span class="bar-track">
+              <span
+                class="bar-fill"
+                :style="{ width: `${subtypeTotal ? (row.count / subtypeTotal) * 100 : 0}%` }"
               />
             </span>
             <span class="bar-value">{{ row.count }}</span>

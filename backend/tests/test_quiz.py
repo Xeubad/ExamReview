@@ -349,8 +349,8 @@ def test_simulation_flow_and_snapshot():
         )
         qa = _create(c, scope, "模拟：问答交卷后自评", {"type": "qa", "answer": "参考答案"})
         fill = _create(c, scope, "模拟：填空交卷后自评", {"type": "fill", "answer": "氢"})
-        code = _create(c, scope, "模拟：编程题不参与模拟", {"type": "code", "answer": "print(1)"})
-        pickable = [single.json(), multi.json(), qa.json(), fill.json()]
+        code = _create(c, scope, "模拟：编程题参与模拟并自评", {"type": "code", "answer": "print(1)"})
+        pickable = [single.json(), multi.json(), qa.json(), fill.json(), code.json()]
         ids = [q["id"] for q in pickable]
         answers = {str(ids[0]): ["A"], str(ids[1]): ["C", "A"]}
         r = c.post(
@@ -360,29 +360,29 @@ def test_simulation_flow_and_snapshot():
                 "branch_id": sid,
                 "year_id": tid,
                 "phase_id": pid,
-                "question_ids": ids + [code.json()["id"]],
+                "question_ids": ids,
                 "question_versions": {str(q["id"]): q["revision"] for q in pickable},
                 "answers": answers,
-                "text_answers": {str(ids[2]): "我的回答", str(ids[3]): "氢"},
+                "text_answers": {str(ids[2]): "我的回答", str(ids[3]): "氢", str(ids[4]): "print(1)"},
                 "duration_seconds": 300,
             },
         )
         assert r.status_code == 201, r.text
         sim = r.json()
-        assert sim["total"] == 4  # 编程与操作题被剔除，填空/问答计入试卷
+        assert sim["total"] == 5  # 填空/问答/编程题均计入试卷，交卷后自评
         assert sim["correct_count"] == 2
-        assert sim["pending_count"] == 2
-        assert sim["score"] == 50.0
-        assert len(sim["items"]) == 4
+        assert sim["pending_count"] == 3
+        assert sim["score"] == 40.0
+        assert len(sim["items"]) == 5
         subjective = [item for item in sim["items"] if not item["self_graded"]]
-        assert {item["given_text"] for item in subjective} == {"我的回答", "氢"}
-        assert {item["answer"] for item in subjective} == {"参考答案", "氢"}
+        assert {item["given_text"] for item in subjective} == {"我的回答", "氢", "print(1)"}
+        assert {item["answer"] for item in subjective} == {"参考答案", "氢", "print(1)"}
         with connect() as conn:
             recorded = {
                 row[0] for row in conn.execute("SELECT question_id FROM question_progress")
             }
         assert ids[0] in recorded and ids[1] in recorded
-        assert ids[2] not in recorded and ids[3] not in recorded
+        assert ids[2] not in recorded and ids[3] not in recorded and ids[4] not in recorded
 
         graded = c.post(
             f"/api/simulations/{sim['id']}/self-grade",
@@ -391,8 +391,8 @@ def test_simulation_flow_and_snapshot():
         )
         assert graded.status_code == 200, graded.text
         assert graded.json()["correct_count"] == 3
-        assert graded.json()["pending_count"] == 1
-        assert graded.json()["score"] == 75.0
+        assert graded.json()["pending_count"] == 2
+        assert graded.json()["score"] == 60.0
         with connect() as conn:
             row = conn.execute(
                 "SELECT attempts, correct, wrong FROM question_progress WHERE question_id=?",
@@ -406,7 +406,7 @@ def test_simulation_flow_and_snapshot():
             json={"question_id": ids[2], "is_correct": False},
         )
         assert regraded.json()["correct_count"] == 2
-        assert regraded.json()["score"] == 50.0
+        assert regraded.json()["score"] == 40.0
         with connect() as conn:
             row = conn.execute(
                 "SELECT attempts, correct, wrong FROM question_progress WHERE question_id=?",
@@ -436,13 +436,21 @@ def test_simulation_flow_and_snapshot():
         assert all(item["question_id"] != ids[0] for item in detail["items"])
         assert c.delete(f"/api/simulations/{sim['id']}", headers=HEADERS).status_code == 204
         assert c.get(f"/api/simulations/{sim['id']}", headers=HEADERS).status_code == 404
-        # 只有编程题 → 400，一张全是主观题的试卷是允许的
+        # 只有编程题且带版本快照 → 允许交卷（自评）
         only_code = c.post(
             "/api/simulations",
             headers=HEADERS,
-            json={"branch_id": sid, "year_id": tid, "phase_id": pid, "question_ids": [code.json()["id"]], "answers": {}},
+            json={
+                "branch_id": sid,
+                "year_id": tid,
+                "phase_id": pid,
+                "question_ids": [code.json()["id"]],
+                "question_versions": {str(code.json()["id"]): code.json()["revision"]},
+                "answers": {},
+                "text_answers": {str(code.json()["id"]): "print(1)"},
+            },
         )
-        assert only_code.status_code == 400
+        assert only_code.status_code == 201
         only_qa = c.post(
             "/api/simulations",
             headers=HEADERS,
@@ -1905,3 +1913,55 @@ def test_school_import_csv_with_classification():
         )
         assert response.status_code == 200, response.text
         assert (response.json()["imported"], response.json()["created"]) == (1, 4)
+
+
+def test_question_sections_are_saved_searchable_and_editable():
+    with TestClient(app) as c:
+        branch_id, year_id, phase_id = _scope(c)
+        params = {"branch_id": branch_id, "year_id": year_id, "phase_id": phase_id}
+        created = c.post(
+            "/api/questions", params=params, headers=HEADERS,
+            json={"stem": "章节分组测试单选", "type": "single", "options": [{"id": "A", "text": "甲"}, {"id": "B", "text": "乙"}],
+                  "answer_ids": ["A"], "section": "第一章 基础", "source_location": "单选题 第 12 题"},
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        assert (body["section"], body["source_location"]) == ("第一章 基础", "单选题 第 12 题")
+        c.post(
+            "/api/questions", params=params, headers=HEADERS,
+            json={"stem": "章节分组测试填空", "type": "fill", "answer": "答案", "section": "第二章 进阶"},
+        )
+        sections = c.get("/api/questions/sections", params=params, headers=HEADERS).json()["items"]
+        assert {item["section"] for item in sections} >= {"第一章 基础", "第二章 进阶"}
+        filtered = c.get("/api/questions", params={**params, "section": "第一章 基础"}, headers=HEADERS).json()
+        assert [item["stem"] for item in filtered["items"]] == ["章节分组测试单选"]
+        edited = c.patch(
+            f"/api/questions/{body['id']}", headers=HEADERS,
+            json={"stem": body["stem"], "type": "single", "options": body["options"], "answer_ids": ["A"],
+                  "section": "第一章 修订", "source_location": "第 13 题"},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["section"] == "第一章 修订"
+
+
+def test_quiz_available_only_returns_count_without_questions_or_answers():
+    with TestClient(app) as c:
+        branch_id, year_id, phase_id = _scope(c)
+        scope = {"branch_id": branch_id, "year_id": year_id, "phase_id": phase_id}
+        created = c.post(
+            "/api/questions", params=scope, headers=HEADERS,
+            json={"stem": "仅统计题量单选", "type": "single",
+                  "options": [{"id": "A", "text": "甲"}, {"id": "B", "text": "乙"}],
+                  "answer_ids": ["A"]},
+        )
+        assert created.status_code == 201, created.text
+        response = c.get(
+            "/api/quiz", params={**scope, "types": "single", "mode": "random", "available_only": 1},
+            headers=HEADERS,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["available"] >= 1
+        assert body["items"] == []
+        assert body["types"] == ["single"]
+        assert "answer" not in response.text

@@ -307,6 +307,10 @@ def coerce_row(mapping: dict) -> dict:
     if qtype in CHOICE_TYPES and not answer_ids:
         # 答案列可能写文本（"传输层"、"正确"）而非 id，统一映射到选项 id
         answer_ids = _answer_to_ids(answer_text, options, qtype)
+    raw_subtype = _first(mapping, "subtype", "细分题型")
+    raw_language = _first(mapping, "language", "语言")
+    raw_section = _first(mapping, "section", "章节")
+    raw_source = _first(mapping, "source_location", "来源")
     row = normalize_question(
         stem=stem,
         answer=answer_text,
@@ -314,6 +318,10 @@ def coerce_row(mapping: dict) -> dict:
         type=qtype,
         options=options or None,
         answer_ids=answer_ids or None,
+        section="" if raw_section is None else str(raw_section),
+        source_location="" if raw_source is None else str(raw_source),
+        subtype="" if raw_subtype is None else raw_subtype,
+        language="" if raw_language is None else raw_language,
         images=_first(mapping, "images") or [],
         tables=_first(mapping, "tables", "表格") or [],
     )
@@ -410,6 +418,10 @@ def parse_xlsx(raw: bytes) -> list[dict]:
             "type": ("type", "题型"),
             "options": ("options", "选项"),
             "answer_ids": ("answer_ids", "答案ID", "answerOptionIds"),
+            "subtype": ("subtype", "细分题型"),
+            "language": ("language", "语言"),
+            "section": ("section", "章节"),
+            "source_location": ("source_location", "来源"),
             "year": ("year", "year_name", "学年", "term", "term_name", "学期"),
             "course": ("course", "course_name", "课程", "subject", "subject_name", "科目"),
             "class": ("class", "class_name", "班级"),

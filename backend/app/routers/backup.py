@@ -50,6 +50,7 @@ OPTIONAL_COLUMNS = {
     "questions": (
         ("type", "qa"), ("options", None), ("answer_ids", None), ("explanation", ""),
         ("revision", None), ("images", "[]"), ("tables", "[]"),
+        ("section", ""), ("source_location", ""), ("subtype", ""), ("language", ""),
     ),
 }
 # 先删子表再删父表，避免级联删掉备份里仍然存在的行；写入顺序相反，父表先落。
@@ -118,6 +119,36 @@ def backup():
                         "INSERT INTO media_assets (id, content, content_type) VALUES (?, ?, ?)",
                         (media_id, content, content_type),
                     )
+                # Also embed media referenced only by historical simulation snapshots
+                # (e.g. questions deleted after a simulation was taken). Skip unavailable
+                # legacy assets gracefully instead of blocking backup creation.
+                sim_item_columns = {
+                    row[1] for row in destination.execute('PRAGMA table_info("simulation_items")')
+                }
+                if "images" in sim_item_columns:
+                    sim_references = set()
+                    for (raw_images,) in destination.execute(
+                        'SELECT images FROM "simulation_items" WHERE images IS NOT NULL AND images != ""'
+                    ):
+                        try:
+                            images = json.loads(raw_images)
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(images, list):
+                            continue
+                        for item in images:
+                            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                                sim_references.add(item["id"])
+                    for media_id in sorted(sim_references - references):
+                        try:
+                            content, content_type = read_media(media_id)
+                            validate_media_content(media_id, content, content_type)
+                        except (OSError, ValueError):
+                            continue
+                        destination.execute(
+                            "INSERT OR IGNORE INTO media_assets (id, content, content_type) VALUES (?, ?, ?)",
+                            (media_id, content, content_type),
+                        )
                 destination.commit()
             finally:
                 destination.close()
@@ -378,6 +409,8 @@ def _read_legacy_backup(source: sqlite3.Connection) -> tuple[dict, dict]:
             "answer_ids": question["answer_ids"], "explanation": question["explanation"],
             "revision": question["revision"], "images": question["images"],
             "tables": question["tables"],
+            "section": question["section"], "source_location": question["source_location"],
+            "subtype": question["subtype"], "language": question["language"],
         })
 
     out_columns = {
@@ -479,6 +512,10 @@ def _validate(
     validated_questions = []
     images_index = columns["questions"].index("images")
     tables_index = columns["questions"].index("tables")
+    section_index = columns["questions"].index("section")
+    source_location_index = columns["questions"].index("source_location")
+    subtype_index = columns["questions"].index("subtype")
+    language_index = columns["questions"].index("language")
     for row in data["questions"]:
         question = dict(zip(columns["questions"], row))
         raw_images = question.get("images")
@@ -490,18 +527,23 @@ def _validate(
             explanation=question["explanation"],
             options=json.loads(question["options"]) if question["options"] is not None else None,
             answer_ids=json.loads(question["answer_ids"]) if question["answer_ids"] is not None else None,
+            section=question.get("section") or "",
+            source_location=question.get("source_location") or "",
+            subtype=question.get("subtype") or "",
+            language=question.get("language") or "",
             images=images, tables=tables,
         )
         for image in normalized["images"]:
             if media_assets is None or image["id"] not in media_assets:
                 raise ValueError("备份缺少题目图片附件")
-        validated_questions.append(
-            row[:images_index]
-            + (json.dumps(normalized["images"], ensure_ascii=False),)
-            + row[images_index + 1:tables_index]
-            + (json.dumps(normalized["tables"], ensure_ascii=False),)
-            + row[tables_index + 1:]
-        )
+        updated = list(row)
+        updated[images_index] = json.dumps(normalized["images"], ensure_ascii=False)
+        updated[tables_index] = json.dumps(normalized["tables"], ensure_ascii=False)
+        updated[section_index] = normalized["section"]
+        updated[source_location_index] = normalized["source_location"]
+        updated[subtype_index] = normalized["subtype"]
+        updated[language_index] = normalized["language"]
+        validated_questions.append(tuple(updated))
     data["questions"] = validated_questions
 
 

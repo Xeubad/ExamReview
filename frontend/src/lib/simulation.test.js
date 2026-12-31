@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDraft, restoreDraft, submissionPayload } from './simulation.js'
+import {
+  MAX_TEXT_ANSWER,
+  SIMULATION_TYPES,
+  clearSimulationDraft,
+  createDraft,
+  findOverLimitTextAnswer,
+  readSimulationDraft,
+  removeLegacySimulationDraft,
+  restoreDraft,
+  saveSimulationDraft,
+  simulationDraftKey,
+  submissionPayload,
+} from './simulation.js'
 
 const scope = { branch_id: 6, year_id: 12, phase_id: 22 }
 const questions = [{ id: 201, revision: 'revision-on-start', type: 'single', stem: '题目', options: [{ id: 'A', text: '甲' }, { id: 'B', text: '乙' }], answer_ids: ['A'] }]
@@ -40,29 +52,67 @@ test('局域网HTTP没有randomUUID时也能生成不同的提交ID', () => {
   }
 })
 
-test('填空与问答随试卷保存作答文本，空白作答不进交卷包', () => {
+test('填空、问答与代码题随试卷保存作答文本，空白作答不进交卷包', () => {
+  assert.equal(SIMULATION_TYPES.includes('code'), true)
   const paper = [
     ...questions,
-    { id: 202, revision: 'r-qa', type: 'qa', stem: '问答', options: [], answer: '参考答案' },
+    { id: 202, revision: 'r-qa', type: 'qa', subtype: 'sql_query', language: 'sql', stem: 'SQL 查询', options: [], answer: 'SELECT 1;' },
     { id: 203, revision: 'r-fill', type: 'fill', stem: '填空', options: [], answer: '氢' },
+    { id: 204, revision: 'r-code', type: 'code', subtype: 'programming', language: 'c', stem: '编程', options: [], answer: 'int main(){}' },
   ]
   const draft = createDraft(scope, paper, 30, 1000, 'subjective')
-  draft.textAnswers[202] = '我的回答'
+  const sqlJson = JSON.stringify({ v: 1, subtype: 'sql_query', data: { sql: 'SELECT * FROM t;', analysis: '全表' } })
+  draft.textAnswers[202] = sqlJson
   draft.textAnswers[203] = '   '
+  draft.textAnswers[204] = 'int main() { return 0; }'
   const restored = restoreDraft(JSON.stringify(draft))
   const payload = submissionPayload(restored, 2000)
-  assert.deepEqual(payload.text_answers, { 202: '我的回答' })
-  assert.deepEqual(Object.keys(restored.textAnswers).sort(), ['201', '202', '203'])
-  assert.equal(restored.questions[1].type, 'qa')
+  assert.deepEqual(payload.text_answers, {
+    202: sqlJson,
+    204: 'int main() { return 0; }',
+  })
+  assert.equal(restored.questions[1].subtype, 'sql_query')
+  assert.equal(restored.questions[1].language, 'sql')
+  assert.equal(restored.questions[3].type, 'code')
+  assert.equal(restored.questions[3].subtype, 'programming')
+  assert.equal(restored.questions[3].language, 'c')
 })
 
-test('旧草稿缺少作答文本时不崩，也接受编程题以外的所有题型', () => {
-  const draft = createDraft(scope, questions, 20, 1000, 'legacy')
+test('旧草稿缺少作答文本或 subtype/language 时仍可安全恢复', () => {
+  const draft = createDraft(scope, [
+    ...questions,
+    { id: 205, revision: 'r-old-qa', type: 'qa', stem: '旧问答', options: [] },
+    { id: 206, revision: 'r-old-code', type: 'code', stem: '旧代码', options: [] },
+  ], 20, 1000, 'legacy')
   delete draft.textAnswers
+  delete draft.questions[1].subtype
+  delete draft.questions[1].language
+  delete draft.questions[2].subtype
+  delete draft.questions[2].language
+
   const restored = restoreDraft(JSON.stringify(draft))
-  assert.deepEqual(restored.textAnswers, { 201: '' })
-  const legacy = { ...draft, questions: [{ ...questions[0], type: 'code' }] }
-  assert.equal(restoreDraft(JSON.stringify(legacy)), null)
+  assert.deepEqual(restored.textAnswers, { 201: '', 205: '', 206: '' })
+  assert.equal(restored.questions[1].subtype, 'general')
+  assert.equal(restored.questions[1].language, 'text')
+  assert.equal(restored.questions[2].subtype, 'code_general')
+  assert.equal(restored.questions[2].language, 'text')
+})
+
+test('超过 20000 字符的作答被明确检测且不静默截断', () => {
+  assert.equal(MAX_TEXT_ANSWER, 20000)
+  const draft = createDraft(scope, [
+    { id: 302, revision: 'r-long', type: 'qa', subtype: 'application', stem: '综合', options: [] },
+  ], 20, 1000, 'long')
+  const big = 'a'.repeat(MAX_TEXT_ANSWER + 50)
+  draft.textAnswers[302] = JSON.stringify({ v: 1, subtype: 'application', data: { given: big, analysis: '', solution: '' } })
+  const over = findOverLimitTextAnswer(draft)
+  assert.ok(over)
+  assert.equal(over.questionId, 302)
+  assert.ok(over.length > MAX_TEXT_ANSWER)
+  assert.equal(over.maxLength, MAX_TEXT_ANSWER)
+  // 交卷载荷不得静默截断超长文本
+  const payload = submissionPayload(draft, 2000)
+  assert.equal(payload.text_answers[302].length, draft.textAnswers[302].length)
 })
 
 test('考试草稿仅保留题干和选项媒体，答案与解析媒体不写入本地存储', () => {
@@ -94,4 +144,33 @@ test('考试草稿仅保留题干和选项媒体，答案与解析媒体不写�
   const restored = restoreDraft(raw)
   assert.deepEqual(restored.questions[0].images.map((item) => item.id), [stemImage.id, optionImage.id])
   assert.equal('answer' in restored.questions[0], false)
+})
+
+test('模拟草稿按账号和开考范围隔离，不读取普通背题/代码对照草稿', () => {
+  const values = new Map()
+  const adapter = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  }
+  // 放入普通学习草稿，模拟草稿读取不应受其影响
+  values.set('examReview.workbench.v1:review:1:201:revision-on-start', '普通背题草稿')
+  values.set('examReview.workbench.v1:code-review:1:201:revision-on-start', '普通代码对照草稿')
+
+  const draft = createDraft(scope, questions, 20, 1000, 'isolated')
+  assert.notEqual(simulationDraftKey(1, scope), simulationDraftKey(2, scope))
+  assert.equal(readSimulationDraft(adapter, 1, scope), null)
+  assert.equal(saveSimulationDraft(adapter, 1, draft), true)
+  assert.equal(readSimulationDraft(adapter, 1, scope)?.submissionId, 'isolated')
+  assert.equal(readSimulationDraft(adapter, 2, scope), null)
+  assert.equal(readSimulationDraft(adapter, 1, { ...scope, phase_id: 99 }), null)
+  clearSimulationDraft(adapter, 1, scope)
+  assert.equal(readSimulationDraft(adapter, 1, scope), null)
+  // 普通学习草稿仍原封不动
+  assert.equal(values.get('examReview.workbench.v1:review:1:201:revision-on-start'), '普通背题草稿')
+
+  values.set('exam-simulation-draft', JSON.stringify(draft))
+  assert.equal(removeLegacySimulationDraft(adapter), true)
+  assert.equal(values.has('exam-simulation-draft'), false)
+  assert.equal(saveSimulationDraft({ setItem() { throw new Error('quota') } }, 1, draft), false)
 })
