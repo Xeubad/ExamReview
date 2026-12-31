@@ -4,7 +4,10 @@ import test from 'node:test'
 import {
   DEFAULT_IMPORT_CONCURRENCY,
   normalizeFileList,
+  parserModeLabel,
   runConcurrentQueue,
+  scopeConfidenceLabel,
+  summarizeAnalysisBatch,
   summarizeBatchImport,
 } from './batchImport.js'
 
@@ -82,4 +85,51 @@ test('summarizeBatchImport aggregates status and import counts', () => {
     created: 1,
     updated: 1,
   })
+})
+
+test('summarizeAnalysisBatch aggregates counts, types, and detected courses', () => {
+  assert.equal(parserModeLabel('standard_v1'), '标准题库 V1')
+  assert.equal(scopeConfidenceLabel('high'), '高置信')
+  const agg = summarizeAnalysisBatch([
+    {
+      status: 'analyzed',
+      analysis: {
+        total_rows: 10,
+        valid_count: 9,
+        invalid_count: 1,
+        new_count: 7,
+        duplicate_count: 1,
+        intra_duplicate_count: 1,
+        by_type: { single: 5, qa: 4 },
+        by_subtype: { calculation: 2 },
+        scope_detection: { detected: { course: '计算机组成原理' } },
+      },
+    },
+    {
+      status: 'analyzed',
+      analysis: {
+        total_rows: 5,
+        valid_count: 5,
+        invalid_count: 0,
+        new_count: 5,
+        duplicate_count: 0,
+        intra_duplicate_count: 0,
+        by_type: { qa: 5 },
+        by_subtype: { sql_query: 3 },
+        scope_detection: { detected: { course: '数据库原理及应用' } },
+      },
+    },
+    { status: 'error', error: 'bad file' },
+  ])
+  assert.equal(agg.totalFiles, 3)
+  assert.equal(agg.analyzedFiles, 2)
+  assert.equal(agg.failedFiles, 1)
+  assert.equal(agg.totalRows, 15)
+  assert.equal(agg.newCount, 12)
+  assert.equal(agg.duplicateCount, 1)
+  assert.equal(agg.intraDuplicateCount, 1)
+  assert.equal(agg.invalidCount, 1)
+  assert.deepEqual(agg.byType, { single: 5, qa: 9 })
+  assert.deepEqual(agg.bySubtype, { calculation: 2, sql_query: 3 })
+  assert.deepEqual(agg.detectedCourses, ['计算机组成原理', '数据库原理及应用'])
 })

@@ -25,6 +25,12 @@ from ..services.importer import (
     strip_json_fence,
 )
 from ..services.docx_importer import parse_docx
+from ..services.import_analyzer import (
+    analyze_tabular_or_json,
+    build_docx_analysis,
+    detect_import_scope,
+    resolve_or_create_scope,
+)
 from ..services.import_stages import clear_stage, complete_stage, completed_result, create_stage, read_stage, stage_replacement
 from ..services.question_media import normalize_media
 from ..services.question_media import _path, store_media, validate_media_content
@@ -62,10 +68,19 @@ class DuplicateActionIn(BaseModel):
     row: DocxRowIn | None = None
 
 
+class AutoCreateScopeIn(BaseModel):
+    school_id: int | None = Field(default=None, gt=0)
+    year_name: str = Field(min_length=1, max_length=100)
+    course_name: str = Field(min_length=1, max_length=100)
+    class_name: str = Field(default="", max_length=100)
+    phase_name: str = Field(default="期末", max_length=100)
+
+
 class DocxConfirmIn(BaseModel):
     stage_id: str
     rows: list[DocxRowIn] = Field(default_factory=list)
     duplicate_actions: list[DuplicateActionIn] = Field(default_factory=list)
+    auto_create_scope: AutoCreateScopeIn | None = None
 
 
 def _scope_or_400(conn, branch_id: int, year_id: int, phase_id: int) -> None:
@@ -146,14 +161,20 @@ def _parse_json_package(raw: bytes) -> tuple[list[dict], dict[str, tuple[bytes, 
 @router.post("/import/docx/preview", dependencies=[Depends(require_admin)])
 async def preview_docx(
     file: UploadFile = File(...),
-    branch_id: int = Form(..., gt=0),
-    year_id: int = Form(..., gt=0),
-    phase_id: int = Form(..., gt=0),
+    branch_id: int = Form(0),
+    year_id: int = Form(0),
+    phase_id: int = Form(0),
+    school_id: int = Form(0),
     conn=Depends(get_db),
 ):
     if not (file.filename or "").lower().endswith(".docx"):
         raise HTTPException(status_code=415, detail="仅支持 .docx")
-    _scope_or_400(conn, branch_id, year_id, phase_id)
+    fallback_scope = None
+    if branch_id > 0 and year_id > 0 and phase_id > 0:
+        _scope_or_400(conn, branch_id, year_id, phase_id)
+        fallback_scope = (branch_id, year_id, phase_id)
+    elif not school_id:
+        raise HTTPException(status_code=400, detail="请指定有效范围或目标学校")
     raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
     if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
@@ -161,12 +182,31 @@ async def preview_docx(
         preview = await asyncio.to_thread(parse_docx, raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    scope_detection = detect_import_scope(
+        conn,
+        filename=file.filename or "",
+        header_lines=preview.header_lines,
+        explicit_meta=preview.explicit_meta,
+        parser_mode=preview.parser_mode,
+        school_id=school_id,
+        fallback_scope=fallback_scope,
+    )
+    matched = scope_detection["matched_scope"]
+    if scope_detection["is_full_match"]:
+        effective_scope = (matched["branch_id"], matched["year_id"], matched["phase_id"])
+    else:
+        effective_scope = fallback_scope or (0, 0, 0)
+    eff_branch, eff_year, eff_phase = effective_scope
     staged_rows = []
     duplicates = []
-    existing_rows = conn.execute(
-        "SELECT id, stem, stem_hash, revision FROM questions WHERE branch_id=? AND year_id=? AND phase_id=? ORDER BY id",
-        (branch_id, year_id, phase_id),
-    ).fetchall()
+    existing_rows = (
+        conn.execute(
+            "SELECT id, stem, stem_hash, revision FROM questions WHERE branch_id=? AND year_id=? AND phase_id=? ORDER BY id",
+            (eff_branch, eff_year, eff_phase),
+        ).fetchall()
+        if eff_branch and eff_year and eff_phase
+        else []
+    )
     exact = {item["stem_hash"]: item for item in existing_rows}
     similar = {}
     for item in existing_rows:
@@ -224,14 +264,23 @@ async def preview_docx(
                 "revision": match["revision"],
                 "assets": [_public_image(a) for a in assets],
             })
-    stage_id = create_stage({"scope": [branch_id, year_id, phase_id], "rows": staged_rows, "duplicates": duplicates})
+    stage_id = create_stage({
+        "scope": [eff_branch, eff_year, eff_phase],
+        "scope_detection": scope_detection,
+        "rows": staged_rows,
+        "duplicates": duplicates,
+    })
+    public_rows = [{**row, "images": [_public_image(asset) for asset in row["images"]]} for row in staged_rows]
+    analysis = build_docx_analysis(public_rows, duplicates, parser_mode=preview.parser_mode)
     return {
         "stage_id": stage_id,
-        "rows": [{**row, "images": [_public_image(asset) for asset in row["images"]]} for row in staged_rows],
+        "rows": public_rows,
         "duplicates": duplicates,
         "warnings": preview.warnings,
         "image_count": preview.image_count,
         "table_count": preview.table_count,
+        "scope_detection": scope_detection,
+        "analysis": analysis,
     }
 
 
@@ -285,8 +334,24 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="导入预览已过期或不存在") from exc
     branch_id, year_id, phase_id = stage["scope"]
+    created_scopes = 0
     try:
-        check_scope(conn, branch_id, year_id, phase_id)
+        if body.auto_create_scope is not None:
+            with transaction(conn, immediate=True):
+                branch_id, year_id, phase_id, created_scopes = resolve_or_create_scope(
+                    conn,
+                    school_id=body.auto_create_scope.school_id,
+                    year_name=body.auto_create_scope.year_name,
+                    course_name=body.auto_create_scope.course_name,
+                    class_name=body.auto_create_scope.class_name,
+                    phase_name=body.auto_create_scope.phase_name,
+                )
+        elif branch_id and year_id and phase_id:
+            check_scope(conn, branch_id, year_id, phase_id)
+        elif body.rows and all(r.branch_id and r.year_id and r.phase_id for r in body.rows):
+            pass
+        else:
+            raise ValueError("缺少有效导入范围")
         row_assets = {item["index"]: item["images"] for item in stage["rows"]}
         stage_rows = {item["index"]: item for item in stage["rows"]}
         duplicate_ids = {item["question_id"] for item in stage["duplicates"]}
@@ -480,9 +545,50 @@ def confirm_docx(body: DocxConfirmIn, conn=Depends(get_db)):
 
             _path(media_id).unlink(missing_ok=True)
         raise
-    result = {"imported": len(imported_ids), "imported_ids": imported_ids, "skipped": len(stage["rows"]) - len(imported_ids), "updated": updated}
+    result = {
+        "imported": len(imported_ids),
+        "imported_ids": imported_ids,
+        "skipped": len(stage["rows"]) - len(imported_ids),
+        "updated": updated,
+        "created_scopes": created_scopes,
+        "target_scope": {"branch_id": branch_id, "year_id": year_id, "phase_id": phase_id},
+    }
     complete_stage(body.stage_id, result)
     return result
+
+
+@router.post("/import/analyze", dependencies=[Depends(require_admin)])
+async def analyze_import(
+    file: UploadFile = File(...),
+    branch_id: int = 0,
+    year_id: int = 0,
+    phase_id: int = 0,
+    school_id: int = 0,
+    class_id: int | None = Query(default=None, gt=0),
+    conn=Depends(get_db),
+):
+    raw = await file.read(UPLOAD_MAX_MB * 1024 * 1024 + 1)
+    if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
+    filename = file.filename or ""
+    if not filename.lower().endswith((".json", ".csv", ".xlsx")):
+        raise HTTPException(status_code=415, detail="仅支持 .json / .csv / .xlsx")
+    try:
+        return await asyncio.to_thread(
+            analyze_tabular_or_json,
+            conn,
+            filename,
+            raw,
+            school_id=school_id,
+            class_id=class_id,
+            branch_id=branch_id,
+            year_id=year_id,
+            phase_id=phase_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"分析失败: {exc}") from exc
 
 
 @router.post("/import", dependencies=[Depends(require_admin)])
@@ -493,6 +599,10 @@ async def import_file(
     phase_id: int = 0,
     school_id: int = 0,
     class_id: int | None = Query(default=None, gt=0),
+    auto_course: str = Query(default="", max_length=100),
+    auto_class: str = Query(default="", max_length=100),
+    auto_year: str = Query(default="", max_length=100),
+    auto_phase: str = Query(default="", max_length=100),
     conn=Depends(get_db),
 ):
     if class_id is not None:
@@ -547,6 +657,22 @@ async def import_file(
         elif branch_id and year_id and phase_id:
             try:
                 imported, skipped, skipped_items = import_rows(conn, rows, branch_id, year_id, phase_id)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        elif auto_course.strip():
+            try:
+                with transaction(conn, immediate=True):
+                    res_b, res_y, res_p, created = resolve_or_create_scope(
+                        conn,
+                        school_id=school_id or None,
+                        year_name=auto_year.strip(),
+                        course_name=auto_course.strip(),
+                        class_name=auto_class.strip(),
+                        phase_name=auto_phase.strip() or "期末",
+                    )
+                imported, skipped, skipped_items = import_rows(conn, rows, res_b, res_y, res_p)
+                branch_id, year_id, phase_id = res_b, res_y, res_p
+                mode = "auto_scope"
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
         elif school_id:

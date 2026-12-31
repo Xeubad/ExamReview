@@ -6,6 +6,8 @@ import {
   DEFAULT_IMPORT_CONCURRENCY,
   normalizeFileList,
   runConcurrentQueue,
+  scopeConfidenceLabel,
+  summarizeAnalysisBatch,
   summarizeBatchImport,
 } from '../../lib/batchImport.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
@@ -14,7 +16,9 @@ import { classesOfSchool, currentBranch, currentCourse, currentPhase, currentSch
 import DocxImportPanel from './DocxImportPanel.vue'
 
 const fileInput = ref(null)
+const analyzing = ref(false)
 const uploading = ref(false)
+const autoImportOnClean = ref(false)
 const dragging = ref(false)
 const result = ref(null)
 const error = ref('')
@@ -25,6 +29,7 @@ const restoring = ref(false)
 const restoreResult = ref(null)
 
 const batchTasks = ref([])
+const batchPhase = ref('idle') // 'idle' | 'analyzing' | 'analyzed' | 'uploading' | 'done'
 const batchTargetLabel = ref('')
 const batchScopeTarget = ref(null)
 let nextTaskId = 1
@@ -37,11 +42,21 @@ const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boo
 const resultTarget = ref('')
 const importedScope = ref(null)
 
+const busy = computed(() => analyzing.value || uploading.value)
 const batchSummary = computed(() => summarizeBatchImport(batchTasks.value))
+const analysisSummary = computed(() => summarizeAnalysisBatch(batchTasks.value))
 const hasFailedTasks = computed(() => batchTasks.value.some((task) => task.status === 'error'))
+const hasConfirmableTasks = computed(() =>
+  batchTasks.value.some((task) => task.status === 'analyzed' && Number(task.analysis?.valid_count || 0) > 0),
+)
 const batchProgressPercent = computed(() => {
-  if (!batchSummary.value.total) return 0
-  return Math.round(((batchSummary.value.done + batchSummary.value.failed) / batchSummary.value.total) * 100)
+  if (!batchTasks.value.length) return 0
+  if (batchPhase.value === 'analyzing') {
+    const done = batchTasks.value.filter((t) => t.status === 'analyzed' || t.status === 'error').length
+    return Math.round((done / batchTasks.value.length) * 100)
+  }
+  const done = batchTasks.value.filter((t) => t.status === 'done' || t.status === 'error').length
+  return Math.round((done / batchTasks.value.length) * 100)
 })
 
 const scopeLabel = computed(() =>
@@ -64,6 +79,34 @@ function importParams() {
   return targetClassId.value === null ? { school_id: schoolId.value } : { school_id: schoolId.value, class_id: targetClassId.value }
 }
 
+function buildEffectiveImportParams(task) {
+  const base = task.params || importParams()
+  const det = task.analysis?.scope_detection
+  if (mode.value === 'scope' && base.branch_id && base.year_id && base.phase_id) {
+    return base
+  }
+  if (task.analysis?.has_row_scope_hints) {
+    return base
+  }
+  if (det?.is_full_match && det.matched_scope?.branch_id && det.matched_scope?.phase_id) {
+    return {
+      branch_id: det.matched_scope.branch_id,
+      year_id: det.matched_scope.year_id,
+      phase_id: det.matched_scope.phase_id,
+    }
+  }
+  if (det?.suggested_create?.course_name && task.useAutoCreate !== false) {
+    return {
+      school_id: det.suggested_create.school_id || schoolId.value,
+      auto_course: det.suggested_create.course_name,
+      auto_class: det.suggested_create.class_name || '',
+      auto_year: det.suggested_create.year_name || '',
+      auto_phase: det.suggested_create.phase_name || '期末',
+    }
+  }
+  return base
+}
+
 async function openImportedBranch(target = importedScope.value) {
   if (!target) return
   const { branch_id, phase_id } = target
@@ -72,8 +115,10 @@ async function openImportedBranch(target = importedScope.value) {
 }
 
 function taskStatusLabel(status) {
-  if (status === 'running') return '分析上传中…'
-  if (status === 'done') return '已完成'
+  if (status === 'analyzing') return '分析中…'
+  if (status === 'analyzed') return '待确认'
+  if (status === 'running') return '上传中…'
+  if (status === 'done') return '已导入'
   if (status === 'error') return '失败'
   return '等待中'
 }
@@ -91,25 +136,79 @@ async function convertHtmlFileToJson(file) {
   )
 }
 
-async function runBatchUpload(tasksToRun, params, label, scopeTarget) {
-  uploading.value = true
+async function runAnalysisQueue(tasksToRun, params) {
+  analyzing.value = true
+  batchPhase.value = 'analyzing'
   error.value = ''
   result.value = null
-  batchTargetLabel.value = label
-  batchScopeTarget.value = scopeTarget
   try {
     await runConcurrentQueue(
       tasksToRun,
-      async (task) => {
-        const uploadFile = /\.html?$/i.test(task.name)
-          ? await convertHtmlFileToJson(task.file)
-          : task.file
-        return api.importFile(uploadFile, params)
+      async (rawTask) => {
+        const fileForApi = /\.html?$/i.test(rawTask.name)
+          ? await convertHtmlFileToJson(rawTask.file)
+          : rawTask.file
+        const analysisData = await api.analyzeImportFile(fileForApi, params)
+        return { fileForApi, analysisData }
       },
       {
         concurrency: DEFAULT_IMPORT_CONCURRENCY,
         onItemUpdate(idx, state) {
           const raw = tasksToRun[idx]
+          const target = raw ? batchTasks.value.find((item) => item.id === raw.id) : null
+          if (!target) return
+          if (state.status === 'running') {
+            target.status = 'analyzing'
+            target.error = ''
+          } else if (state.status === 'done') {
+            target.uploadFile = state.result.fileForApi
+            target.analysis = state.result.analysisData
+            target.useAutoCreate = Boolean(
+              !state.result.analysisData?.scope_detection?.is_full_match
+              && state.result.analysisData?.scope_detection?.suggested_create?.course_name
+              && !state.result.analysisData?.has_row_scope_hints,
+            )
+            target.status = 'analyzed'
+            target.error = ''
+          } else if (state.status === 'error') {
+            target.status = 'error'
+            target.error = state.error || '分析失败'
+          }
+        },
+      },
+    )
+    batchPhase.value = 'analyzed'
+    const agg = summarizeAnalysisBatch(batchTasks.value)
+    if (autoImportOnClean.value && agg.failedFiles === 0 && agg.invalidCount === 0 && agg.validCount > 0) {
+      await confirmBatchImport()
+      return
+    }
+    notify(`前期分析完成：共 ${agg.totalRows} 题，新增 ${agg.newCount}，异常 ${agg.invalidCount}`)
+  } finally {
+    analyzing.value = false
+    if (fileInput.value) fileInput.value.value = ''
+  }
+}
+
+async function confirmBatchImport() {
+  const ready = batchTasks.value.filter((task) => task.status === 'analyzed' && Number(task.analysis?.valid_count || 0) > 0)
+  if (!ready.length || uploading.value) return
+  uploading.value = true
+  batchPhase.value = 'uploading'
+  error.value = ''
+  result.value = null
+  try {
+    await runConcurrentQueue(
+      ready,
+      async (rawTask) => {
+        const uploadFile = rawTask.uploadFile || rawTask.file
+        const effParams = buildEffectiveImportParams(rawTask)
+        return api.importFile(uploadFile, effParams)
+      },
+      {
+        concurrency: DEFAULT_IMPORT_CONCURRENCY,
+        onItemUpdate(idx, state) {
+          const raw = ready[idx]
           const target = raw ? batchTasks.value.find((item) => item.id === raw.id) : null
           if (!target) return
           target.status = state.status
@@ -122,23 +221,15 @@ async function runBatchUpload(tasksToRun, params, label, scopeTarget) {
         },
       },
     )
+    batchPhase.value = 'done'
     await loadTaxonomy()
     const summary = summarizeBatchImport(batchTasks.value)
-    if (tasksToRun.length === 1 && batchTasks.value.length === 1 && batchTasks.value[0].status === 'done') {
-      result.value = batchTasks.value[0].result
-      importedScope.value = scopeTarget
-      resultTarget.value = label
-      const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
-      notify(`已导入 ${result.value.imported} 题${made}`)
-      return true
-    }
     const made = summary.created ? `，新建 ${summary.created} 个分类` : ''
     const failNote = summary.failed ? `，${summary.failed} 个文件失败` : ''
     notify(`并发导入完成：共导入 ${summary.imported} 题${made}${failNote}`)
     return summary.failed === 0
   } finally {
     uploading.value = false
-    if (fileInput.value) fileInput.value.value = ''
   }
 }
 
@@ -150,7 +241,6 @@ async function uploadFiles(rawFiles) {
     if (fileInput.value) fileInput.value.value = ''
     return
   }
-  // Single HTML file keeps the familiar paste-preview workflow
   if (files.length === 1 && /\.html?$/i.test(files[0].name)) {
     pasted.value = await files[0].text()
     parsePasted()
@@ -160,11 +250,16 @@ async function uploadFiles(rawFiles) {
   const params = importParams()
   const scopeTarget = mode.value === 'scope' ? { branch_id: params.branch_id, phase_id: params.phase_id } : null
   const label = mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value
+  batchTargetLabel.value = label
+  batchScopeTarget.value = scopeTarget
   const newTasks = files.map((file) => ({
     id: nextTaskId++,
     file,
+    uploadFile: null,
     name: file.name,
     status: 'pending',
+    analysis: null,
+    useAutoCreate: false,
     result: null,
     error: '',
     params,
@@ -172,25 +267,30 @@ async function uploadFiles(rawFiles) {
     scopeTarget,
   }))
   batchTasks.value = newTasks
-  return runBatchUpload(newTasks, params, label, scopeTarget)
+  await runAnalysisQueue(newTasks, params)
 }
 
 async function retryFailedBatch() {
   const failed = batchTasks.value.filter((task) => task.status === 'error')
-  if (!failed.length || uploading.value) return
+  if (!failed.length || busy.value) return
+  const needAnalyze = failed.filter((t) => !t.analysis)
+  const needUpload = failed.filter((t) => t.analysis)
   for (const task of failed) {
-    task.status = 'pending'
+    task.status = task.analysis ? 'analyzed' : 'pending'
     task.error = ''
   }
-  const params = failed[0].params || importParams()
-  const label = failed[0].label || (mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value)
-  const scopeTarget = failed[0].scopeTarget ?? null
-  await runBatchUpload(failed, params, label, scopeTarget)
+  if (needAnalyze.length) {
+    await runAnalysisQueue(needAnalyze, needAnalyze[0].params || importParams())
+  }
+  if (needUpload.length) {
+    await confirmBatchImport()
+  }
 }
 
 function clearBatchTasks() {
-  if (uploading.value) return
+  if (busy.value) return
   batchTasks.value = []
+  batchPhase.value = 'idle'
   result.value = null
   error.value = ''
 }
@@ -201,13 +301,32 @@ async function onFile(event) {
 
 async function onDrop(event) {
   dragging.value = false
-  if (uploading.value) return
+  if (busy.value) return
   await uploadFiles(event.dataTransfer?.files)
 }
 
-async function upload(file) {
-  if (!file) return false
-  return uploadFiles([file])
+async function directUpload(file) {
+  if (!file || !canImport.value) return false
+  uploading.value = true
+  error.value = ''
+  result.value = null
+  const params = importParams()
+  const scopeTarget = mode.value === 'scope' ? { branch_id: params.branch_id, phase_id: params.phase_id } : null
+  const label = mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value
+  try {
+    result.value = await api.importFile(file, params)
+    importedScope.value = scopeTarget
+    resultTarget.value = label
+    await loadTaxonomy()
+    const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
+    notify(`已导入 ${result.value.imported} 题${made}`)
+    return true
+  } catch (err) {
+    error.value = err.message
+    return false
+  } finally {
+    uploading.value = false
+  }
 }
 
 const STEM_KEYS = ['stem', 'content', '题目']
@@ -260,7 +379,7 @@ async function importPasted() {
     'pasted-questions.json',
     { type: 'application/json' },
   )
-  if (await upload(blob)) {
+  if (await directUpload(blob)) {
     preview.value = null
     pasted.value = ''
   }
@@ -327,25 +446,24 @@ async function restore(event) {
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
         带学年、课程和范围的题包可按公共题库或班级导入，缺少的下级分类自动新建；不带分类的题目请选择「导入当前范围」。
-        支持 JSON / CSV / XLSX / HTML，<strong>支持一次选择或拖拽多个文件并发分析上传</strong>（最多 {{ DEFAULT_IMPORT_CONCURRENCY }} 路并发）。
-        同一范围内题干重复会自动跳过，不同范围可重复导入。
+        支持 JSON / CSV / XLSX / HTML，<strong>先并发执行前期分析（自动识别科目、校验异常、统计重复）再确认导入</strong>（最多 {{ DEFAULT_IMPORT_CONCURRENCY }} 路并发）。
       </p>
       <div class="form-actions">
         <label>导入方式
-          <select v-model="mode" :disabled="uploading">
+          <select v-model="mode" :disabled="busy">
             <option value="package">按文件分类导入</option>
             <option value="scope">导入当前范围</option>
           </select>
         </label>
         <template v-if="mode === 'package'">
           <label>目标学校
-            <select v-model="schoolId" :disabled="uploading">
+            <select v-model="schoolId" :disabled="busy">
               <option :value="null" disabled>请选择学校</option>
               <option v-for="school in store.taxonomy.schools" :key="school.id" :value="school.id">{{ school.name }}</option>
             </select>
           </label>
           <label>目标班级
-            <select v-model="targetClassId" :disabled="uploading || !currentSchool">
+            <select v-model="targetClassId" :disabled="busy || !currentSchool">
               <option :value="null">公共题库</option>
               <option v-for="group in classesOfSchool" :key="group.id" :value="group.id">{{ group.name }}</option>
             </select>
@@ -366,29 +484,42 @@ async function restore(event) {
             type="file"
             multiple
             accept=".json,.csv,.xlsx,.html,.htm"
-            :disabled="uploading || !canImport"
+            :disabled="busy || !canImport"
             @change="onFile"
           />
+          <label class="auto-create-toggle">
+            <input v-model="autoImportOnClean" type="checkbox" :disabled="busy" />
+            分析无异常时自动导入
+          </label>
           <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !scopeReady" @click="downloadScopeExport">
             导出当前范围
           </button>
         </div>
-        <p class="search-help">可一次多选或拖拽多个题库文件到此处，系统将并发分析并逐个显示结果。</p>
+        <p class="search-help">可一次多选或拖拽多个题库文件到此处，系统先并发分析且不写入题库，确认后再批量导入。</p>
       </div>
       <p v-if="error" class="message error" role="alert">{{ error }}</p>
 
-      <div v-if="batchTasks.length > 1 || (batchTasks.length === 1 && batchTasks[0].status !== 'done')" class="batch-status-panel" role="status">
+      <div v-if="batchTasks.length" class="batch-status-panel" role="status">
         <div class="batch-summary-row">
-          <span v-if="uploading">
-            并发分析上传中：已完成 {{ batchSummary.done + batchSummary.failed }} / {{ batchSummary.total }}（{{ batchProgressPercent }}%）
+          <span v-if="batchPhase === 'analyzing'">
+            并发前期分析中：已完成 {{ batchTasks.filter((t) => t.status === 'analyzed' || t.status === 'error').length }} / {{ batchTasks.length }}（{{ batchProgressPercent }}%）
+          </span>
+          <span v-else-if="batchPhase === 'analyzed'">
+            前期分析完成：共 {{ analysisSummary.totalRows }} 题（新增 {{ analysisSummary.newCount }}，库内重复 {{ analysisSummary.duplicateCount }}，文件内重复 {{ analysisSummary.intraDuplicateCount }}，校验异常 {{ analysisSummary.invalidCount }}）
+          </span>
+          <span v-else-if="batchPhase === 'uploading'">
+            并发导入中：已完成 {{ batchSummary.done + batchSummary.failed }} / {{ batchSummary.total }}（{{ batchProgressPercent }}%）
           </span>
           <span v-else>
             共处理 {{ batchSummary.total }} 个文件：成功 {{ batchSummary.done }}，失败 {{ batchSummary.failed }}；
             共导入 {{ batchSummary.imported }} 题，跳过 {{ batchSummary.skipped }} 题<template v-if="batchSummary.created">，新建 {{ batchSummary.created }} 个分类</template>。
           </span>
           <div class="batch-actions">
-            <button v-if="hasFailedTasks && !uploading" type="button" class="secondary-button" @click="retryFailedBatch">重试失败文件</button>
-            <button v-if="!uploading" type="button" class="quiet-button" @click="clearBatchTasks">清空记录</button>
+            <button v-if="hasConfirmableTasks && !busy" type="button" class="search-button" @click="confirmBatchImport">
+              确认并发导入（{{ batchTasks.filter((t) => t.status === 'analyzed' && Number(t.analysis?.valid_count || 0) > 0).length }} 个文件）
+            </button>
+            <button v-if="hasFailedTasks && !busy" type="button" class="secondary-button" @click="retryFailedBatch">重试失败文件</button>
+            <button v-if="!busy" type="button" class="quiet-button" @click="clearBatchTasks">清空记录</button>
           </div>
         </div>
         <div class="progress-bar" role="presentation"><span :style="{ width: batchProgressPercent + '%' }"></span></div>
@@ -396,8 +527,35 @@ async function restore(event) {
           <li v-for="task in batchTasks" :key="task.id" class="batch-task-row" :class="`is-${task.status}`">
             <div class="batch-task-head">
               <strong class="batch-task-name">{{ task.name }}</strong>
+              <span v-if="task.analysis?.scope_detection?.detected?.course" class="state-badge">{{ task.analysis.scope_detection.detected.course }}</span>
+              <span v-if="task.analysis?.scope_detection?.confidence" class="confidence-chip" :class="`is-${task.analysis.scope_detection.confidence}`">
+                {{ scopeConfidenceLabel(task.analysis.scope_detection.confidence) }}
+              </span>
               <span class="batch-status-badge" :class="`is-${task.status}`">{{ taskStatusLabel(task.status) }}</span>
             </div>
+
+            <template v-if="task.analysis && task.status !== 'done'">
+              <p class="batch-task-meta">
+                共 {{ task.analysis.total_rows }} 条：有效 {{ task.analysis.valid_count }}，新增 {{ task.analysis.new_count }}，库内重复 {{ task.analysis.duplicate_count }}，文件内重复 {{ task.analysis.intra_duplicate_count }}，异常 {{ task.analysis.invalid_count }}
+              </p>
+              <div class="analysis-chips">
+                <span v-for="(cnt, t) in task.analysis.by_type" :key="`t-${task.id}-${t}`" class="type-chip">{{ TYPE_LABELS[t] || t }} {{ cnt }}</span>
+                <span v-for="(cnt, s) in task.analysis.by_subtype" :key="`s-${task.id}-${s}`" class="state-badge">{{ getSubtypeLabel(s) }} {{ cnt }}</span>
+              </div>
+              <label v-if="!task.analysis.has_row_scope_hints && !task.analysis.scope_detection?.is_full_match && task.analysis.scope_detection?.suggested_create?.course_name && mode === 'package'" class="auto-create-toggle">
+                <input v-model="task.useAutoCreate" type="checkbox" :disabled="busy" />
+                自动新建分类导入：{{ task.analysis.scope_detection.suggested_create.year_name }} / {{ task.analysis.scope_detection.suggested_create.course_name }} / {{ task.analysis.scope_detection.suggested_create.class_name || '公共题库' }} / {{ task.analysis.scope_detection.suggested_create.phase_name }}
+              </label>
+              <details v-if="task.analysis.errors?.length">
+                <summary>查看校验异常（{{ task.analysis.errors.length }}）</summary>
+                <ul class="preview-list">
+                  <li v-for="errItem in task.analysis.errors" :key="errItem.index">
+                    第 {{ errItem.index }} 题：{{ errItem.message }}（{{ errItem.stem || '空题干' }}）
+                  </li>
+                </ul>
+              </details>
+            </template>
+
             <p v-if="task.status === 'done' && task.result" class="batch-task-meta">
               共 {{ task.result.total }} 条：导入 {{ task.result.imported }}，跳过 {{ task.result.skipped }}
               <template v-if="task.result.created"> · 新建 {{ task.result.created }} 个分类</template>
@@ -413,7 +571,7 @@ async function restore(event) {
             </details>
           </li>
         </ul>
-        <p v-if="!uploading && batchSummary.imported > 0 && batchScopeTarget">
+        <p v-if="batchPhase === 'done' && batchSummary.imported > 0 && batchScopeTarget">
           <RouterLink class="secondary-button" to="/" @click="openImportedBranch(batchScopeTarget)">去背题</RouterLink>
         </p>
       </div>
@@ -452,7 +610,7 @@ async function restore(event) {
       />
       <div class="form-actions">
         <button class="secondary-button" :disabled="!pasted.trim()" @click="parsePasted">解析预览</button>
-        <button class="search-button" :disabled="!preview || uploading || !canImport" @click="importPasted">导入解析结果</button>
+        <button class="search-button" :disabled="!preview || busy || !canImport" @click="importPasted">导入解析结果</button>
       </div>
       <div v-if="preview" class="preview">
         <p class="search-help">

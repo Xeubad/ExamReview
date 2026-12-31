@@ -162,7 +162,8 @@ export const api = {
   resetUserPassword: (userId, new_password) =>
     req(`/api/users/${userId}/reset-password`, json('POST', { new_password })),
 
-  importFile: (file, params) => upload('/api/import?' + new URLSearchParams(params), file),
+  analyzeImportFile: (file, params) => upload('/api/import/analyze?' + cleanParams(params), file),
+  importFile: (file, params) => upload('/api/import?' + cleanParams(params), file),
   previewDocx: (file, params) => upload('/api/import/docx/preview', file, params),
   confirmDocx: (body) => req('/api/import/docx/confirm', json('POST', body)),
   replaceDocxAttachment: (stageId, index, issueId, file) =>

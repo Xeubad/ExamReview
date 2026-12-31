@@ -90,3 +90,88 @@ export function summarizeBatchImport(tasks) {
   }
   return summary
 }
+
+const PARSER_MODE_LABELS = {
+  standard_v1: '标准题库 V1',
+  structured_c: 'C 语言结构化',
+  structured_db: '数据库结构化',
+  structured_computer: '组成原理结构化',
+  legacy: '通用解析',
+}
+
+const CONFIDENCE_LABELS = {
+  high: '高置信',
+  medium: '中置信',
+  low: '低置信',
+  none: '未识别',
+}
+
+export function parserModeLabel(mode) {
+  return PARSER_MODE_LABELS[mode] || mode || '通用解析'
+}
+
+export function scopeConfidenceLabel(confidence) {
+  return CONFIDENCE_LABELS[confidence] || '未识别'
+}
+
+/**
+ * Aggregate pre-import analysis results across multiple analyzed files.
+ */
+export function summarizeAnalysisBatch(tasks) {
+  const byType = {}
+  const bySubtype = {}
+  const detectedCourses = []
+  const seenCourses = new Set()
+  let totalFiles = 0
+  let analyzedFiles = 0
+  let failedFiles = 0
+  let totalRows = 0
+  let validCount = 0
+  let invalidCount = 0
+  let newCount = 0
+  let duplicateCount = 0
+  let intraDuplicateCount = 0
+
+  for (const task of tasks || []) {
+    totalFiles += 1
+    if (task.status === 'error') {
+      failedFiles += 1
+      continue
+    }
+    const a = task.analysis
+    if (!a) continue
+    analyzedFiles += 1
+    totalRows += Number(a.total_rows || 0)
+    validCount += Number(a.valid_count ?? a.ready_count ?? 0)
+    invalidCount += Number(a.invalid_count ?? a.blocked_count ?? 0)
+    newCount += Number(a.new_count ?? a.ready_count ?? 0)
+    duplicateCount += Number(a.duplicate_count ?? ((a.duplicate_exact_count || 0) + (a.duplicate_similar_count || 0)))
+    intraDuplicateCount += Number(a.intra_duplicate_count || 0)
+    for (const [k, v] of Object.entries(a.by_type || {})) {
+      byType[k] = (byType[k] || 0) + Number(v || 0)
+    }
+    for (const [k, v] of Object.entries(a.by_subtype || {})) {
+      bySubtype[k] = (bySubtype[k] || 0) + Number(v || 0)
+    }
+    const course = a.scope_detection?.detected?.course
+    if (course && !seenCourses.has(course)) {
+      seenCourses.add(course)
+      detectedCourses.push(course)
+    }
+  }
+
+  return {
+    totalFiles,
+    analyzedFiles,
+    failedFiles,
+    totalRows,
+    validCount,
+    invalidCount,
+    newCount,
+    duplicateCount,
+    intraDuplicateCount,
+    byType,
+    bySubtype,
+    detectedCourses,
+  }
+}

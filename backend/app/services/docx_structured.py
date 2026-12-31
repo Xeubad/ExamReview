@@ -26,6 +26,26 @@ _CASE_ANSWER = re.compile(r"(E-R图答案略|CREATE\s+TABLE|主键\s*[:：])", r
 _SQL_ANSWER = re.compile(r"。\s*((?:SELECT|UPDATE|CREATE|DELETE|INSERT)\b.*)$", re.I | re.S)
 _DB_END = re.compile(r"^[一二三四五六七八九十]+、核心考点速记")
 
+# A self-describing, human-readable layout used by reviewed question banks.
+# One field marker starts a line and 【续行】 preserves line breaks (including
+# indentation in code answers) without asking the importer to guess boundaries.
+_STANDARD_MAGIC = "【标准题库】V1"
+_STANDARD_FIELD = re.compile(r"^【([^】]+)】(.*)$", re.S)
+_STANDARD_FIELDS = {
+    "题型", "小节", "题号", "语言", "细分题型", "题干", "选项", "答案",
+    "解析", "答案来源", "来源位置", "原题号", "续行", "标签",
+    "课程", "科目", "班级", "学年", "阶段",
+}
+_STANDARD_TYPES = {
+    "单项选择题": "single", "单选": "single", "single": "single",
+    "多项选择题": "multiple", "多选题": "multiple", "multiple": "multiple",
+    "判断题": "judgment", "判断": "judgment", "judgment": "judgment",
+    "填空题": "fill", "填空": "fill", "fill": "fill",
+    "简答题": "qa", "计算题": "qa", "应用题": "qa", "综合题": "qa",
+    "问答题": "qa", "qa": "qa",
+    "程序阅读题": "code", "编程题": "code", "code": "code",
+}
+
 
 @dataclass
 class _Block:
@@ -91,7 +111,195 @@ def _detect(body: ET.Element) -> str | None:
     return None
 
 
+def _standard_paragraphs(body: ET.Element) -> list[str]:
+    return [
+        "".join(node.text or "" for node in paragraph.iter(f"{{{W}}}t"))
+        for paragraph in body.findall("w:p", _NS)
+    ]
+
+
+def _parse_standard(body: ET.Element, warnings: list[str]) -> DocxPreview | None:
+    """Parse the explicit ``【标准题库】V1`` field-marker layout.
+
+    Every question is bounded by 【题目开始】 / 【题目结束】. The parser only
+    accepts answers that are already present in the document, so a reviewed
+    standard bank can be imported without red-colour or PDF-wrap heuristics.
+    """
+    paragraphs = _standard_paragraphs(body)
+    if not any(text.strip() == _STANDARD_MAGIC for text in paragraphs):
+        return None
+
+    rows: list[DraftRow] = []
+    fields: dict[str, list[str]] | None = None
+    options_text: list[str] = []
+    current_key: str | None = None
+    malformed = 0
+
+    def text_of(key: str, *, strip: bool = False) -> str:
+        if not fields or key not in fields:
+            return ""
+        value = "\n".join(fields[key])
+        return value.strip() if strip else value.strip("\n")
+
+    def finish_question() -> None:
+        nonlocal fields, options_text, current_key, malformed
+        if fields is None:
+            return
+        raw_type = text_of("题型", strip=True)
+        qtype = _STANDARD_TYPES.get(raw_type, "")
+        section = text_of("小节", strip=True) or raw_type
+        number = text_of("题号", strip=True)
+        original_number = text_of("原题号", strip=True) or number
+        stem = text_of("题干").strip()
+        answer = text_of("答案")
+        explanation = text_of("解析").strip()
+        answer_source = text_of("答案来源", strip=True)
+        source_location = text_of("来源位置", strip=True) or section
+        if number:
+            source_location = f"{source_location} 第{number}题" if source_location else f"第{number}题"
+        options: list[dict] = []
+        answer_ids: list[str] = []
+        blocking: list[str] = []
+        for raw_option in options_text:
+            match = re.match(r"^\s*([A-H])\s*[.．、:：]\s*(.*)$", raw_option, re.S)
+            if match and match.group(2).strip():
+                options.append({"id": match.group(1), "text": match.group(2).strip()})
+        if not qtype:
+            blocking.append(f"未识别题型：{raw_type or '（空）'}")
+            qtype = "qa"
+        if not stem:
+            blocking.append("题干为空，请管理员补录后再导入")
+        if qtype in {"single", "multiple", "judgment"}:
+            if qtype == "judgment" and not options:
+                options = [{"id": "A", "text": "对"}, {"id": "B", "text": "错"}]
+            compact_answer = answer.strip()
+            if qtype == "judgment":
+                if compact_answer.upper() == "A" or compact_answer in {"对", "正确", "√", "T"}:
+                    answer_ids = ["A"]
+                elif compact_answer.upper() == "B" or compact_answer in {"错", "错误", "×", "F"}:
+                    answer_ids = ["B"]
+            else:
+                answer_ids = list(dict.fromkeys(re.findall(r"[A-H]", compact_answer.upper())))
+            option_ids = {item["id"] for item in options}
+            if not options:
+                blocking.append("缺少选项，请管理员补录后再导入")
+            if not answer_ids or any(item not in option_ids for item in answer_ids):
+                blocking.append("未识别到与选项匹配的答案，请管理员核对后再导入")
+            if qtype in {"single", "judgment"} and len(answer_ids) != 1:
+                blocking.append("单选/判断题只能有一个正确选项，请管理员核对后再导入")
+            if qtype == "multiple" and len(answer_ids) < 2:
+                blocking.append("多项选择题答案不足两项，请管理员核对后再导入")
+            if not answer_ids:
+                answer_ids = []
+        elif qtype in {"fill", "qa", "code"} and not answer.strip():
+            blocking.append("未识别到参考答案，请管理员补录后再导入")
+        subtype = text_of("细分题型", strip=True) or infer_subtype(qtype, section)
+        language = text_of("语言", strip=True) or (
+            "c" if qtype == "code" else infer_language(qtype, subtype, section)
+        )
+        processed_options = []
+        for item in options:
+            value = item["text"]
+            # Code options in a standard bank never need line breaks; flatten
+            # any accidental soft wrap so option matching stays predictable.
+            processed_options.append({"id": item["id"], "text": value})
+        row = DraftRow(
+            stem=stem, type_guess=qtype, subtype=subtype, language=language,
+            section=section, source_location=source_location,
+            original_number=original_number, answer=answer,
+            options=processed_options, answer_ids=answer_ids,
+            explanation=explanation, answer_source=answer_source or "标准题库答案",
+            warnings=[], blocking_issues=blocking,
+        )
+        row.include = not bool(blocking)
+        rows.append(row)
+        fields = None
+        options_text = []
+        current_key = None
+
+    header_lines: list[str] = []
+    explicit_meta: dict[str, str] = {}
+    seen_first_question = False
+    for raw in paragraphs:
+        line = raw.rstrip("\r\n")
+        stripped = line.strip()
+        if not seen_first_question and stripped:
+            if stripped == "【题目开始】":
+                seen_first_question = True
+            else:
+                meta_match = _STANDARD_FIELD.match(stripped)
+                if meta_match and meta_match.group(1) in {"课程", "科目", "班级", "学年", "阶段"}:
+                    mkey, mval = meta_match.groups()
+                    mapped = {"课程": "course", "科目": "subject", "班级": "class_name", "学年": "year", "阶段": "phase"}[mkey]
+                    if mval.strip():
+                        explicit_meta[mapped] = mval.strip()
+                elif len(header_lines) < 16:
+                    header_lines.append(stripped)
+        if stripped == "【题目开始】":
+            seen_first_question = True
+            if fields is not None:
+                malformed += 1
+                finish_question()
+            fields = {}
+            options_text = []
+            current_key = None
+            continue
+        if fields is None:
+            continue
+        if stripped == "【题目结束】":
+            finish_question()
+            continue
+        if stripped == _STANDARD_MAGIC:
+            continue
+        match = _STANDARD_FIELD.match(line)
+        if match and match.group(1) in _STANDARD_FIELDS:
+            key, value = match.groups()
+            # A display-only label (for example 「参考答案」) sits between
+            # fields for readability but never becomes part of a field value.
+            if key == "标签":
+                continue
+            if key == "续行":
+                if current_key:
+                    fields.setdefault(current_key, []).append(value)
+                else:
+                    malformed += 1
+                continue
+            if key == "选项":
+                options_text.append(value)
+                current_key = None
+                continue
+            fields[key] = [value]
+            current_key = key
+            continue
+        # Any non-marker text inside a question is appended to the current
+        # field. This keeps documents tolerant of manually wrapped paragraphs.
+        if stripped:
+            if current_key:
+                fields.setdefault(current_key, []).append(line)
+            else:
+                malformed += 1
+    if fields is not None:
+        malformed += 1
+        finish_question()
+    if malformed:
+        warnings.append(f"标准题库结构提示：{malformed} 处字段或题目边界需核对")
+    if len(rows) > _MAX_ROWS:
+        warnings.append("候选题目超过上限，已截断")
+    return DocxPreview(
+        rows[:_MAX_ROWS],
+        warnings,
+        0,
+        0,
+        parser_mode="standard_v1",
+        header_lines=header_lines,
+        explicit_meta=explicit_meta,
+    )
+
+
 def parse_structured(body, archive, relationships, names, warnings) -> DocxPreview | None:
+    standard = _parse_standard(body, warnings)
+    if standard is not None:
+        return standard
     mode = _detect(body)
     if not mode:
         return None
@@ -360,7 +568,26 @@ def parse_structured(body, archive, relationships, names, warnings) -> DocxPrevi
         row.include = not bool(row.blocking_issues)
     if len(rows) > _MAX_ROWS:
         warnings.append("候选题目超过上限，已截断")
-    return DocxPreview(rows[:_MAX_ROWS], warnings, image_count, table_count)
+    struct_headers: list[str] = []
+    for block in blocks:
+        if block.kind != "p":
+            continue
+        txt = block.text.strip()
+        if not txt:
+            continue
+        if _C_HEADING.match(txt) or _DB_HEADING.match(txt) or _COMP_HEADING.match(txt) or _NUM.match(txt):
+            break
+        struct_headers.append(txt)
+        if len(struct_headers) >= 12:
+            break
+    return DocxPreview(
+        rows[:_MAX_ROWS],
+        warnings,
+        image_count,
+        table_count,
+        parser_mode=f"structured_{mode}",
+        header_lines=struct_headers,
+    )
 
 
 def _parse_packed_choice(text: str, title: str, number: str) -> DraftRow:

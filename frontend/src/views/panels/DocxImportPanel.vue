@@ -17,7 +17,9 @@ import { parseTableMarkdown } from '../../lib/questionMedia.js'
 import {
   DEFAULT_IMPORT_CONCURRENCY,
   normalizeFileList,
+  parserModeLabel,
   runConcurrentQueue,
+  scopeConfidenceLabel,
 } from '../../lib/batchImport.js'
 import {
   buildReviewChecklistCsv,
@@ -53,6 +55,10 @@ const previewFilter = ref('all')
 const previewPage = ref(1)
 const expandedRows = ref({})
 const rowIssue = ref(null)
+const scopeDetection = ref(null)
+const analysis = ref(null)
+const useAutoCreateScope = ref(false)
+const docScope = ref({ year_id: null, course_id: null, branch_id: null, phase_id: null })
 const PAGE_SIZE = 10
 
 const activeDoc = computed(() => docxItems.value.find((item) => item.id === activeDocId.value) || null)
@@ -84,6 +90,10 @@ function saveActiveToDoc() {
   item.previewPage = previewPage.value
   item.expandedRows = expandedRows.value
   item.rowIssue = rowIssue.value
+  item.scopeDetection = scopeDetection.value
+  item.analysis = analysis.value
+  item.useAutoCreateScope = useAutoCreateScope.value
+  item.docScope = { ...docScope.value }
 }
 
 function loadDocToActive(doc) {
@@ -97,6 +107,10 @@ function loadDocToActive(doc) {
     previewPage.value = 1
     expandedRows.value = {}
     rowIssue.value = null
+    scopeDetection.value = null
+    analysis.value = null
+    useAutoCreateScope.value = false
+    docScope.value = { year_id: null, course_id: null, branch_id: null, phase_id: null }
     error.value = doc?.status === 'error' ? doc.error : ''
     result.value = doc?.result || null
     return
@@ -109,8 +123,65 @@ function loadDocToActive(doc) {
   previewPage.value = doc.previewPage || 1
   expandedRows.value = doc.expandedRows || {}
   rowIssue.value = doc.rowIssue || null
+  scopeDetection.value = doc.scopeDetection || null
+  analysis.value = doc.analysis || null
+  useAutoCreateScope.value = Boolean(doc.useAutoCreateScope)
+  docScope.value = doc.docScope ? { ...doc.docScope } : { year_id: null, course_id: null, branch_id: null, phase_id: null }
   error.value = ''
   result.value = doc.result || null
+}
+
+function applyDocScopeToAllRows(nextScope) {
+  if (!nextScope?.year_id || !nextScope?.course_id || !nextScope?.branch_id || !nextScope?.phase_id) return
+  docScope.value = { ...nextScope }
+  for (const row of rows.value) {
+    row.year_id = nextScope.year_id
+    row.course_id = nextScope.course_id
+    row.branch_id = nextScope.branch_id
+    row.phase_id = nextScope.phase_id
+  }
+  if (activeDoc.value) {
+    activeDoc.value.docScope = { ...nextScope }
+    activeDoc.value.useAutoCreateScope = false
+  }
+  useAutoCreateScope.value = false
+}
+
+function onDocYearChange() {
+  const course = coursesForYear(docScope.value.year_id)[0]
+  const branch = course ? branchesForCourse(course.id)[0] : null
+  const phase = branch ? phasesForBranch(branch.id)[0] : null
+  applyDocScopeToAllRows({
+    year_id: docScope.value.year_id,
+    course_id: course?.id ?? null,
+    branch_id: branch?.id ?? null,
+    phase_id: phase?.id ?? null,
+  })
+}
+
+function onDocCourseChange() {
+  const branch = branchesForCourse(docScope.value.course_id)[0]
+  const phase = branch ? phasesForBranch(branch.id)[0] : null
+  applyDocScopeToAllRows({
+    year_id: docScope.value.year_id,
+    course_id: docScope.value.course_id,
+    branch_id: branch?.id ?? null,
+    phase_id: phase?.id ?? null,
+  })
+}
+
+function onDocBranchChange() {
+  const phase = phasesForBranch(docScope.value.branch_id)[0]
+  applyDocScopeToAllRows({
+    year_id: docScope.value.year_id,
+    course_id: docScope.value.course_id,
+    branch_id: docScope.value.branch_id,
+    phase_id: phase?.id ?? null,
+  })
+}
+
+function onDocPhaseChange() {
+  applyDocScopeToAllRows({ ...docScope.value })
 }
 
 function switchDoc(doc) {
@@ -281,9 +352,25 @@ async function runDocxPreviewQueue(targets, scope) {
             doc.error = ''
           } else if (state.status === 'done') {
             const data = state.result
+            const det = data.scope_detection || null
+            const effectiveScope = det?.is_full_match && det.matched_scope?.branch_id && det.matched_scope?.phase_id
+              ? {
+                  year_id: det.matched_scope.year_id,
+                  course_id: det.matched_scope.course_id,
+                  branch_id: det.matched_scope.branch_id,
+                  phase_id: det.matched_scope.phase_id,
+                }
+              : scope
+            const shouldAutoCreate = Boolean(
+              det && !det.is_full_match && det.suggested_create?.course_name && det.confidence !== 'none',
+            )
             doc.preview = { ...data, filename: doc.filename }
-            doc.previewScope = scope
-            doc.rows = (data.rows || []).map((row) => normalizeDocxRow(row, scope))
+            doc.previewScope = effectiveScope
+            doc.docScope = { ...effectiveScope }
+            doc.scopeDetection = det
+            doc.analysis = data.analysis || null
+            doc.useAutoCreateScope = shouldAutoCreate
+            doc.rows = (data.rows || []).map((row) => normalizeDocxRow(row, effectiveScope))
             doc.duplicateActions = duplicateActionsFromPreview(data.duplicates)
             doc.previewFilter = 'all'
             doc.previewPage = 1
@@ -555,7 +642,13 @@ function isChoice(row) {
 }
 
 function buildPayload() {
-  return buildDocxPayload(preview.value, includedNewRows.value, activeDuplicateActions.value, rows.value)
+  const payload = buildDocxPayload(preview.value, includedNewRows.value, activeDuplicateActions.value, rows.value)
+  if (useAutoCreateScope.value && scopeDetection.value?.suggested_create?.course_name) {
+    payload.auto_create_scope = scopeDetection.value.suggested_create
+    // Let backend apply the newly created scope to every row instead of old fallback IDs
+    payload.rows = payload.rows.map((r) => ({ ...r, branch_id: undefined, year_id: undefined, phase_id: undefined }))
+  }
+  return payload
 }
 
 async function confirmImport() {
@@ -564,8 +657,9 @@ async function confirmImport() {
     error.value = '没有需要导入或更新的题目'
     return
   }
+  const willAutoCreate = Boolean(useAutoCreateScope.value && scopeDetection.value?.suggested_create?.course_name)
   for (const row of includedNewRows.value) {
-    if (!rowScopeValid(row)) {
+    if (!willAutoCreate && !rowScopeValid(row)) {
       showRowIssue(row, '请选择有效的学年、课程、班级和阶段范围')
       return
     }
@@ -627,8 +721,9 @@ async function confirmAllReady() {
       error.value = `${doc.filename}：没有需要导入或更新的题目`
       return
     }
+    const willAutoCreate = Boolean(doc.useAutoCreateScope && doc.scopeDetection?.suggested_create?.course_name)
     for (const row of newList) {
-      if (!rowScopeValid(row)) {
+      if (!willAutoCreate && !rowScopeValid(row)) {
         loadDocToActive(doc)
         showRowIssue(row, '请选择有效的学年、课程、班级和阶段范围')
         return
@@ -665,6 +760,10 @@ async function confirmAllReady() {
         const newList = doc.rows.filter((r) => !dupSet.has(r.index) && r.include)
         const activeDups = doc.duplicateActions.filter((a) => a.action !== 'skip')
         const payload = buildDocxPayload(doc.preview, newList, activeDups, doc.rows)
+        if (doc.useAutoCreateScope && doc.scopeDetection?.suggested_create?.course_name) {
+          payload.auto_create_scope = doc.scopeDetection.suggested_create
+          payload.rows = payload.rows.map((r) => ({ ...r, branch_id: undefined, year_id: undefined, phase_id: undefined }))
+        }
         return api.confirmDocx(payload)
       },
       {
@@ -756,6 +855,7 @@ async function confirmAllReady() {
           @click="switchDoc(doc)"
         >
           <span class="docx-tab-name">{{ doc.filename }}</span>
+          <span v-if="doc.scopeDetection?.detected?.course" class="state-badge">{{ doc.scopeDetection.detected.course }}</span>
           <span class="batch-status-badge" :class="`is-${doc.status === 'ready' ? 'done' : doc.status}`">{{ docStatusLabel(doc.status) }}</span>
         </button>
       </div>
@@ -772,9 +872,71 @@ async function confirmAllReady() {
     </div>
 
     <div v-if="preview" class="docx-preview">
-      <div class="message ok" role="status">
-        解析完成：{{ preview.rows.length }} 条候选，识别 {{ preview.image_count }} 张图片、{{ preview.table_count }} 个表格；
-        其中 {{ preview.duplicates.length }} 条匹配到现有题目。
+      <div class="analysis-card">
+        <div class="analysis-head">
+          <strong>前期分析与科目识别</strong>
+          <span v-if="analysis" class="type-chip">{{ parserModeLabel(analysis.parser_mode) }}</span>
+          <span v-if="scopeDetection" class="confidence-chip" :class="`is-${scopeDetection.confidence}`">
+            {{ scopeConfidenceLabel(scopeDetection.confidence) }}
+          </span>
+        </div>
+
+        <div v-if="scopeDetection" class="analysis-scope-bar">
+          <template v-if="scopeDetection.is_full_match">
+            <span class="analysis-match ok">
+              已自动匹配分类：{{ scopeDetection.matched_names.year }} / {{ scopeDetection.matched_names.course }} / {{ scopeDetection.matched_names.branch }} / {{ scopeDetection.matched_names.phase }}
+            </span>
+          </template>
+          <template v-else-if="scopeDetection.detected?.course">
+            <span class="analysis-match warn">
+              识别到科目：<strong>{{ scopeDetection.detected.course }}</strong>
+              <template v-if="scopeDetection.detected.class_name"> · 班级：<strong>{{ scopeDetection.detected.class_name }}</strong></template>
+              <template v-if="scopeDetection.detected.phase"> · 阶段：<strong>{{ scopeDetection.detected.phase }}</strong></template>
+              （缺少：{{ scopeDetection.missing_nodes.join('、') }}）
+            </span>
+            <label v-if="scopeDetection.suggested_create?.course_name" class="auto-create-toggle">
+              <input v-model="useAutoCreateScope" type="checkbox" :disabled="confirming || batchConfirming" />
+              自动新建分类并导入：{{ scopeDetection.suggested_create.year_name }} / {{ scopeDetection.suggested_create.course_name }} / {{ scopeDetection.suggested_create.class_name || '公共题库' }} / {{ scopeDetection.suggested_create.phase_name }}
+            </label>
+          </template>
+          <span v-else class="analysis-match muted">未从文档标题或文件名识别出科目，将导入下方所选范围。</span>
+        </div>
+
+        <div v-if="!useAutoCreateScope" class="doc-scope-controls" aria-label="整份文档目标范围">
+          <label>整份目标学年
+            <select v-model.number="docScope.year_id" :disabled="confirming || batchConfirming" @change="onDocYearChange">
+              <option v-for="year in store.taxonomy.years" :key="year.id" :value="year.id">{{ year.name }}</option>
+            </select>
+          </label>
+          <label>整份目标课程
+            <select v-model.number="docScope.course_id" :disabled="confirming || batchConfirming" @change="onDocCourseChange">
+              <option v-for="course in coursesForYear(docScope.year_id)" :key="course.id" :value="course.id">{{ course.name }}</option>
+            </select>
+          </label>
+          <label>公共题库 / 班级
+            <select v-model.number="docScope.branch_id" :disabled="confirming || batchConfirming" @change="onDocBranchChange">
+              <option v-for="branch in branchesForCourse(docScope.course_id)" :key="branch.id" :value="branch.id">{{ branchLabel(branch) }}</option>
+            </select>
+          </label>
+          <label>阶段
+            <select v-model.number="docScope.phase_id" :disabled="confirming || batchConfirming" @change="onDocPhaseChange">
+              <option v-for="phase in phasesForBranch(docScope.branch_id)" :key="phase.id" :value="phase.id">{{ phase.name }}</option>
+            </select>
+          </label>
+        </div>
+
+        <div v-if="analysis" class="analysis-grid">
+          <div><strong>{{ analysis.total_rows }}</strong><span>总候选</span></div>
+          <div><strong>{{ analysis.ready_count }}</strong><span>可导入新题</span></div>
+          <div><strong>{{ analysis.blocked_count }}</strong><span>待修复</span></div>
+          <div><strong>{{ analysis.duplicate_exact_count + analysis.duplicate_similar_count }}</strong><span>库内重复</span></div>
+          <div><strong>{{ analysis.intra_duplicate_count }}</strong><span>文件内重复</span></div>
+          <div><strong>{{ preview.image_count }} / {{ preview.table_count }}</strong><span>图片 / 表格</span></div>
+        </div>
+        <div v-if="analysis" class="analysis-chips">
+          <span v-for="(cnt, t) in analysis.by_type" :key="`t-${t}`" class="type-chip">{{ TYPE_LABELS[t] || t }} {{ cnt }}</span>
+          <span v-for="(cnt, s) in analysis.by_subtype" :key="`s-${s}`" class="state-badge">{{ getSubtypeLabel(s) }} {{ cnt }}</span>
+        </div>
       </div>
       <ul v-if="preview.warnings?.length" class="docx-warnings">
         <li v-for="(warning, index) in preview.warnings" :key="index">{{ warning }}</li>

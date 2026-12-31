@@ -30,14 +30,15 @@ _CONTINUATION_MARKER = re.compile(
 _INTERROGATIVE = re.compile(r"(?:为什么|为何|如何|怎样|怎么|什么|哪|几|是否|简述|试述|试说明|试比较|比较|论述|谈谈|列举|请|说明|解释|试给出|试求)")
 _HEADING = re.compile(
     r"^\s*(?:[一二三四五六七八九十]+\s*[、.．)]\s*)?"
-    r"(选择题|单项选择题|多项选择题|单选题|多选题|判断题|简答题|问答题|名词解释|综合题|计算题|应用题|分析题|论述题|填空题)"
-    r"\s*(?:[（(].*?[）)])?\s*$"
+    r"(选择题|单项选择题|多项选择题|单选题|多选题|判断题|简答题|问答题|名词解释|综合题|计算题|应用题|分析题|论述题|填空题|程序阅读题|编程题|查询分析题)"
+    r"(?:\s*[（(][^）)]*[）)])*\s*$"
 )
 _SECTION_BY_HEADING = {
     "选择题": "mcq", "单项选择题": "mcq", "多项选择题": "mcq", "单选题": "mcq", "多选题": "mcq",
     "判断题": "judgment", "简答题": "short", "问答题": "short", "名词解释": "glossary",
     "综合题": "composite", "计算题": "composite", "应用题": "composite",
     "分析题": "composite", "论述题": "composite", "填空题": "fill",
+    "程序阅读题": "short", "编程题": "short", "查询分析题": "composite",
 }
 _TEACHER_REF_LINE = re.compile(r"[（(]\s*(?:书本|教材)\s*[^）)]*[）)]\s*$")
 _TEACHER_REF = re.compile(r"[（(]\s*(?:书本|教材)\s*\d+\s*页?")
@@ -99,6 +100,9 @@ class DocxPreview:
     warnings: list[str]
     image_count: int
     table_count: int
+    parser_mode: str = "legacy"
+    header_lines: list[str] = field(default_factory=list)
+    explicit_meta: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -279,14 +283,27 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
         table_count = 0
         asset_number = 0
         blocks: list[tuple[str, object]] = []
+        legacy_headers: list[str] = []
+        saw_content = False
         paragraph_number = 0
         for child in body:
             if child.tag == f"{{{W}}}p":
                 paragraph_number += 1
+                ptext = _paragraph_text(child)
                 drawings = list(child.findall(".//w:drawing", _NS))
-                blocks.append(("p", _Paragraph(paragraph_number, _paragraph_text(child), drawings)))
+                if not saw_content and ptext.strip():
+                    if _HEADING.match(ptext.strip()) or _QUESTION_START.match(ptext.strip()):
+                        saw_content = True
+                    elif len(legacy_headers) < 16:
+                        legacy_headers.append(ptext.strip())
+                blocks.append(("p", _Paragraph(paragraph_number, ptext, drawings)))
             elif child.tag == f"{{{W}}}tbl":
                 table_count += 1
+                if not saw_content and len(legacy_headers) < 16:
+                    for pnode in child.iter(f"{{{W}}}p"):
+                        cell_txt = _paragraph_text(pnode).strip()
+                        if cell_txt and len(legacy_headers) < 16:
+                            legacy_headers.append(cell_txt)
                 blocks.append(("tbl", _table_markdown(child)))
 
         def load_drawing(drawing: ET.Element, paragraph_no: int) -> ImageAsset | None:
@@ -321,6 +338,7 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
         @dataclass
         class _Draft:
             section: str
+            section_title: str = ""
             entries: list[tuple[int, str, object]] = field(default_factory=list)
             heading_images: list[ImageAsset] = field(default_factory=list)
 
@@ -344,11 +362,12 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
         drafts: list[_Draft] = []
         current: _Draft | None = None
         section = "auto"
+        section_title = ""
         pending_heading_images: list[ImageAsset] = []
 
-        def start_draft(section_name: str) -> _Draft:
+        def start_draft(section_name: str, title: str = "") -> _Draft:
             nonlocal current, pending_heading_images
-            draft = _Draft(section_name)
+            draft = _Draft(section_name, title)
             if pending_heading_images:
                 draft.heading_images.extend(pending_heading_images)
                 pending_heading_images = []
@@ -373,6 +392,7 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
             heading_section = _section_from_heading(text) if text else None
             if heading_section is not None:
                 section = heading_section
+                section_title = text.strip()
                 pending_heading_images.extend(assets)
                 continue
 
@@ -407,9 +427,9 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                     is_new = True
 
             if is_new:
-                start_draft(section)
+                start_draft(section, section_title)
             elif current is None:
-                start_draft(section)
+                start_draft(section, section_title)
 
             # Fallback: an unmarked answer paragraph immediately after a standalone question.
             fallback_answer = False
@@ -443,8 +463,9 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
             assets = [(num, ImageAsset(**{**asset.__dict__, "from_heading": True})) for asset in draft.heading_images for num in [0]] + assets
 
             all_lines = [text for _, text in lines]
+            expanded_lines = [sub for text in all_lines for sub in text.splitlines() if sub.strip()]
             first_text = all_lines[0] if all_lines else ""
-            has_options = any(_OPTION_LINE.match(text) for text in all_lines)
+            has_options = any(_OPTION_LINE.match(text) for text in expanded_lines)
             glossary_match = _GLOSSARY_LINE.match(first_text) if first_text else None
             glossary = (draft.section == "glossary") or (
                 draft.section == "auto" and not has_options and glossary_match is not None and len(lines) == 1
@@ -480,22 +501,52 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                     answer_text = "\n".join(part for part in [definition] + all_lines[1:] if part).strip()
                 type_guess = "qa"
             elif has_options and not glossary:
-                stem_lines = [(num, text) for num, text in lines if not _OPTION_LINE.match(text) and not _ANSWER_MARKER.match(text)]
-                _, options = _split_options(all_lines)
-                stem_text = _clean_stem_lines([text for _, text in stem_lines])
-                stem_text, letter = _extract_mcq_answer(stem_text)
-                if not letter:
-                    for raw in all_lines:
-                        match = _ANSWER_MARKER.match(raw)
-                        if match and raw[match.end():].strip():
-                            candidate = raw[match.end():].strip().upper()[:1]
-                            if candidate in {item["id"] for item in options}:
-                                letter = candidate
-                                break
-                if letter:
-                    answer_ids = [letter]
-                    answer_text = letter
-                type_guess = "single" if options else "qa"
+                stem_parts = [sub for text in expanded_lines if not _OPTION_LINE.match(text) and not _ANSWER_MARKER.match(text) for sub in [text]]
+                _, options = _split_options(expanded_lines)
+                stem_text = _clean_stem_lines(stem_parts)
+                option_ids = {item["id"] for item in options}
+                raw_ans = ""
+                for raw in all_lines:
+                    match = _ANSWER_MARKER.match(raw)
+                    if match and raw[match.end():].strip():
+                        raw_ans = raw[match.end():].strip()
+                        break
+                if draft.section == "judgment":
+                    type_guess = "judgment"
+                    compact = raw_ans.strip().upper()
+                    if compact in {"A", "对", "正确", "√", "✓", "T", "TRUE", "是"}:
+                        answer_ids = ["A"]
+                        answer_text = "A"
+                    elif compact in {"B", "错", "错误", "×", "✗", "F", "FALSE", "否"}:
+                        answer_ids = ["B"]
+                        answer_text = "B"
+                    else:
+                        stem_text, letter = _extract_mcq_answer(stem_text)
+                        if letter in {"A", "B"}:
+                            answer_ids = [letter]
+                            answer_text = letter
+                    if not options:
+                        options = [{"id": "A", "text": "对"}, {"id": "B", "text": "错"}]
+                else:
+                    if raw_ans:
+                        extracted = [
+                            ch for ch in dict.fromkeys(re.findall(r"[A-H]", raw_ans.upper()))
+                            if ch in option_ids
+                        ]
+                        if extracted:
+                            answer_ids = extracted
+                            answer_text = "".join(extracted)
+                    if not answer_ids:
+                        stem_text, letter = _extract_mcq_answer(stem_text)
+                        if letter and letter in option_ids:
+                            answer_ids = [letter]
+                            answer_text = letter
+                    if not options:
+                        type_guess = "qa"
+                    elif "多选" in draft.section_title or len(answer_ids) > 1:
+                        type_guess = "multiple"
+                    else:
+                        type_guess = "single"
             else:
                 if answer_boundary is not None:
                     stem_lines = [(num, text) for num, text in lines if num < answer_boundary]
@@ -510,7 +561,12 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                             text = _ANSWER_MARKER.sub("", text)
                         cleaned_answer.append(text.strip())
                     answer_text = "\n".join(part for part in cleaned_answer if part).strip()
-                type_guess = "qa"
+                if draft.section == "fill":
+                    type_guess = "fill"
+                elif "程序阅读" in draft.section_title or "编程" in draft.section_title:
+                    type_guess = "code"
+                else:
+                    type_guess = "qa"
 
             # Only an explicit 判断题 section is treated as true/false choice.
             # Textbook-reference/topical statements are image/reading answers with no options.
@@ -553,8 +609,15 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                 # Heading-anchored images follow the same explicit answer rule where present.
                 return "stem"
 
-            row_subtype = infer_subtype(type_guess, draft.section)
-            row_language = infer_language(type_guess, row_subtype, draft.section)
+            effective_section = draft.section_title or draft.section
+            row_subtype = infer_subtype(type_guess, effective_section)
+            row_language = infer_language(type_guess, row_subtype, effective_section)
+            if type_guess == "code" and row_language == "text":
+                joined_headers = " ".join(legacy_headers)
+                if "C语言" in joined_headers or "c语言" in joined_headers or any(
+                    tok in stem_text for tok in ("#include", "printf(", "scanf(", "int main")
+                ):
+                    row_language = "c"
             row = DraftRow(
                 stem=stem_text,
                 role_guess="stem",
@@ -566,7 +629,7 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                 options=options,
                 answer_ids=answer_ids,
                 explanation=explanation,
-                section=draft.section,
+                section=effective_section,
             )
             row_has_media = bool(assets or tables)
             boundary_number = answer_boundary
@@ -607,7 +670,7 @@ def parse_docx(raw: bytes, *, max_expanded_bytes: int | None = None) -> DocxPrev
                 warnings.append("候选题目超过上限，已截断")
                 break
 
-        return DocxPreview(rows, warnings, image_count, table_count)
+        return DocxPreview(rows, warnings, image_count, table_count, parser_mode="legacy", header_lines=legacy_headers)
 
 
 def one_text_line(lines: list[tuple[int, str]]) -> bool:
