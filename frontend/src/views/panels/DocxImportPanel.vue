@@ -15,6 +15,11 @@ import {
 } from '../../lib/questionTypes.js'
 import { parseTableMarkdown } from '../../lib/questionMedia.js'
 import {
+  DEFAULT_IMPORT_CONCURRENCY,
+  normalizeFileList,
+  runConcurrentQueue,
+} from '../../lib/batchImport.js'
+import {
   buildReviewChecklistCsv,
   buildDocxPayload,
   docxRowValidationIssue,
@@ -30,6 +35,12 @@ import StagedImage from '../../components/StagedImage.vue'
 import Pagination from '../../components/Pagination.vue'
 
 const fileInput = ref(null)
+const dragging = ref(false)
+const docxItems = ref([])
+const activeDocId = ref(null)
+const batchConfirming = ref(false)
+const batchResult = ref(null)
+let nextDocId = 1
 const previewing = ref(false)
 const confirming = ref(false)
 const error = ref('')
@@ -43,6 +54,79 @@ const previewPage = ref(1)
 const expandedRows = ref({})
 const rowIssue = ref(null)
 const PAGE_SIZE = 10
+
+const activeDoc = computed(() => docxItems.value.find((item) => item.id === activeDocId.value) || null)
+const docxBatchStats = computed(() => {
+  let previewed = 0
+  let ready = 0
+  let confirmed = 0
+  let failed = 0
+  let running = 0
+  for (const item of docxItems.value) {
+    if (item.status === 'previewing' || item.status === 'confirming') running += 1
+    else if (item.status === 'ready') { previewed += 1; ready += 1 }
+    else if (item.status === 'confirmed') { previewed += 1; confirmed += 1 }
+    else if (item.status === 'error') { previewed += 1; failed += 1 }
+  }
+  return { total: docxItems.value.length, previewed, ready, confirmed, failed, running }
+})
+const hasReadyDocs = computed(() => docxItems.value.some((item) => item.status === 'ready'))
+const hasFailedDocs = computed(() => docxItems.value.some((item) => item.status === 'error'))
+
+function saveActiveToDoc() {
+  const item = activeDoc.value
+  if (!item || !preview.value) return
+  item.preview = preview.value
+  item.previewScope = previewScope.value
+  item.rows = rows.value
+  item.duplicateActions = duplicateActions.value
+  item.previewFilter = previewFilter.value
+  item.previewPage = previewPage.value
+  item.expandedRows = expandedRows.value
+  item.rowIssue = rowIssue.value
+}
+
+function loadDocToActive(doc) {
+  activeDocId.value = doc?.id ?? null
+  if (!doc || !doc.preview) {
+    preview.value = null
+    previewScope.value = null
+    rows.value = []
+    duplicateActions.value = []
+    previewFilter.value = 'all'
+    previewPage.value = 1
+    expandedRows.value = {}
+    rowIssue.value = null
+    error.value = doc?.status === 'error' ? doc.error : ''
+    result.value = doc?.result || null
+    return
+  }
+  preview.value = doc.preview
+  previewScope.value = doc.previewScope
+  rows.value = doc.rows
+  duplicateActions.value = doc.duplicateActions
+  previewFilter.value = doc.previewFilter || 'all'
+  previewPage.value = doc.previewPage || 1
+  expandedRows.value = doc.expandedRows || {}
+  rowIssue.value = doc.rowIssue || null
+  error.value = ''
+  result.value = doc.result || null
+}
+
+function switchDoc(doc) {
+  if (!doc || confirming.value || batchConfirming.value) return
+  saveActiveToDoc()
+  loadDocToActive(doc)
+}
+
+function docStatusLabel(status) {
+  if (status === 'previewing') return '解析中…'
+  if (status === 'confirming') return '导入中…'
+  if (status === 'ready') return '待确认'
+  if (status === 'confirmed') return '已导入'
+  if (status === 'error') return '失败'
+  return '等待中'
+}
 
 const TYPES = MAIN_TYPES
 const LETTERS = 'ABCDEFGH'
@@ -165,44 +249,136 @@ function clearPreview() {
 function resetPreview() {
   clearPreview()
   resetResult()
+  docxItems.value = []
+  activeDocId.value = null
+  batchResult.value = null
   if (fileInput.value) fileInput.value.value = ''
 }
 
-async function onFile(event) {
-  const file = event.target.files?.[0]
-  if (!file) return
+async function runDocxPreviewQueue(targets, scope) {
+  previewing.value = true
+  try {
+    await runConcurrentQueue(
+      targets,
+      async (doc) => {
+        if (!/\.docx$/i.test(doc.filename)) {
+          throw new Error('仅支持 .docx 文件')
+        }
+        return api.previewDocx(doc.file, {
+          branch_id: scope.branch_id,
+          year_id: scope.year_id,
+          phase_id: scope.phase_id,
+        })
+      },
+      {
+        concurrency: DEFAULT_IMPORT_CONCURRENCY,
+        onItemUpdate(idx, state) {
+          const raw = targets[idx]
+          const doc = raw ? docxItems.value.find((item) => item.id === raw.id) : null
+          if (!doc) return
+          if (state.status === 'running') {
+            doc.status = 'previewing'
+            doc.error = ''
+          } else if (state.status === 'done') {
+            const data = state.result
+            doc.preview = { ...data, filename: doc.filename }
+            doc.previewScope = scope
+            doc.rows = (data.rows || []).map((row) => normalizeDocxRow(row, scope))
+            doc.duplicateActions = duplicateActionsFromPreview(data.duplicates)
+            doc.previewFilter = 'all'
+            doc.previewPage = 1
+            doc.expandedRows = {}
+            doc.rowIssue = null
+            doc.result = null
+            doc.status = 'ready'
+            doc.error = ''
+            if (!activeDocId.value) {
+              loadDocToActive(doc)
+            }
+          } else if (state.status === 'error') {
+            doc.status = 'error'
+            doc.error = state.error || '解析失败'
+            if (!activeDocId.value && targets.length === 1) {
+              error.value = doc.error
+            }
+          }
+        },
+      },
+    )
+    if (!activeDocId.value) {
+      const firstReady = docxItems.value.find((d) => d.status === 'ready')
+      if (firstReady) loadDocToActive(firstReady)
+    }
+    if (docxItems.value.length > 1) {
+      const stats = docxBatchStats.value
+      notify(`并发解析完成：就绪 ${stats.ready} / ${stats.total} 份${stats.failed ? `，失败 ${stats.failed} 份` : ''}`)
+    }
+  } finally {
+    previewing.value = false
+    if (fileInput.value) fileInput.value.value = ''
+  }
+}
+
+async function handleFiles(rawFiles) {
+  const files = normalizeFileList(rawFiles)
+  if (!files.length) return
   error.value = ''
   rowIssue.value = null
+  batchResult.value = null
   resetResult()
   if (!scopeReady.value) {
     error.value = '请先选择完整的学年、课程、班级和阶段范围'
     if (fileInput.value) fileInput.value.value = ''
     return
   }
-  if (!/\.docx$/i.test(file.name)) {
-    error.value = '仅支持 .docx 文件'
-    if (fileInput.value) fileInput.value.value = ''
-    return
+  const { branch_id, year_id, course_id, phase_id } = store.scope
+  const scope = { branch_id, year_id, course_id, phase_id }
+  clearPreview()
+  activeDocId.value = null
+  const created = files.map((file) => ({
+    id: nextDocId++,
+    file,
+    filename: file.name,
+    status: 'pending',
+    error: '',
+    preview: null,
+    previewScope: scope,
+    rows: [],
+    duplicateActions: [],
+    result: null,
+    previewFilter: 'all',
+    previewPage: 1,
+    expandedRows: {},
+    rowIssue: null,
+  }))
+  docxItems.value = created
+  await runDocxPreviewQueue(created, scope)
+}
+
+async function retryFailedDocs() {
+  const failed = docxItems.value.filter((d) => d.status === 'error')
+  if (!failed.length || previewing.value || batchConfirming.value) return
+  const scope = failed[0].previewScope || {
+    branch_id: store.scope.branch_id,
+    year_id: store.scope.year_id,
+    course_id: store.scope.course_id,
+    phase_id: store.scope.phase_id,
   }
-  previewing.value = true
-  try {
-    const { branch_id, year_id, course_id, phase_id } = store.scope
-    const scope = { branch_id, year_id, course_id, phase_id }
-    const data = await api.previewDocx(file, { branch_id, year_id, phase_id })
-    previewFilter.value = 'all'
-    previewPage.value = 1
-    expandedRows.value = {}
-    preview.value = { ...data, filename: file.name }
-    previewScope.value = scope
-    rows.value = (data.rows || []).map((row) => normalizeDocxRow(row, scope))
-    duplicateActions.value = duplicateActionsFromPreview(data.duplicates)
-  } catch (err) {
-    clearPreview()
-    error.value = err.message
-  } finally {
-    previewing.value = false
-    if (fileInput.value) fileInput.value.value = ''
+  for (const d of failed) {
+    d.status = 'pending'
+    d.error = ''
   }
+  await runDocxPreviewQueue(failed, scope)
+}
+
+async function onFile(event) {
+  await handleFiles(event.target.files)
+}
+
+async function onDrop(event) {
+  dragging.value = false
+  if (previewing.value || confirming.value || batchConfirming.value) return
+  await handleFiles(event.dataTransfer?.files)
 }
 
 function nextOptionId(row) {
@@ -414,8 +590,18 @@ async function confirmImport() {
   try {
     const data = await api.confirmDocx(buildPayload())
     result.value = data
+    if (activeDoc.value) {
+      activeDoc.value.status = 'confirmed'
+      activeDoc.value.result = data
+      activeDoc.value.preview = null
+    }
     notify(`Word 导入完成：导入 ${data.imported} 题，更新 ${data.updated} 题`)
     clearPreview()
+    result.value = data
+    if (docxItems.value.length > 1) {
+      const nextReady = docxItems.value.find((d) => d.status === 'ready')
+      if (nextReady) loadDocToActive(nextReady)
+    }
     await loadTaxonomy()
   } catch (err) {
     const match = /^候选 #(\d+)[：:]\s*(.+)$/.exec(err.message || '')
@@ -426,6 +612,94 @@ async function confirmImport() {
     confirming.value = false
   }
 }
+
+async function confirmAllReady() {
+  if (batchConfirming.value || confirming.value || previewing.value) return
+  saveActiveToDoc()
+  const readyDocs = docxItems.value.filter((d) => d.status === 'ready' && d.preview)
+  if (!readyDocs.length) return
+  for (const doc of readyDocs) {
+    const dupSet = new Set((doc.duplicateActions || []).map((a) => a.index))
+    const newList = (doc.rows || []).filter((r) => !dupSet.has(r.index) && r.include)
+    const activeDups = (doc.duplicateActions || []).filter((a) => a.action !== 'skip')
+    if (!newList.length && !activeDups.length) {
+      loadDocToActive(doc)
+      error.value = `${doc.filename}：没有需要导入或更新的题目`
+      return
+    }
+    for (const row of newList) {
+      if (!rowScopeValid(row)) {
+        loadDocToActive(doc)
+        showRowIssue(row, '请选择有效的学年、课程、班级和阶段范围')
+        return
+      }
+      const issue = docxRowValidationIssue(row)
+      if (issue) {
+        loadDocToActive(doc)
+        showRowIssue(row, issue)
+        return
+      }
+    }
+    for (const action of activeDups) {
+      if (action.action !== 'update') continue
+      const row = doc.rows.find((r) => r.index === action.index)
+      const issue = docxRowValidationIssue(row)
+      if (issue) {
+        loadDocToActive(doc)
+        showRowIssue(row, issue)
+        return
+      }
+    }
+  }
+  batchConfirming.value = true
+  error.value = ''
+  let totalImported = 0
+  let totalUpdated = 0
+  let totalSkipped = 0
+  let failedCount = 0
+  try {
+    await runConcurrentQueue(
+      readyDocs,
+      async (doc) => {
+        const dupSet = new Set((doc.duplicateActions || []).map((a) => a.index))
+        const newList = doc.rows.filter((r) => !dupSet.has(r.index) && r.include)
+        const activeDups = doc.duplicateActions.filter((a) => a.action !== 'skip')
+        const payload = buildDocxPayload(doc.preview, newList, activeDups, doc.rows)
+        return api.confirmDocx(payload)
+      },
+      {
+        concurrency: DEFAULT_IMPORT_CONCURRENCY,
+        onItemUpdate(idx, state) {
+          const raw = readyDocs[idx]
+          const doc = raw ? docxItems.value.find((item) => item.id === raw.id) : null
+          if (!doc) return
+          if (state.status === 'running') {
+            doc.status = 'confirming'
+          } else if (state.status === 'done') {
+            doc.status = 'confirmed'
+            doc.result = state.result
+            doc.preview = null
+            totalImported += Number(state.result?.imported || 0)
+            totalUpdated += Number(state.result?.updated || 0)
+            totalSkipped += Number(state.result?.skipped || 0)
+          } else if (state.status === 'error') {
+            doc.status = 'ready'
+            doc.error = state.error || '确认导入失败'
+            failedCount += 1
+          }
+        },
+      },
+    )
+    batchResult.value = { imported: totalImported, updated: totalUpdated, skipped: totalSkipped, failed: failedCount }
+    clearPreview()
+    const nextReady = docxItems.value.find((d) => d.status === 'ready')
+    if (nextReady) loadDocToActive(nextReady)
+    await loadTaxonomy()
+    notify(`批量 Word 导入完成：导入 ${totalImported} 题，更新 ${totalUpdated} 题${failedCount ? `，${failedCount} 份失败` : ''}`)
+  } finally {
+    batchConfirming.value = false
+  }
+}
 </script>
 
 <template>
@@ -433,22 +707,67 @@ async function confirmImport() {
     <h2 class="panel-title">导入 Word 文档（含图片与表格）</h2>
     <p class="search-help">
       上传 .docx 到当前范围后先预览，可修改题干、答案、题型、选项、图片位置与表格，再确认导入。
-      重复题默认跳过；可保留原题并补充或替换附件，学习记录不受影响。
+      <strong>支持一次选择或拖拽多个 .docx 并发解析预览</strong>（最多 {{ DEFAULT_IMPORT_CONCURRENCY }} 路并发）；重复题默认跳过。
     </p>
     <p v-if="!scopeReady" class="message error">请先在上方选择完整的学年、课程、班级和阶段范围。</p>
-    <div class="form-actions">
-      <input
-        ref="fileInput"
-        type="file"
-        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        :disabled="previewing || confirming || !scopeReady"
-        @change="onFile"
-      />
+    <div
+      class="batch-dropzone"
+      :class="{ dragging }"
+      @dragover.prevent="dragging = true"
+      @dragleave.prevent="dragging = false"
+      @drop.prevent="onDrop"
+    >
+      <div class="form-actions">
+        <input
+          ref="fileInput"
+          type="file"
+          multiple
+          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          :disabled="previewing || confirming || batchConfirming || !scopeReady"
+          @change="onFile"
+        />
+      </div>
+      <p class="search-help">可同时选择多份 Word 文档，先完成解析的文档会立即打开供预览编辑，其余在后台并发解析。</p>
     </div>
-    <p v-if="previewing" class="state-message">正在解析 Word 文档…</p>
+
+    <div v-if="docxItems.length > 1" class="docx-batch-bar" role="status">
+      <div class="batch-summary-row">
+        <span>
+          已解析 {{ docxBatchStats.previewed }} / {{ docxBatchStats.total }} 份：
+          就绪 {{ docxBatchStats.ready }} 份，已导入 {{ docxBatchStats.confirmed }} 份<template v-if="docxBatchStats.failed">，失败 {{ docxBatchStats.failed }} 份</template>
+        </span>
+        <div class="batch-actions">
+          <button v-if="hasFailedDocs && !previewing && !batchConfirming" type="button" class="secondary-button" @click="retryFailedDocs">重试失败文件</button>
+          <button v-if="hasReadyDocs && !previewing" type="button" class="search-button" :disabled="batchConfirming || confirming" @click="confirmAllReady">
+            {{ batchConfirming ? '批量导入中…' : `一键确认全部就绪（${docxBatchStats.ready} 份）` }}
+          </button>
+          <button v-if="!previewing && !batchConfirming" type="button" class="quiet-button" @click="resetPreview">清空队列</button>
+        </div>
+      </div>
+      <div class="docx-tab-list" role="tablist" aria-label="Word 多文件预览切换">
+        <button
+          v-for="doc in docxItems"
+          :key="doc.id"
+          type="button"
+          role="tab"
+          class="docx-tab-item"
+          :class="[`is-${doc.status}`, { active: doc.id === activeDocId }]"
+          :aria-selected="doc.id === activeDocId"
+          @click="switchDoc(doc)"
+        >
+          <span class="docx-tab-name">{{ doc.filename }}</span>
+          <span class="batch-status-badge" :class="`is-${doc.status === 'ready' ? 'done' : doc.status}`">{{ docStatusLabel(doc.status) }}</span>
+        </button>
+      </div>
+    </div>
+
+    <div v-if="batchResult" class="message ok" role="status">
+      批量导入完成：共导入 {{ batchResult.imported }} 题，更新 {{ batchResult.updated }} 题，跳过 {{ batchResult.skipped }} 条<template v-if="batchResult.failed">，{{ batchResult.failed }} 份失败</template>。
+    </div>
+    <p v-if="previewing" class="state-message">正在并发解析 Word 文档…</p>
     <p v-if="error" class="message error" role="alert">{{ error }}</p>
 
-    <div v-if="result" class="message ok" role="status">
+    <div v-if="result && !batchResult" class="message ok" role="status">
       导入完成：导入 {{ result.imported }} 题，更新 {{ result.updated }} 题，跳过 {{ result.skipped }} 条。
     </div>
 

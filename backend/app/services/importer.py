@@ -461,7 +461,7 @@ def import_rows(
         normalized.append(row if "stem_hash" in row else coerce_row(row))
     imported = skipped = 0
     skipped_items: list[dict] = []
-    with transaction(conn):
+    with transaction(conn, immediate=True):
         for index, row in enumerate(normalized, 1):
             qid = insert_question(conn, row, branch_id, year_id, phase_id)
             if qid is None:

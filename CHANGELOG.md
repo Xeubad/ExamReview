@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- 题库导入支持多文件同时并发分析与上传（最多 3 路并发）：JSON/CSV/XLSX/HTML 支持多选与拖拽上传，实时显示总进度、逐文件结果及「重试失败文件」；Word `.docx` 支持多份同时并发解析预览、标签页无损切换编辑及「一键确认全部就绪」。
+
+### Changed
+- 后端导入接口（`/api/import`、`/api/import/docx/preview`）改为线程池并发解析文件，并将 `import_rows` 事务升级为 `IMMEDIATE`、媒体暂存文件名随机化，避免并发上传触发 SQLite 锁竞争或临时文件冲突。
+
 ## [0.23.0] - 2027-01-01
 
 ### Added

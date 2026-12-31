@@ -88,11 +88,13 @@ def _path(media_id: str) -> Path:
 
 
 def store_media(content: bytes, media_id: str) -> None:
+    import secrets
+
     destination = _path(media_id)
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if destination.exists():
         return
-    temp = destination.with_suffix(".tmp")
+    temp = destination.with_name(f".{media_id}.{secrets.token_hex(4)}.tmp")
     try:
         with temp.open("xb") as output:
             output.write(content)

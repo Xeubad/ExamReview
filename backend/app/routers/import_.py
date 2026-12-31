@@ -1,5 +1,6 @@
 """文件导入：上传 JSON / CSV。"""
 
+import asyncio
 import io
 import base64
 import hashlib
@@ -157,7 +158,7 @@ async def preview_docx(
     if len(raw) > UPLOAD_MAX_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"文件超过 {UPLOAD_MAX_MB}MB")
     try:
-        preview = parse_docx(raw)
+        preview = await asyncio.to_thread(parse_docx, raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     staged_rows = []
@@ -509,11 +510,11 @@ async def import_file(
     package_media: dict[str, tuple[bytes, str]] = {}
     try:
         if name.endswith(".json"):
-            rows, package_media = _parse_json_package(raw)
+            rows, package_media = await asyncio.to_thread(_parse_json_package, raw)
         elif name.endswith(".csv"):
-            rows = parse_csv(raw.decode("utf-8-sig"))
+            rows = await asyncio.to_thread(parse_csv, raw.decode("utf-8-sig"))
         elif name.endswith(".xlsx"):
-            rows = parse_xlsx(raw)
+            rows = await asyncio.to_thread(parse_xlsx, raw)
         else:
             raise HTTPException(status_code=415, detail="仅支持 .json / .csv / .xlsx")
     except HTTPException:

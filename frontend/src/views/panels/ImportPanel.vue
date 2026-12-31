@@ -2,6 +2,12 @@
 import { computed, ref, watch } from 'vue'
 
 import { api } from '../../api.js'
+import {
+  DEFAULT_IMPORT_CONCURRENCY,
+  normalizeFileList,
+  runConcurrentQueue,
+  summarizeBatchImport,
+} from '../../lib/batchImport.js'
 import { parseQuizText, stripCodeFence } from '../../lib/htmlImport.js'
 import { TYPE_LABELS, getLanguageLabel, getSubtypeLabel } from '../../lib/questionTypes.js'
 import { classesOfSchool, currentBranch, currentCourse, currentPhase, currentSchool, currentYear, loadTaxonomy, notify, scopeReady, selectBranchScope, setSchool, store } from '../../store'
@@ -9,6 +15,7 @@ import DocxImportPanel from './DocxImportPanel.vue'
 
 const fileInput = ref(null)
 const uploading = ref(false)
+const dragging = ref(false)
 const result = ref(null)
 const error = ref('')
 const pasted = ref('')
@@ -17,6 +24,11 @@ const restoreInput = ref(null)
 const restoring = ref(false)
 const restoreResult = ref(null)
 
+const batchTasks = ref([])
+const batchTargetLabel = ref('')
+const batchScopeTarget = ref(null)
+let nextTaskId = 1
+
 const mode = ref('package')
 const schoolId = computed({ get: () => store.scope.school_id, set: setSchool })
 const targetClassId = ref(null)
@@ -24,6 +36,13 @@ watch(schoolId, () => { targetClassId.value = null })
 const canImport = computed(() => mode.value === 'scope' ? scopeReady.value : Boolean(currentSchool.value))
 const resultTarget = ref('')
 const importedScope = ref(null)
+
+const batchSummary = computed(() => summarizeBatchImport(batchTasks.value))
+const hasFailedTasks = computed(() => batchTasks.value.some((task) => task.status === 'error'))
+const batchProgressPercent = computed(() => {
+  if (!batchSummary.value.total) return 0
+  return Math.round(((batchSummary.value.done + batchSummary.value.failed) / batchSummary.value.total) * 100)
+})
 
 const scopeLabel = computed(() =>
   scopeReady.value
@@ -45,47 +64,150 @@ function importParams() {
   return targetClassId.value === null ? { school_id: schoolId.value } : { school_id: schoolId.value, class_id: targetClassId.value }
 }
 
-async function openImportedBranch() {
-  if (!importedScope.value) return
-  const { branch_id, phase_id } = importedScope.value
+async function openImportedBranch(target = importedScope.value) {
+  if (!target) return
+  const { branch_id, phase_id } = target
   await loadTaxonomy()
   selectBranchScope(branch_id, phase_id)
 }
 
-async function upload(file) {
-  if (!file) return
-  if (!canImport.value) {
-    error.value = '请先选择有效的导入目标'
-    return
+function taskStatusLabel(status) {
+  if (status === 'running') return '分析上传中…'
+  if (status === 'done') return '已完成'
+  if (status === 'error') return '失败'
+  return '等待中'
+}
+
+async function convertHtmlFileToJson(file) {
+  const text = await file.text()
+  const parsed = parseQuizText(stripCodeFence(text))
+  if (!parsed.rows.length) {
+    throw new Error('没有解析出有效题目，请检查 HTML/文本格式')
   }
+  return new File(
+    [JSON.stringify({ questions: parsed.rows }, null, 2)],
+    `${file.name.replace(/\.html?$/i, '')}.json`,
+    { type: 'application/json' },
+  )
+}
+
+async function runBatchUpload(tasksToRun, params, label, scopeTarget) {
   uploading.value = true
   error.value = ''
   result.value = null
-  const params = importParams()
-  const scopeTarget = mode.value === 'scope' ? { branch_id: params.branch_id, phase_id: params.phase_id } : null
-  const label = mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value
+  batchTargetLabel.value = label
+  batchScopeTarget.value = scopeTarget
   try {
-    result.value = await api.importFile(file, params)
-    importedScope.value = scopeTarget
-    resultTarget.value = label
+    await runConcurrentQueue(
+      tasksToRun,
+      async (task) => {
+        const uploadFile = /\.html?$/i.test(task.name)
+          ? await convertHtmlFileToJson(task.file)
+          : task.file
+        return api.importFile(uploadFile, params)
+      },
+      {
+        concurrency: DEFAULT_IMPORT_CONCURRENCY,
+        onItemUpdate(idx, state) {
+          const raw = tasksToRun[idx]
+          const target = raw ? batchTasks.value.find((item) => item.id === raw.id) : null
+          if (!target) return
+          target.status = state.status
+          if (state.status === 'done') {
+            target.result = state.result
+            target.error = ''
+          } else if (state.status === 'error') {
+            target.error = state.error || '导入失败'
+          }
+        },
+      },
+    )
     await loadTaxonomy()
-    const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
-    notify(`已导入 ${result.value.imported} 题${made}`)
-    return true
-  } catch (err) {
-    error.value = err.message
+    const summary = summarizeBatchImport(batchTasks.value)
+    if (tasksToRun.length === 1 && batchTasks.value.length === 1 && batchTasks.value[0].status === 'done') {
+      result.value = batchTasks.value[0].result
+      importedScope.value = scopeTarget
+      resultTarget.value = label
+      const made = result.value.created ? `，新建 ${result.value.created} 个分类` : ''
+      notify(`已导入 ${result.value.imported} 题${made}`)
+      return true
+    }
+    const made = summary.created ? `，新建 ${summary.created} 个分类` : ''
+    const failNote = summary.failed ? `，${summary.failed} 个文件失败` : ''
+    notify(`并发导入完成：共导入 ${summary.imported} 题${made}${failNote}`)
+    return summary.failed === 0
   } finally {
     uploading.value = false
     if (fileInput.value) fileInput.value.value = ''
   }
 }
 
-async function onFile(event) {
-  const file = event.target.files?.[0]
-  if (file && /\.html?$/i.test(file.name)) {
-    pasted.value = await file.text()
+async function uploadFiles(rawFiles) {
+  const files = normalizeFileList(rawFiles)
+  if (!files.length) return
+  if (!canImport.value) {
+    error.value = '请先选择有效的导入目标'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+  // Single HTML file keeps the familiar paste-preview workflow
+  if (files.length === 1 && /\.html?$/i.test(files[0].name)) {
+    pasted.value = await files[0].text()
     parsePasted()
-  } else upload(file)
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+  const params = importParams()
+  const scopeTarget = mode.value === 'scope' ? { branch_id: params.branch_id, phase_id: params.phase_id } : null
+  const label = mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value
+  const newTasks = files.map((file) => ({
+    id: nextTaskId++,
+    file,
+    name: file.name,
+    status: 'pending',
+    result: null,
+    error: '',
+    params,
+    label,
+    scopeTarget,
+  }))
+  batchTasks.value = newTasks
+  return runBatchUpload(newTasks, params, label, scopeTarget)
+}
+
+async function retryFailedBatch() {
+  const failed = batchTasks.value.filter((task) => task.status === 'error')
+  if (!failed.length || uploading.value) return
+  for (const task of failed) {
+    task.status = 'pending'
+    task.error = ''
+  }
+  const params = failed[0].params || importParams()
+  const label = failed[0].label || (mode.value === 'scope' ? scopeLabel.value : targetClassLabel.value)
+  const scopeTarget = failed[0].scopeTarget ?? null
+  await runBatchUpload(failed, params, label, scopeTarget)
+}
+
+function clearBatchTasks() {
+  if (uploading.value) return
+  batchTasks.value = []
+  result.value = null
+  error.value = ''
+}
+
+async function onFile(event) {
+  await uploadFiles(event.target.files)
+}
+
+async function onDrop(event) {
+  dragging.value = false
+  if (uploading.value) return
+  await uploadFiles(event.dataTransfer?.files)
+}
+
+async function upload(file) {
+  if (!file) return false
+  return uploadFiles([file])
 }
 
 const STEM_KEYS = ['stem', 'content', '题目']
@@ -186,10 +308,10 @@ async function restore(event) {
   error.value = ''
   restoreResult.value = null
   try {
-    const result = await api.restore(file)
+    const res = await api.restore(file)
     await loadTaxonomy()
-    restoreResult.value = { restored: result.restored, removed: result.removed }
-    notify(`题库已恢复：${result.restored} 题，删除 ${result.removed} 题`)
+    restoreResult.value = { restored: res.restored, removed: res.removed }
+    notify(`题库已恢复：${res.restored} 题，删除 ${res.removed} 题`)
   } catch (err) {
     error.value = err.message
   } finally {
@@ -205,7 +327,7 @@ async function restore(event) {
       <h2 class="panel-title">导入题目</h2>
       <p class="search-help">
         带学年、课程和范围的题包可按公共题库或班级导入，缺少的下级分类自动新建；不带分类的题目请选择「导入当前范围」。
-        支持 JSON / CSV / XLSX，也支持 QuizMaster 的题目格式（content + options + answerText）。
+        支持 JSON / CSV / XLSX / HTML，<strong>支持一次选择或拖拽多个文件并发分析上传</strong>（最多 {{ DEFAULT_IMPORT_CONCURRENCY }} 路并发）。
         同一范围内题干重复会自动跳过，不同范围可重复导入。
       </p>
       <div class="form-actions">
@@ -231,21 +353,72 @@ async function restore(event) {
         </template>
         <span v-else>{{ scopeLabel }}</span>
       </div>
-      <div class="form-actions">
-        <input
-          ref="fileInput"
-          type="file"
-          accept=".json,.csv,.xlsx,.html,.htm"
-          :disabled="uploading || !canImport"
-          @change="onFile"
-        />
-        <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !scopeReady" @click="downloadScopeExport">
-           导出当前范围
-        </button>
+      <div
+        class="batch-dropzone"
+        :class="{ dragging }"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop.prevent="onDrop"
+      >
+        <div class="form-actions">
+          <input
+            ref="fileInput"
+            type="file"
+            multiple
+            accept=".json,.csv,.xlsx,.html,.htm"
+            :disabled="uploading || !canImport"
+            @change="onFile"
+          />
+          <button class="secondary-button" :disabled="mode === 'package' ? !canImport : !scopeReady" @click="downloadScopeExport">
+            导出当前范围
+          </button>
+        </div>
+        <p class="search-help">可一次多选或拖拽多个题库文件到此处，系统将并发分析并逐个显示结果。</p>
       </div>
-      <p v-if="uploading" class="state-message">正在导入…</p>
       <p v-if="error" class="message error" role="alert">{{ error }}</p>
-      <div v-if="result" class="message ok" role="status">
+
+      <div v-if="batchTasks.length > 1 || (batchTasks.length === 1 && batchTasks[0].status !== 'done')" class="batch-status-panel" role="status">
+        <div class="batch-summary-row">
+          <span v-if="uploading">
+            并发分析上传中：已完成 {{ batchSummary.done + batchSummary.failed }} / {{ batchSummary.total }}（{{ batchProgressPercent }}%）
+          </span>
+          <span v-else>
+            共处理 {{ batchSummary.total }} 个文件：成功 {{ batchSummary.done }}，失败 {{ batchSummary.failed }}；
+            共导入 {{ batchSummary.imported }} 题，跳过 {{ batchSummary.skipped }} 题<template v-if="batchSummary.created">，新建 {{ batchSummary.created }} 个分类</template>。
+          </span>
+          <div class="batch-actions">
+            <button v-if="hasFailedTasks && !uploading" type="button" class="secondary-button" @click="retryFailedBatch">重试失败文件</button>
+            <button v-if="!uploading" type="button" class="quiet-button" @click="clearBatchTasks">清空记录</button>
+          </div>
+        </div>
+        <div class="progress-bar" role="presentation"><span :style="{ width: batchProgressPercent + '%' }"></span></div>
+        <ul class="batch-task-list">
+          <li v-for="task in batchTasks" :key="task.id" class="batch-task-row" :class="`is-${task.status}`">
+            <div class="batch-task-head">
+              <strong class="batch-task-name">{{ task.name }}</strong>
+              <span class="batch-status-badge" :class="`is-${task.status}`">{{ taskStatusLabel(task.status) }}</span>
+            </div>
+            <p v-if="task.status === 'done' && task.result" class="batch-task-meta">
+              共 {{ task.result.total }} 条：导入 {{ task.result.imported }}，跳过 {{ task.result.skipped }}
+              <template v-if="task.result.created"> · 新建 {{ task.result.created }} 个分类</template>
+            </p>
+            <p v-else-if="task.status === 'error'" class="batch-task-error">{{ task.error }}</p>
+            <details v-if="task.status === 'done' && task.result?.skipped_items?.length">
+              <summary>查看跳过的题目（{{ task.result.skipped_items.length }}）</summary>
+              <ul class="preview-list">
+                <li v-for="item in task.result.skipped_items" :key="item.index">
+                  第 {{ item.index }} 题：{{ item.stem }}
+                </li>
+              </ul>
+            </details>
+          </li>
+        </ul>
+        <p v-if="!uploading && batchSummary.imported > 0 && batchScopeTarget">
+          <RouterLink class="secondary-button" to="/" @click="openImportedBranch(batchScopeTarget)">去背题</RouterLink>
+        </p>
+      </div>
+
+      <div v-else-if="result" class="message ok" role="status">
         <p>
           共 {{ result.total }} 条：导入 {{ result.imported }}，跳过 {{ result.skipped }}（同一范围已存在相同题干）。
           <template v-if="result.created">新建 {{ result.created }} 个分类。</template>
@@ -259,7 +432,7 @@ async function restore(event) {
             </li>
           </ul>
         </details>
-        <p><RouterLink class="secondary-button" to="/" @click="openImportedBranch">去背题</RouterLink></p>
+        <p><RouterLink class="secondary-button" to="/" @click="openImportedBranch()">去背题</RouterLink></p>
       </div>
     </section>
 
@@ -319,10 +492,9 @@ async function restore(event) {
           />
         </label>
       </div>
-      <div v-if="restoreResult" class="message ok" role="status">
-        <p>题库已恢复：{{ restoreResult.restored }} 题，删除 {{ restoreResult.removed }} 题。</p>
-        <p><RouterLink class="secondary-button" to="/">去背题</RouterLink></p>
-      </div>
+      <p v-if="restoreResult" class="message ok" role="status">
+        已恢复 {{ restoreResult.restored }} 题，删除 {{ restoreResult.removed }} 题。
+      </p>
     </section>
   </div>
 </template>
